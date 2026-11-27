@@ -39,6 +39,14 @@ impl ImageFormat {
             Self::Jpeg => "image/jpeg",
         }
     }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Webp => "WebP",
+            Self::Jpeg => "JPEG",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,12 +58,38 @@ pub enum ThemeMode {
     Light,
 }
 
+impl ThemeMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RedactMode {
     #[default]
     Pixelate,
     Blur,
+}
+
+impl RedactMode {
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Pixelate => Self::Blur,
+            Self::Blur => Self::Pixelate,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pixelate => "Pixelate",
+            Self::Blur => "Blur",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -115,6 +149,9 @@ pub struct AppearanceConfig {
     pub default_stroke_width: f32,
     pub redact_mode: RedactMode,
     pub pixelate_block_px: u32,
+    pub blur_radius: u32,
+    pub clean_frame: bool,
+    pub clean_frame_padding: u32,
 }
 
 impl Default for AppearanceConfig {
@@ -123,9 +160,61 @@ impl Default for AppearanceConfig {
             theme: ThemeMode::System,
             veil_opacity: 0.48,
             default_color: "#e5484d".into(),
-            default_stroke_width: 3.0,
+            default_stroke_width: 3.5,
             redact_mode: RedactMode::Pixelate,
             pixelate_block_px: 12,
+            blur_radius: 10,
+            clean_frame: false,
+            clean_frame_padding: 32,
+        }
+    }
+}
+
+/// Optional OCR command (`Ctrl+O`), disabled by default (zero mandatory deps).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    pub enabled: bool,
+    /// Shell-free binary + args accepting PNG on stdin and writing UTF-8 text to stdout.
+    pub command: String,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: "tesseract stdin stdout --psm 6".into(),
+        }
+    }
+}
+
+/// Optional HTTP/S3 upload (`Ctrl+U`), disabled by default.
+/// Credentials are read from `auth_header_env` at runtime, never stored in config.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UploadConfig {
+    pub enabled: bool,
+    /// Target URL (PUT with `{filename}` template or POST endpoint).
+    pub endpoint: String,
+    /// `"PUT"` or `"POST"`.
+    pub method: String,
+    /// Name of an environment variable holding the `Authorization` header value (optional).
+    pub auth_header_env: String,
+    /// Base URL prefixed to the uploaded filename when the endpoint returns no JSON URL.
+    pub public_base_url: String,
+    /// JSON field name to extract a URL from response body (e.g. `"url"`).
+    pub response_url_field: String,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            method: "PUT".into(),
+            auth_header_env: "VEIL_UPLOAD_AUTH".into(),
+            public_base_url: String::new(),
+            response_url_field: "url".into(),
         }
     }
 }
@@ -136,6 +225,8 @@ pub struct Config {
     pub general: GeneralConfig,
     pub capture: CaptureConfig,
     pub appearance: AppearanceConfig,
+    pub ocr: OcrConfig,
+    pub upload: UploadConfig,
 }
 
 impl Config {
@@ -149,12 +240,14 @@ impl Config {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    fn clamp(&mut self) {
+    pub fn clamp(&mut self) {
         self.general.jpeg_quality = self.general.jpeg_quality.clamp(1, 100);
         self.capture.magnifier_zoom = self.capture.magnifier_zoom.clamp(4, 24);
         self.appearance.veil_opacity = self.appearance.veil_opacity.clamp(0.0, 0.92);
-        self.appearance.default_stroke_width = self.appearance.default_stroke_width.clamp(1.0, 32.0);
+        self.appearance.default_stroke_width = self.appearance.default_stroke_width.clamp(1.0, 24.0);
         self.appearance.pixelate_block_px = self.appearance.pixelate_block_px.clamp(4, 64);
+        self.appearance.blur_radius = self.appearance.blur_radius.clamp(2, 48);
+        self.appearance.clean_frame_padding = self.appearance.clean_frame_padding.clamp(8, 128);
     }
 
     /// Resolve the default output path for a screenshot saved at `now`.
@@ -187,7 +280,9 @@ pub fn config_path() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
         return PathBuf::from(xdg).join("veil").join("config.toml");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     home.join(".config").join("veil").join("config.toml")
 }
 
@@ -200,6 +295,8 @@ mod tests {
     fn default_config_roundtrips_cleanly() {
         let cfg = Config::default();
         assert!(!cfg.general.escape_always_cancels);
+        assert!(!cfg.ocr.enabled);
+        assert!(!cfg.upload.enabled);
         assert_eq!(cfg.appearance.veil_opacity, 0.48);
         let rendered = cfg.render().unwrap();
         let parsed = Config::parse(&rendered).unwrap();

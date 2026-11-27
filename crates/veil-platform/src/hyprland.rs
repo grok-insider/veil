@@ -1,16 +1,22 @@
 //! Direct Hyprland IPC socket client (`$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock`).
 //! Zero child processes; replies arrive in < 1 ms.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use veil_core::LogicalRect;
+use veil_core::{LogicalRect, RectF, WindowCandidate};
 
 const REPLY_LIMIT: usize = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HyprWorkspaceRef {
+    pub id: i64,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct HyprMonitor {
@@ -24,6 +30,8 @@ pub struct HyprMonitor {
     pub transform: u32,
     #[serde(default)]
     pub focused: bool,
+    #[serde(rename = "activeWorkspace", default)]
+    pub active_workspace: Option<HyprWorkspaceRef>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -36,6 +44,14 @@ pub struct HyprWindow {
     pub at: [i32; 2],
     pub size: [u32; 2],
     pub monitor: i64,
+    #[serde(default)]
+    pub mapped: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(default)]
+    pub workspace: Option<HyprWorkspaceRef>,
 }
 
 impl HyprWindow {
@@ -108,19 +124,66 @@ pub fn active_window() -> Option<HyprWindow> {
     (win.size[0] > 0 && win.size[1] > 0).then_some(win)
 }
 
+pub fn clients() -> Option<Vec<HyprWindow>> {
+    let bytes = request("j/clients", DEFAULT_TIMEOUT).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Return mapped, visible windows per monitor name, converted to monitor-local
+/// logical coordinates and sorted floating-first (so hover snap picks frontmost).
+pub fn visible_windows_by_monitor() -> HashMap<String, Vec<WindowCandidate>> {
+    let (Some(mons), Some(clients)) = (monitors(), clients()) else {
+        return HashMap::new();
+    };
+    let mut out: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
+    for mon in &mons {
+        let active_ws = mon.active_workspace.as_ref().map(|w| w.id);
+        let mut wins: Vec<&HyprWindow> = clients
+            .iter()
+            .filter(|c| {
+                c.monitor == mon.id
+                    && c.mapped
+                    && !c.hidden
+                    && c.size[0] >= 16
+                    && c.size[1] >= 16
+                    && active_ws.is_none_or(|ws| c.workspace.as_ref().is_some_and(|cw| cw.id == ws))
+            })
+            .collect();
+        // Floating windows sit above tiled windows.
+        wins.sort_by_key(|c| !c.floating);
+        let list = wins
+            .into_iter()
+            .map(|c| WindowCandidate {
+                address: c.address.clone(),
+                class: c.class.clone(),
+                title: c.title.clone(),
+                rect: RectF::new(
+                    (c.at[0] - mon.x) as f32,
+                    (c.at[1] - mon.y) as f32,
+                    c.size[0] as f32,
+                    c.size[1] as f32,
+                ),
+            })
+            .collect();
+        out.insert(mon.name.clone(), list);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_hyprland_monitors_and_active_window() {
-        let raw = br#"[{"id":0,"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":0,"focused":true}]"#;
+        let raw = br#"[{"id":0,"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":0,"focused":true,"activeWorkspace":{"id":1}}]"#;
         let mons: Vec<HyprMonitor> = serde_json::from_slice(raw).unwrap();
         assert_eq!(mons.len(), 1);
         assert_eq!(mons[0].name, "DP-1");
         assert!(mons[0].focused);
+        assert_eq!(mons[0].active_workspace.as_ref().unwrap().id, 1);
 
-        let win_raw = br#"{"address":"0x123","class":"ghostty","title":"term","at":[100,80],"size":[900,600],"monitor":0}"#;
+        let win_raw = br#"{"address":"0x123","class":"ghostty","title":"term","at":[100,80],"size":[900,600],"monitor":0,"mapped":true,"hidden":false,"floating":false,"workspace":{"id":1}}"#;
         let win: HyprWindow = serde_json::from_slice(win_raw).unwrap();
         assert_eq!(
             win.logical_rect(),

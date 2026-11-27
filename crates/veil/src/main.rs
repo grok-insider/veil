@@ -1,8 +1,11 @@
 mod daemon;
 mod fixture;
 mod overlay;
+mod pin;
+mod settings;
 mod startup;
 mod theme;
+mod toast;
 
 use std::fs;
 use std::path::PathBuf;
@@ -19,7 +22,7 @@ pub const APP_ID: &str = "dev.fabrials.veil";
 #[command(
     name = "veil",
     version,
-    about = "Freeze-first native screenshot and annotation tool in Rust + Rune"
+    about = "Freeze-first native screenshot and in-place annotation tool in Rust + Rune"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -28,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run resident daemon (IPC socket + 0-VRAM hidden Rune overlays).
+    /// Run resident daemon (tray + IPC socket + 0-VRAM hidden Rune overlays).
     Daemon,
     /// Capture screen, window, or interactive region.
     Capture {
@@ -48,6 +51,13 @@ enum Command {
         #[arg(long)]
         oneshot: bool,
     },
+    /// Open an image from disk or stdin (`-`) as a floating pin overlay.
+    Pin {
+        /// Path to PNG/WebP/JPEG file, or `-` for stdin.
+        path: PathBuf,
+    },
+    /// Open the Veil settings window.
+    Settings,
     /// Query resident daemon status.
     Status,
     /// Stop resident daemon cleanly.
@@ -60,7 +70,10 @@ fn load_config() -> Config {
         Ok(raw) => match Config::parse(&raw) {
             Ok(cfg) => cfg,
             Err(err) => {
-                eprintln!("veil: invalid config at {}: {err} (using defaults)", path.display());
+                eprintln!(
+                    "veil: invalid config at {}: {err} (using defaults)",
+                    path.display()
+                );
                 Config::default()
             }
         },
@@ -69,14 +82,60 @@ fn load_config() -> Config {
 }
 
 fn run_headless_snap() {
-    let spec = AppSpec {
-        scenes: fixture::SCENES,
-        fonts: theme::FONTS,
-        families: theme::FAMILIES,
-        on_key: Some(overlay::on_key),
-        ..AppSpec::new("Veil", fixture::VIEWPORT, fixture::idle_select, overlay::view)
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(String::as_str);
+    let res = match mode {
+        Some("settings") => {
+            let spec = AppSpec {
+                scenes: fixture::SETTINGS_SCENES,
+                fonts: theme::FONTS,
+                families: theme::FAMILIES,
+                on_key: Some(settings::on_key),
+                ..AppSpec::new(
+                    "Veil Settings",
+                    settings::SETTINGS_SIZE,
+                    settings::SettingsState::default,
+                    settings::view,
+                )
+            };
+            App::new(spec).try_run()
+        }
+        Some("pin") => {
+            let spec = AppSpec {
+                scenes: fixture::PIN_SCENES,
+                fonts: theme::FONTS,
+                families: theme::FAMILIES,
+                on_key: Some(pin::on_key),
+                ..AppSpec::new("Veil Pin", (480.0, 300.0), pin::PinState::default, pin::view)
+            };
+            App::new(spec).try_run()
+        }
+        Some("toast") => {
+            let spec = AppSpec {
+                scenes: fixture::TOAST_SCENES,
+                fonts: theme::FONTS,
+                families: theme::FAMILIES,
+                ..AppSpec::new(
+                    "Veil Toast",
+                    toast::TOAST_SIZE,
+                    toast::ToastState::default,
+                    toast::view,
+                )
+            };
+            App::new(spec).try_run()
+        }
+        _ => {
+            let spec = AppSpec {
+                scenes: fixture::SCENES,
+                fonts: theme::FONTS,
+                families: theme::FAMILIES,
+                on_key: Some(overlay::on_key),
+                ..AppSpec::new("Veil", fixture::VIEWPORT, fixture::idle_select, overlay::view)
+            };
+            App::new(spec).try_run()
+        }
     };
-    if let Err(err) = App::new(spec).try_run() {
+    if let Err(err) = res {
         eprintln!("veil: {err}");
         std::process::exit(1);
     }
@@ -86,7 +145,6 @@ fn main() {
     startup::prepare();
     rune::set_app_id(APP_ID);
 
-    // Let Rune handle `--snap`, `--scene`, `--list-scenes`, `--tree`, etc. directly.
     if rune::is_headless() {
         run_headless_snap();
         return;
@@ -122,6 +180,29 @@ fn main() {
                 Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
             }
         }
+        Command::Pin { path } => {
+            if path.as_os_str() != "-" {
+                let sock = veil_ipc::socket_path();
+                let abs = fs::canonicalize(&path).unwrap_or(path.clone());
+                match veil_ipc::send(&sock, &Request::Pin { path: abs }, Duration::from_secs(2)) {
+                    Ok(Response::Accepted) => Ok(()),
+                    Ok(Response::Error { message }) => Err(message),
+                    Ok(_) => Ok(()),
+                    Err(_) => daemon::run_standalone_pin(&path),
+                }
+            } else {
+                daemon::run_standalone_pin(&path)
+            }
+        }
+        Command::Settings => {
+            let sock = veil_ipc::socket_path();
+            match veil_ipc::send(&sock, &Request::Settings, Duration::from_secs(1)) {
+                Ok(Response::Accepted) => Ok(()),
+                Ok(Response::Error { message }) => Err(message),
+                Ok(_) => Ok(()),
+                Err(_) => daemon::run_standalone_settings(config),
+            }
+        }
         Command::Capture {
             screen,
             window,
@@ -148,10 +229,8 @@ fn main() {
                 stdout,
             };
 
-            // stdout pipes and immediate screen/window captures run locally so stdout
-            // reaches the caller's pipe directly.
             if stdout || target != CaptureTarget::Region {
-                daemon::capture_immediate(&config, &req)
+                daemon::capture_immediate(&config, &req).map(|_| ())
             } else if !oneshot {
                 let sock = veil_ipc::socket_path();
                 match veil_ipc::send(&sock, &Request::Capture(req.clone()), Duration::from_secs(1)) {

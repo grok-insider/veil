@@ -1,7 +1,9 @@
-//! Platform adapters for Veil (Phase 0–1: Linux/Wayland + Hyprland).
+//! Platform adapters for Veil (Linux/Wayland + Hyprland + optional OCR & Upload).
 
 pub mod clipboard;
 pub mod hyprland;
+pub mod ocr;
+pub mod upload;
 pub mod wayland;
 
 use std::sync::Arc;
@@ -27,6 +29,10 @@ pub enum PlatformError {
     Pixel(#[from] veil_core::pixel::PixelError),
     #[error("clipboard error: {0}")]
     Clipboard(String),
+    #[error("OCR error: {0}")]
+    Ocr(String),
+    #[error("upload error: {0}")]
+    Upload(String),
 }
 
 /// Captured RGBA frame paired with its monitor geometry.

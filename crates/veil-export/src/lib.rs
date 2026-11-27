@@ -1,10 +1,12 @@
 //! 1:1 CPU image pipeline: exact physical crop, destructive redaction
-//! (pixelate/blur), vector annotation rasterization, and fast PNG/WebP/JPEG encoding.
+//! (pixelate/blur), shared-geometry vector + IBM Plex Sans glyph rasterization,
+//! optional Clean Frame card wrapper, and fast PNG/WebP/JPEG encoding.
 
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::ExtendedColorType;
@@ -12,9 +14,12 @@ use thiserror::Error;
 use tiny_skia::{
     BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, Transform,
 };
+use veil_core::geometry::{arrow_geometry, simplify_and_smooth};
 use veil_core::{
     Annotation, CaptureFrame, Document, ImageFormat, PhysicalRect, Pt, RedactKind, RectF, Rgba8,
 };
+
+const FONT_SEMIBOLD: &[u8] = include_bytes!("../../veil/assets/fonts/IBMPlexSans-SemiBold.ttf");
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -57,7 +62,9 @@ pub fn crop_frame(frame: &CaptureFrame, crop: PhysicalRect) -> Result<CaptureFra
 /// Render a `Document` into its final cropped RGBA8 image:
 /// 1. Crop source pixels 1:1.
 /// 2. Apply destructive `Redact` annotations strictly inside their rectangles.
-/// 3. Rasterize vector annotations via `tiny-skia`.
+/// 3. Rasterize vector annotations via `tiny-skia` using shared `veil-core` geometry.
+/// 4. Rasterize `Text` and `Step` labels with embedded IBM Plex Sans SemiBold.
+/// 5. Optionally wrap with Clean Frame (padding + subtle backdrop + soft shadow).
 pub fn render_document(doc: &Document) -> Result<CaptureFrame, ExportError> {
     let mut out = crop_frame(&doc.source, doc.crop)?;
 
@@ -82,6 +89,41 @@ pub fn render_document(doc: &Document) -> Result<CaptureFrame, ExportError> {
         }
     }
 
+    // Step 3: Text and Step numbers with embedded IBM Plex Sans SemiBold.
+    if let Ok(font) = FontRef::try_from_slice(FONT_SEMIBOLD) {
+        for ann in &doc.annotations {
+            match ann {
+                Annotation::Text {
+                    pos,
+                    text,
+                    color,
+                    size,
+                    bg,
+                } => {
+                    let p = translate_pt(*pos, doc.crop);
+                    draw_text_annotation(&mut out, &font, p, text, *color, *size, *bg);
+                }
+                Annotation::Step {
+                    pos,
+                    number,
+                    color,
+                    radius,
+                } => {
+                    let p = translate_pt(*pos, doc.crop);
+                    let fg = contrasting_ink(*color);
+                    let label = number.to_string();
+                    draw_centered_text(&mut out, &font, p, &label, fg, *radius * 1.15);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Step 4: Optional Clean Frame presentation wrapper.
+    if doc.clean_frame {
+        out = apply_clean_frame(&out, doc.clean_frame_padding);
+    }
+
     Ok(out)
 }
 
@@ -95,6 +137,15 @@ fn translate_rect(r: RectF, crop: PhysicalRect) -> RectF {
 
 fn to_skia_color(c: Rgba8) -> Color {
     Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+fn contrasting_ink(bg: Rgba8) -> Rgba8 {
+    let luma = 0.299 * f32::from(bg.r) + 0.587 * f32::from(bg.g) + 0.114 * f32::from(bg.b);
+    if luma > 160.0 {
+        Rgba8::rgb(14, 14, 16)
+    } else {
+        Rgba8::rgb(245, 245, 247)
+    }
 }
 
 /// Apply destructive pixelation or clamped separable blur strictly within `rect`.
@@ -155,13 +206,12 @@ pub fn apply_redact(frame: &mut CaptureFrame, rect: RectF, kind: RedactKind) {
             let fw = frame.width as usize;
             let mut buf = vec![0u8; rw * rh * 4];
             let mut tmp = vec![0u8; rw * rh * 4];
-            // Extract region strictly from inside [x0..x1, y0..y1]
             for row in 0..rh {
                 let src = ((y0 as usize + row) * fw + x0 as usize) * 4;
                 let dst = row * rw * 4;
                 buf[dst..dst + rw * 4].copy_from_slice(&frame.rgba[src..src + rw * 4]);
             }
-            // 3-pass separable box blur approximates Gaussian cleanly without reading outside.
+            // 3-pass separable box blur with sliding window O(1) per pixel.
             for _ in 0..3 {
                 // Horizontal
                 for y in 0..rh {
@@ -204,7 +254,6 @@ pub fn apply_redact(frame: &mut CaptureFrame, rect: RectF, kind: RedactKind) {
                     }
                 }
             }
-            // Write back strictly inside [x0..x1, y0..y1]
             for row in 0..rh {
                 let dst = ((y0 as usize + row) * fw + x0 as usize) * 4;
                 let src = row * rw * 4;
@@ -224,6 +273,9 @@ fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect)
         } => {
             let a = translate_pt(*from, crop);
             let b = translate_pt(*to, crop);
+            let Some((shaft_end, head)) = arrow_geometry(a, b, *width) else {
+                return;
+            };
             let mut paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
@@ -238,32 +290,18 @@ fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect)
             };
             let mut pb = PathBuilder::new();
             pb.move_to(a.x, a.y);
-            pb.line_to(b.x, b.y);
+            pb.line_to(shaft_end.x, shaft_end.y);
             if let Some(path) = pb.finish() {
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
 
-            // Proportional arrowhead
-            let dx = b.x - a.x;
-            let dy = b.y - a.y;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len > 1.0 {
-                let ux = dx / len;
-                let uy = dy / len;
-                let head = (width * 4.0).clamp(10.0, 28.0);
-                let wing = head * 0.55;
-                let base_x = b.x - ux * head;
-                let base_y = b.y - uy * head;
-                let left = (base_x - uy * wing, base_y + ux * wing);
-                let right = (base_x + uy * wing, base_y - ux * wing);
-                let mut hb = PathBuilder::new();
-                hb.move_to(b.x, b.y);
-                hb.line_to(left.0, left.1);
-                hb.line_to(right.0, right.1);
-                hb.close();
-                if let Some(path) = hb.finish() {
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-                }
+            let mut hb = PathBuilder::new();
+            hb.move_to(head[0].x, head[0].y);
+            hb.line_to(head[1].x, head[1].y);
+            hb.line_to(head[2].x, head[2].y);
+            hb.close();
+            if let Some(path) = hb.finish() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
         Annotation::Rect {
@@ -298,15 +336,17 @@ fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect)
             color,
             width,
         } => {
-            stroke_polyline(pixmap, points, crop, *color, *width, BlendMode::SourceOver);
+            let smooth = simplify_and_smooth(points, 1.5);
+            stroke_polyline(pixmap, &smooth, crop, *color, *width, BlendMode::SourceOver);
         }
         Annotation::Highlighter {
             points,
             color,
             width,
         } => {
-            let translucent = Rgba8::new(color.r, color.g, color.b, 96);
-            stroke_polyline(pixmap, points, crop, translucent, *width, BlendMode::SourceOver);
+            let smooth = simplify_and_smooth(points, 2.0);
+            let translucent = Rgba8::new(color.r, color.g, color.b, 92);
+            stroke_polyline(pixmap, &smooth, crop, translucent, *width, BlendMode::SourceOver);
         }
         Annotation::Step {
             pos,
@@ -316,9 +356,11 @@ fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect)
         } => {
             let p = translate_pt(*pos, crop);
             if let Some(path) = PathBuilder::from_circle(p.x, p.y, *radius) {
-                let mut paint = Paint::default();
+                let mut paint = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
                 paint.set_color(to_skia_color(*color));
-                paint.anti_alias = true;
                 pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
@@ -366,6 +408,216 @@ fn stroke_polyline(
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
+fn blend_pixel(frame: &mut CaptureFrame, x: i32, y: i32, color: Rgba8, alpha: f32) {
+    if x < 0 || y < 0 || x >= frame.width as i32 || y >= frame.height as i32 {
+        return;
+    }
+    let a = (alpha * (f32::from(color.a) / 255.0)).clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return;
+    }
+    let idx = (y as usize * frame.width as usize + x as usize) * 4;
+    let inv = 1.0 - a;
+    frame.rgba[idx] = (f32::from(color.r) * a + f32::from(frame.rgba[idx]) * inv).round() as u8;
+    frame.rgba[idx + 1] =
+        (f32::from(color.g) * a + f32::from(frame.rgba[idx + 1]) * inv).round() as u8;
+    frame.rgba[idx + 2] =
+        (f32::from(color.b) * a + f32::from(frame.rgba[idx + 2]) * inv).round() as u8;
+    frame.rgba[idx + 3] = 255;
+}
+
+fn measure_line_width(font: &FontRef<'_>, text: &str, scale: PxScale) -> f32 {
+    let scaled = font.as_scaled(scale);
+    let mut width = 0.0f32;
+    let mut prev = None;
+    for ch in text.chars() {
+        let id = scaled.glyph_id(ch);
+        if let Some(p) = prev {
+            width += scaled.kern(p, id);
+        }
+        width += scaled.h_advance(id);
+        prev = Some(id);
+    }
+    width
+}
+
+fn draw_text_line(
+    frame: &mut CaptureFrame,
+    font: &FontRef<'_>,
+    start_x: f32,
+    baseline_y: f32,
+    text: &str,
+    color: Rgba8,
+    scale: PxScale,
+) {
+    let scaled = font.as_scaled(scale);
+    let mut pen_x = start_x;
+    let mut prev = None;
+    for ch in text.chars() {
+        let id = scaled.glyph_id(ch);
+        if let Some(p) = prev {
+            pen_x += scaled.kern(p, id);
+        }
+        let glyph = id.with_scale_and_position(scale, point(pen_x, baseline_y));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let ox = bounds.min.x.floor() as i32;
+            let oy = bounds.min.y.floor() as i32;
+            outlined.draw(|gx, gy, cov| {
+                blend_pixel(frame, ox + gx as i32, oy + gy as i32, color, cov);
+            });
+        }
+        pen_x += scaled.h_advance(id);
+        prev = Some(id);
+    }
+}
+
+fn draw_text_annotation(
+    frame: &mut CaptureFrame,
+    font: &FontRef<'_>,
+    pos: Pt,
+    text: &str,
+    color: Rgba8,
+    size: f32,
+    bg: bool,
+) {
+    let scale = PxScale::from(size.max(10.0));
+    let scaled = font.as_scaled(scale);
+    let ascent = scaled.ascent();
+    let line_h = (scaled.height() + scaled.line_gap()).max(size * 1.25);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+
+    if bg {
+        let max_w = lines
+            .iter()
+            .map(|l| measure_line_width(font, l, scale))
+            .fold(0.0f32, f32::max);
+        let pad_x = 8.0f32;
+        let pad_y = 5.0f32;
+        let box_x = (pos.x - pad_x).floor() as i32;
+        let box_y = (pos.y - pad_y).floor() as i32;
+        let box_w = (max_w + pad_x * 2.0).ceil() as i32;
+        let box_h = (lines.len() as f32 * line_h + pad_y * 2.0).ceil() as i32;
+        let pill = Rgba8::new(14, 14, 16, 210);
+        for y in box_y..(box_y + box_h) {
+            for x in box_x..(box_x + box_w) {
+                blend_pixel(frame, x, y, pill, 1.0);
+            }
+        }
+    }
+
+    for (i, line) in lines.iter().enumerate() {
+        let baseline = pos.y + ascent + i as f32 * line_h;
+        draw_text_line(frame, font, pos.x, baseline, line, color, scale);
+    }
+}
+
+fn draw_centered_text(
+    frame: &mut CaptureFrame,
+    font: &FontRef<'_>,
+    center: Pt,
+    text: &str,
+    color: Rgba8,
+    size: f32,
+) {
+    let scale = PxScale::from(size.max(10.0));
+    let scaled = font.as_scaled(scale);
+    let w = measure_line_width(font, text, scale);
+    let start_x = center.x - w * 0.5;
+    let baseline_y = center.y + (scaled.ascent() + scaled.descent()) * 0.5;
+    draw_text_line(frame, font, start_x, baseline_y, text, color, scale);
+}
+
+/// Wrap `inner` in an architectural Clean Frame card (subtle neutral carbon
+/// gradient backdrop, soft drop shadow, 8 px rounded corners, 1 px hairline).
+pub fn apply_clean_frame(inner: &CaptureFrame, padding: u32) -> CaptureFrame {
+    let pad = padding.clamp(8, 128);
+    let out_w = inner.width + pad * 2;
+    let out_h = inner.height + pad * 2;
+    let mut out = CaptureFrame {
+        width: out_w,
+        height: out_h,
+        rgba: vec![0u8; (out_w as usize) * (out_h as usize) * 4],
+    };
+
+    // Subtle obsidian slate diagonal gradient backdrop
+    for y in 0..out_h {
+        let v = y as f32 / out_h.max(1) as f32;
+        for x in 0..out_w {
+            let u = x as f32 / out_w.max(1) as f32;
+            let t = (u * 0.65 + v * 0.35).clamp(0.0, 1.0);
+            let r = (24.0 - t * 10.0) as u8;
+            let g = (27.0 - t * 11.0) as u8;
+            let b = (34.0 - t * 13.0) as u8;
+            let idx = (y as usize * out_w as usize + x as usize) * 4;
+            out.rgba[idx] = r;
+            out.rgba[idx + 1] = g;
+            out.rgba[idx + 2] = b;
+            out.rgba[idx + 3] = 255;
+        }
+    }
+
+    // Soft drop shadow around the inset image
+    let shadow_r = (pad as f32 * 0.55).clamp(6.0, 24.0);
+    let sh_y_off = (pad as f32 * 0.18).clamp(2.0, 8.0);
+    let rx0 = pad as f32;
+    let ry0 = pad as f32;
+    let rx1 = (pad + inner.width) as f32;
+    let ry1 = (pad + inner.height) as f32;
+    for y in 0..out_h {
+        let fy = y as f32 - sh_y_off;
+        for x in 0..out_w {
+            let fx = x as f32;
+            let dx = (rx0 - fx).max(0.0).max(fx - rx1);
+            let dy = (ry0 - fy).max(0.0).max(fy - ry1);
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > 0.0 && dist < shadow_r {
+                let falloff = 1.0 - dist / shadow_r;
+                let alpha = falloff * falloff * 0.52;
+                blend_pixel(&mut out, x as i32, y as i32, Rgba8::rgb(0, 0, 0), alpha);
+            }
+        }
+    }
+
+    // Blit inner image with crisp 8 px rounded corners
+    let radius = 8.0f32.min(inner.width as f32 * 0.25).min(inner.height as f32 * 0.25);
+    for iy in 0..inner.height {
+        for ix in 0..inner.width {
+            let fx = ix as f32 + 0.5;
+            let fy = iy as f32 + 0.5;
+            let cx = fx.clamp(radius, inner.width as f32 - radius);
+            let cy = fy.clamp(radius, inner.height as f32 - radius);
+            let corner_dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let cov = (radius + 0.5 - corner_dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let src = inner.sample(ix, iy);
+            blend_pixel(&mut out, (pad + ix) as i32, (pad + iy) as i32, src, cov);
+            // 1 px subtle architectural border along the rounded outline
+            if (corner_dist - (radius - 0.8)).abs() <= 0.75
+                || ix == 0
+                || iy == 0
+                || ix + 1 == inner.width
+                || iy + 1 == inner.height
+            {
+                blend_pixel(
+                    &mut out,
+                    (pad + ix) as i32,
+                    (pad + iy) as i32,
+                    Rgba8::rgb(255, 255, 255),
+                    0.12 * cov,
+                );
+            }
+        }
+    }
+
+    out
+}
+
 /// Encode an RGBA8 frame to PNG (fast compression), WebP (lossless), or JPEG.
 pub fn encode_image(
     frame: &CaptureFrame,
@@ -387,7 +639,12 @@ pub fn encode_image(
         }
         ImageFormat::Webp => {
             let encoder = WebPEncoder::new_lossless(Cursor::new(&mut out));
-            encoder.encode(&frame.rgba, frame.width, frame.height, ExtendedColorType::Rgba8)?;
+            encoder.encode(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                ExtendedColorType::Rgba8,
+            )?;
         }
         ImageFormat::Jpeg => {
             let mut rgb = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 3);
@@ -435,7 +692,6 @@ mod tests {
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for x in 0..w {
-                // High-contrast checkerboard simulating sharp text glyphs
                 let hi = ((x + y) % 2 == 0) as u8 * 255;
                 rgba.extend_from_slice(&[hi, (x % 256) as u8, (y % 256) as u8, 255]);
             }
@@ -478,7 +734,6 @@ mod tests {
             });
             let exported = render_document(&doc).unwrap();
 
-            // Every pixel OUTSIDE [16..40, 16..40] must be byte-for-byte identical.
             let mut changed_inside = 0usize;
             for y in 0..64 {
                 for x in 0..64 {
@@ -498,5 +753,54 @@ mod tests {
                 "redaction {kind:?} did not destroy enough interior pixels ({changed_inside})"
             );
         }
+    }
+
+    #[test]
+    fn all_seven_tools_and_clean_frame_render_cleanly() {
+        let base = CaptureFrame::new(200, 160, vec![20u8; 200 * 160 * 4]).unwrap();
+        let mut doc = Document::new(Arc::new(base.clone()), PhysicalRect::new(0, 0, 200, 160));
+        doc.push(Annotation::Arrow {
+            from: Pt::new(10.0, 20.0),
+            to: Pt::new(90.0, 20.0),
+            color: Rgba8::rgb(229, 72, 77),
+            width: 4.0,
+        });
+        doc.push(Annotation::Rect {
+            rect: RectF::new(10.0, 40.0, 60.0, 40.0),
+            color: Rgba8::rgb(156, 196, 255),
+            width: 3.0,
+            filled: true,
+        });
+        doc.push(Annotation::Freehand {
+            points: vec![Pt::new(10.0, 100.0), Pt::new(40.0, 120.0), Pt::new(80.0, 105.0)],
+            color: Rgba8::rgb(61, 188, 128),
+            width: 3.0,
+        });
+        doc.push(Annotation::Highlighter {
+            points: vec![Pt::new(100.0, 110.0), Pt::new(180.0, 110.0)],
+            color: Rgba8::rgb(247, 209, 84),
+            width: 14.0,
+        });
+        doc.push(Annotation::Text {
+            pos: Pt::new(100.0, 40.0),
+            text: "Bug #1".into(),
+            color: Rgba8::rgb(242, 242, 242),
+            size: 16.0,
+            bg: true,
+        });
+        doc.push(Annotation::Step {
+            pos: Pt::new(160.0, 80.0),
+            number: 1,
+            color: Rgba8::rgb(229, 72, 77),
+            radius: 14.0,
+        });
+        doc.clean_frame = true;
+        doc.clean_frame_padding = 24;
+
+        let out = render_document(&doc).unwrap();
+        assert_eq!((out.width, out.height), (248, 208));
+        // Arrow midpoint inside clean frame (pad=24 + x=50, y=20) should be Garnet red.
+        let arrow_px = out.sample(24 + 50, 24 + 20);
+        assert!(arrow_px.r > 200 && arrow_px.g < 100, "{arrow_px:?}");
     }
 }

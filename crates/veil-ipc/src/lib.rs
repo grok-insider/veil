@@ -45,6 +45,8 @@ pub struct CaptureRequest {
 pub enum Request {
     Ping,
     Capture(CaptureRequest),
+    Pin { path: PathBuf },
+    Settings,
     Status,
     Shutdown,
 }

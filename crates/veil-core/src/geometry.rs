@@ -1,9 +1,12 @@
-//! Coordinate geometry, monitor scaling/transform math, resize handles, and
-//! smart HUD placement (floating action bar + magnifying loupe).
+//! Coordinate geometry, monitor scaling/transform math, resize handles,
+//! window snap candidates, smart HUD placement, and shared vector geometry
+//! (1:1 between Rune GPU preview and `veil-export` CPU rasterization).
 
 use serde::{Deserialize, Serialize};
 
-/// 2D point in logical display points (or canvas coordinates).
+use crate::document::Annotation;
+
+/// 2D point in logical display points (or physical pixels depending on space).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Pt {
     pub x: f32,
@@ -13,6 +16,12 @@ pub struct Pt {
 impl Pt {
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
+    }
+
+    pub fn dist(self, other: Self) -> f32 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        (dx * dx + dy * dy).sqrt()
     }
 }
 
@@ -165,6 +174,15 @@ impl MonitorTransform {
     }
 }
 
+/// A mapped window on this monitor (in monitor-local logical points) for hover snap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowCandidate {
+    pub address: String,
+    pub class: String,
+    pub title: String,
+    pub rect: RectF,
+}
+
 /// Geometry of one captured monitor, linking its logical layout to its physical
 /// RGBA buffer dimensions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,6 +207,16 @@ pub struct MonitorGeometry {
 impl MonitorGeometry {
     pub fn logical_size(&self) -> (f32, f32) {
         (self.logical.width as f32, self.logical.height as f32)
+    }
+
+    pub fn scale_xy(&self) -> (f32, f32) {
+        if self.logical.width == 0 || self.logical.height == 0 {
+            return (1.0, 1.0);
+        }
+        (
+            self.physical_width as f32 / self.logical.width as f32,
+            self.physical_height as f32 / self.logical.height as f32,
+        )
     }
 
     /// Convert a local logical rectangle (monitor-relative points) to exact
@@ -232,6 +260,18 @@ impl MonitorGeometry {
             px.min(self.physical_width - 1),
             py.min(self.physical_height - 1),
         )
+    }
+
+    /// Convert a floating-point logical point to physical pixel coordinates.
+    pub fn logical_pt_to_physical_f32(&self, p: Pt) -> Pt {
+        let (sx, sy) = self.scale_xy();
+        Pt::new(p.x * sx, p.y * sy)
+    }
+
+    /// Convert a floating-point logical rect to physical pixel rect (f32).
+    pub fn logical_rect_to_physical_f32(&self, r: RectF) -> RectF {
+        let (sx, sy) = self.scale_xy();
+        RectF::new(r.x * sx, r.y * sy, r.w * sx, r.h * sy)
     }
 
     /// Convert a physical pixel rectangle back into monitor-local logical points.
@@ -313,7 +353,6 @@ pub fn hit_test_crop(rect: RectF, p: Pt, radius: f32) -> Option<Handle> {
             return Some(handle);
         }
     }
-    // Edge bands (easier to grab than a single tiny point on wide selections).
     if p.x >= rect.x + radius && p.x <= rect.right() - radius {
         if (p.y - rect.y).abs() <= radius {
             return Some(Handle::North);
@@ -396,6 +435,304 @@ pub fn apply_handle_drag(
     }
 }
 
+/// Constrain vector `(from -> to)` to the nearest 45-degree angle (for Shift+Arrow).
+pub fn constrain_angle_45(from: Pt, to: Pt) -> Pt {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-3 {
+        return to;
+    }
+    let angle = dy.atan2(dx);
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (angle / step).round() * step;
+    Pt::new(from.x + len * snapped.cos(), from.y + len * snapped.sin())
+}
+
+/// Constrain rectangle drag `(anchor -> to)` to a square (for Shift+Rect).
+pub fn constrain_square(anchor: Pt, to: Pt) -> RectF {
+    let dx = to.x - anchor.x;
+    let dy = to.y - anchor.y;
+    let side = dx.abs().max(dy.abs());
+    let x1 = anchor.x + side * dx.signum();
+    let y1 = anchor.y + side * dy.signum();
+    RectF::from_points(anchor, Pt::new(x1, y1))
+}
+
+/// Exact arrow shaft end + triangular head `[tip, left_wing, right_wing]`,
+/// shared 1:1 between Rune GPU preview (`canvas(Shape)`) and `veil-export`.
+pub fn arrow_geometry(from: Pt, to: Pt, width: f32) -> Option<(Pt, [Pt; 3])> {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let head = (width * 4.2).clamp(11.0, 34.0).min(len * 0.65);
+    let wing = head * 0.56;
+    let shaft_end = Pt::new(to.x - ux * (head * 0.72), to.y - uy * (head * 0.72));
+    let base_x = to.x - ux * head;
+    let base_y = to.y - uy * head;
+    let left = Pt::new(base_x - uy * wing, base_y + ux * wing);
+    let right = Pt::new(base_x + uy * wing, base_y - ux * wing);
+    Some((shaft_end, [to, left, right]))
+}
+
+/// Perpendicular distance from `p` to line segment `a..b`.
+pub fn point_to_segment_dist(p: Pt, a: Pt, b: Pt) -> f32 {
+    let vx = b.x - a.x;
+    let vy = b.y - a.y;
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 1e-6 {
+        return p.dist(a);
+    }
+    let t = (((p.x - a.x) * vx + (p.y - a.y) * vy) / len2).clamp(0.0, 1.0);
+    let proj = Pt::new(a.x + t * vx, a.y + t * vy);
+    p.dist(proj)
+}
+
+/// Ramer-Douglas-Peucker simplification followed by Catmull-Rom smoothing,
+/// shared 1:1 between Rune live preview and `veil-export` CPU rasterization.
+pub fn simplify_and_smooth(points: &[Pt], epsilon: f32) -> Vec<Pt> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let simplified = rdp(points, epsilon.max(0.5));
+    if simplified.len() <= 2 {
+        return simplified;
+    }
+    catmull_rom(&simplified, 4)
+}
+
+fn rdp(pts: &[Pt], epsilon: f32) -> Vec<Pt> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let first = pts[0];
+    let last = pts[pts.len() - 1];
+    let mut max_dist = 0.0f32;
+    let mut split = 0usize;
+    for (i, &p) in pts.iter().enumerate().skip(1).take(pts.len() - 2) {
+        let d = point_to_segment_dist(p, first, last);
+        if d > max_dist {
+            max_dist = d;
+            split = i;
+        }
+    }
+    if max_dist > epsilon {
+        let mut left = rdp(&pts[..=split], epsilon);
+        let right = rdp(&pts[split..], epsilon);
+        left.pop();
+        left.extend(right);
+        left
+    } else {
+        vec![first, last]
+    }
+}
+
+fn catmull_rom(pts: &[Pt], subdivisions: usize) -> Vec<Pt> {
+    let n = pts.len();
+    let mut out = Vec::with_capacity((n - 1) * subdivisions + 1);
+    for i in 0..n - 1 {
+        let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = if i + 2 >= n { pts[n - 1] } else { pts[i + 2] };
+        for s in 0..subdivisions {
+            let t = s as f32 / subdivisions as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.x)
+                    + (-p0.x + p2.x) * t
+                    + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+                    + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            out.push(Pt::new(x, y));
+        }
+    }
+    out.push(pts[n - 1]);
+    out
+}
+
+/// Hit-test whether `pt` hits `ann` within `tolerance` points (for `V` Select tool).
+pub fn hit_test_annotation(ann: &Annotation, pt: Pt, tolerance: f32) -> bool {
+    match ann {
+        Annotation::Arrow {
+            from, to, width, ..
+        } => point_to_segment_dist(pt, *from, *to) <= tolerance.max(*width * 1.5),
+        Annotation::Rect {
+            rect,
+            width,
+            filled,
+            ..
+        } => {
+            if *filled {
+                rect.contains(pt)
+            } else {
+                let tol = tolerance.max(*width);
+                let outer = RectF::new(
+                    rect.x - tol,
+                    rect.y - tol,
+                    rect.w + 2.0 * tol,
+                    rect.h + 2.0 * tol,
+                );
+                let inner = RectF::new(
+                    rect.x + tol,
+                    rect.y + tol,
+                    (rect.w - 2.0 * tol).max(0.0),
+                    (rect.h - 2.0 * tol).max(0.0),
+                );
+                outer.contains(pt) && (inner.is_empty() || !inner.contains(pt))
+            }
+        }
+        Annotation::Freehand { points, width, .. }
+        | Annotation::Highlighter { points, width, .. } => {
+            let tol = tolerance.max(*width * 0.75);
+            if points.len() == 1 {
+                return pt.dist(points[0]) <= tol;
+            }
+            points
+                .windows(2)
+                .any(|w| point_to_segment_dist(pt, w[0], w[1]) <= tol)
+        }
+        Annotation::Redact { rect, .. } => rect.contains(pt),
+        Annotation::Text {
+            pos, text, size, ..
+        } => {
+            let lines = text.lines().count().max(1) as f32;
+            let max_cols = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+            let w = (max_cols * (*size * 0.62)).max(40.0) + 16.0;
+            let h = lines * (*size * 1.35) + 10.0;
+            RectF::new(pos.x - 6.0, pos.y - 4.0, w, h).contains(pt)
+        }
+        Annotation::Step { pos, radius, .. } => pt.dist(*pos) <= *radius + tolerance * 0.5,
+    }
+}
+
+/// Translate an annotation in-place by `(dx, dy)`.
+pub fn translate_annotation(ann: &mut Annotation, dx: f32, dy: f32) {
+    match ann {
+        Annotation::Arrow { from, to, .. } => {
+            from.x += dx;
+            from.y += dy;
+            to.x += dx;
+            to.y += dy;
+        }
+        Annotation::Rect { rect, .. } | Annotation::Redact { rect, .. } => {
+            rect.x += dx;
+            rect.y += dy;
+        }
+        Annotation::Freehand { points, .. } | Annotation::Highlighter { points, .. } => {
+            for p in points {
+                p.x += dx;
+                p.y += dy;
+            }
+        }
+        Annotation::Text { pos, .. } | Annotation::Step { pos, .. } => {
+            pos.x += dx;
+            pos.y += dy;
+        }
+    }
+}
+
+/// Scale an annotation from logical monitor space into physical capture pixels.
+pub fn scale_annotation_to_physical(ann: &Annotation, monitor: &MonitorGeometry) -> Annotation {
+    let (sx, sy) = monitor.scale_xy();
+    let s = (sx + sy) * 0.5;
+    match ann {
+        Annotation::Arrow {
+            from,
+            to,
+            color,
+            width,
+        } => Annotation::Arrow {
+            from: monitor.logical_pt_to_physical_f32(*from),
+            to: monitor.logical_pt_to_physical_f32(*to),
+            color: *color,
+            width: *width * s,
+        },
+        Annotation::Rect {
+            rect,
+            color,
+            width,
+            filled,
+        } => Annotation::Rect {
+            rect: monitor.logical_rect_to_physical_f32(*rect),
+            color: *color,
+            width: *width * s,
+            filled: *filled,
+        },
+        Annotation::Freehand {
+            points,
+            color,
+            width,
+        } => Annotation::Freehand {
+            points: points
+                .iter()
+                .map(|p| monitor.logical_pt_to_physical_f32(*p))
+                .collect(),
+            color: *color,
+            width: *width * s,
+        },
+        Annotation::Highlighter {
+            points,
+            color,
+            width,
+        } => Annotation::Highlighter {
+            points: points
+                .iter()
+                .map(|p| monitor.logical_pt_to_physical_f32(*p))
+                .collect(),
+            color: *color,
+            width: *width * s,
+        },
+        Annotation::Redact { rect, kind } => Annotation::Redact {
+            rect: monitor.logical_rect_to_physical_f32(*rect),
+            kind: match *kind {
+                crate::document::RedactKind::Pixelate { block_px } => {
+                    crate::document::RedactKind::Pixelate {
+                        block_px: ((block_px as f32) * s).round().max(2.0) as u32,
+                    }
+                }
+                crate::document::RedactKind::Blur { radius } => crate::document::RedactKind::Blur {
+                    radius: ((radius as f32) * s).round().max(1.0) as u32,
+                },
+            },
+        },
+        Annotation::Text {
+            pos,
+            text,
+            color,
+            size,
+            bg,
+        } => Annotation::Text {
+            pos: monitor.logical_pt_to_physical_f32(*pos),
+            text: text.clone(),
+            color: *color,
+            size: *size * s,
+            bg: *bg,
+        },
+        Annotation::Step {
+            pos,
+            number,
+            color,
+            radius,
+        } => Annotation::Step {
+            pos: monitor.logical_pt_to_physical_f32(*pos),
+            number: *number,
+            color: *color,
+            radius: *radius * s,
+        },
+    }
+}
+
 /// Placement of the contextual floating action bar relative to the crop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ToolbarPlacement {
@@ -441,7 +778,8 @@ pub fn place_toolbar(
         }
     } else {
         let inside_x = (crop.right() - bar_w - GAP).clamp(EDGE, (view_w - bar_w - EDGE).max(EDGE));
-        let inside_y = (crop.bottom() - bar_h - GAP).clamp(EDGE, (view_h - bar_h - EDGE).max(EDGE));
+        let inside_y =
+            (crop.bottom() - bar_h - GAP).clamp(EDGE, (view_h - bar_h - EDGE).max(EDGE));
         ToolbarAnchor {
             x: inside_x,
             y: inside_y,
@@ -502,6 +840,7 @@ pub fn place_loupe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixel::Rgba8;
 
     fn monitor(logical_w: u32, logical_h: u32, phys_w: u32, phys_h: u32, scale: f64) -> MonitorGeometry {
         MonitorGeometry {
@@ -580,5 +919,37 @@ mod tests {
 
         let resized = apply_handle_drag(r, Handle::SouthEast, -50.0, 25.0, 1280.0, 720.0);
         assert_eq!(resized, RectF::new(100.0, 100.0, 150.0, 175.0));
+    }
+
+    #[test]
+    fn shared_arrow_smoothing_and_annotation_hit_test() {
+        let (shaft_end, head) = arrow_geometry(Pt::new(0.0, 0.0), Pt::new(100.0, 0.0), 4.0).unwrap();
+        assert!(shaft_end.x > 70.0 && shaft_end.x < 100.0);
+        assert_eq!(head[0], Pt::new(100.0, 0.0));
+
+        let snapped = constrain_angle_45(Pt::new(0.0, 0.0), Pt::new(100.0, 12.0));
+        assert!(snapped.y.abs() < 1e-3);
+
+        let raw = vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(10.0, 0.2),
+            Pt::new(20.0, 15.0),
+            Pt::new(40.0, 5.0),
+        ];
+        let smooth = simplify_and_smooth(&raw, 1.5);
+        assert!(smooth.len() >= 5);
+        assert_eq!(smooth[0], raw[0]);
+        assert_eq!(*smooth.last().unwrap(), raw[3]);
+
+        let mut step = Annotation::Step {
+            pos: Pt::new(50.0, 50.0),
+            number: 1,
+            color: Rgba8::rgb(229, 72, 77),
+            radius: 14.0,
+        };
+        assert!(hit_test_annotation(&step, Pt::new(54.0, 52.0), 6.0));
+        assert!(!hit_test_annotation(&step, Pt::new(100.0, 100.0), 6.0));
+        translate_annotation(&mut step, 10.0, -5.0);
+        assert!(hit_test_annotation(&step, Pt::new(60.0, 45.0), 6.0));
     }
 }

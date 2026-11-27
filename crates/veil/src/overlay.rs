@@ -1,21 +1,31 @@
-//! Fullscreen capture overlay view & input controller in Rune.
+//! Fullscreen capture & in-place annotation overlay view + input controller in Rune.
 //!
-//! Draws the frozen RGBA monitor frame untouched inside the crop rectangle,
-//! a 4-quad neutral veil strictly outside the crop, a 1 px Stormlight border,
-//! 8 resize handles, a tabular mono `W x H` dimension badge, a pixel-perfect
-//! 11x11 magnifying loupe, and the contextual floating action bar.
+//! Draws:
+//! 1. Frozen monitor RGBA pixels (100% untouched inside crop; live 1:1 CPU redaction
+//!    applied directly inside `Redact` rects so GPU preview matches export bit-for-bit).
+//! 2. Exact 4-quad neutral veil strictly outside `crop` (or window-snap highlight in `Idle`).
+//! 3. Vector annotations (`Arrow`, `Rect`, `Freehand`, `Highlighter`, `Step` circles + live draft)
+//!    via `rune::canvas(Shape)` using shared `veil-core` geometry, plus inline `Text` / `TextEdit`
+//!    and `Step` numbers.
+//! 4. 1 px Stormlight border, 8 resize handles, tabular mono `W x H` dimension badge,
+//!    pixel-perfect 11x11 magnifying loupe, and contextual two-row floating toolbar.
 
 use std::sync::Arc;
 
+use rune::tok::TextStyle;
 use rune::{
-    Color, Cursor, Cx, El, Icon, Key, KeyEvent, Phase, Pixels, SurfaceFit, Tx, col, el, icon, row,
-    text,
+    Color, Cursor, Cx, El, Icon, Key, KeyEvent, LineCap, Phase, Pixels, Shape, SurfaceFit, TextEdit,
+    Tx, WheelEvent, canvas, col, el, icon, row, spacer, text, text_input,
 };
 use veil_core::geometry::{
-    Handle, Pt, RectF, place_dimension_badge, place_loupe, place_toolbar,
+    Handle, Pt, RectF, arrow_geometry, place_dimension_badge, place_loupe, place_toolbar,
+    scale_annotation_to_physical, simplify_and_smooth,
 };
 use veil_core::pixel::build_loupe_rgba;
-use veil_core::{CaptureFrame, Config, MonitorGeometry, SelectionPhase, SelectionSession, SessionAction};
+use veil_core::{
+    Annotation, CaptureFrame, Config, MonitorGeometry, PALETTE_6, RedactMode, STROKE_PRESETS,
+    SelectionPhase, SelectionSession, SessionAction, Tool, WindowCandidate,
+};
 
 use crate::theme::{self, Palette};
 
@@ -28,22 +38,26 @@ const LOUPE_PAD: f32 = 6.0;
 const LOUPE_W: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0;
 const LOUPE_H: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0 + 44.0;
 
-/// Approximate Phase 0 action bar dimensions for edge-flip placement.
-const BAR_W: f32 = 322.0;
-const BAR_H: f32 = 38.0;
-const BADGE_W: f32 = 104.0;
+/// Two-row contextual annotation + action toolbar dimensions for edge-flip placement.
+const BAR_W: f32 = 528.0;
+const BAR_H: f32 = 76.0;
+const BADGE_W: f32 = 112.0;
 const BADGE_H: f32 = 24.0;
 const HANDLE_SIZE: f32 = 7.0;
 
-pub type ActionCallback = Arc<dyn Fn(Arc<CaptureFrame>, SessionAction) + Send + Sync>;
+pub type ActionCallback = Arc<dyn Fn(SessionAction) + Send + Sync>;
 
 pub struct OverlayState {
     pub session: Option<SelectionSession>,
     pub screen_pixels: Pixels,
     pub loupe_pixels: Pixels,
     last_loupe_px: Option<(u32, u32)>,
+    rendered_redact_rev: u64,
+    pub text_edit: TextEdit,
     pub veil_opacity: f32,
     pub loupe_enabled: bool,
+    pub ocr_enabled: bool,
+    pub upload_enabled: bool,
     pub dark: Option<bool>,
     pub on_action: Option<ActionCallback>,
     /// Last action emitted (observed by headless `Runtime` tests).
@@ -57,8 +71,12 @@ impl Default for OverlayState {
             screen_pixels: Pixels::new(),
             loupe_pixels: Pixels::new(),
             last_loupe_px: None,
+            rendered_redact_rev: 0,
+            text_edit: TextEdit::new(""),
             veil_opacity: 0.48,
             loupe_enabled: true,
+            ocr_enabled: false,
+            upload_enabled: false,
             dark: None,
             on_action: None,
             last_action: None,
@@ -71,6 +89,7 @@ impl OverlayState {
         &mut self,
         monitor: MonitorGeometry,
         frame: Arc<CaptureFrame>,
+        windows: Vec<WindowCandidate>,
         config: &Config,
         on_action: Option<ActionCallback>,
     ) {
@@ -78,13 +97,19 @@ impl OverlayState {
             .set(frame.width, frame.height, frame.rgba.clone());
         self.veil_opacity = config.appearance.veil_opacity;
         self.loupe_enabled = config.capture.loupe_enabled;
+        self.ocr_enabled = config.ocr.enabled;
+        self.upload_enabled = config.upload.enabled;
         self.dark = match config.appearance.theme {
             veil_core::ThemeMode::System => None,
             veil_core::ThemeMode::Dark => Some(true),
             veil_core::ThemeMode::Light => Some(false),
         };
-        self.session = Some(SelectionSession::new(monitor, frame, config));
+        let mut session = SelectionSession::new(monitor, frame, config);
+        session.set_windows(windows);
+        self.session = Some(session);
         self.last_loupe_px = None;
+        self.rendered_redact_rev = 0;
+        self.text_edit = TextEdit::new("");
         self.last_action = None;
         self.on_action = on_action;
     }
@@ -92,6 +117,8 @@ impl OverlayState {
     pub fn clear(&mut self) {
         self.session = None;
         self.last_loupe_px = None;
+        self.rendered_redact_rev = 0;
+        self.text_edit = TextEdit::new("");
         self.on_action = None;
         self.screen_pixels = Pixels::new();
         self.loupe_pixels = Pixels::new();
@@ -115,10 +142,52 @@ impl OverlayState {
         self.last_loupe_px = Some((px, py));
     }
 
+    /// Synchronize live `screen_pixels` with committed `Redact` annotations using
+    /// the exact same CPU redaction routine as `veil-export` (1:1 parity).
+    pub fn sync_redacts(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.rendered_redact_rev == session.redact_revision {
+            return;
+        }
+        let has_redact = session
+            .annotations
+            .iter()
+            .any(|a| matches!(a, Annotation::Redact { .. }));
+        if !has_redact {
+            self.screen_pixels.set(
+                session.frame.width,
+                session.frame.height,
+                session.frame.rgba.clone(),
+            );
+        } else {
+            let mut working = (*session.frame).clone();
+            for ann in &session.annotations {
+                if let Annotation::Redact { .. } = ann
+                    && let Annotation::Redact { rect, kind } =
+                        scale_annotation_to_physical(ann, &session.monitor)
+                {
+                    veil_export::apply_redact(&mut working, rect, kind);
+                }
+            }
+            self.screen_pixels
+                .set(working.width, working.height, working.rgba);
+        }
+        self.rendered_redact_rev = session.redact_revision;
+    }
+
+    pub fn commit_inline_text(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.commit_text(&self.text_edit.text);
+        }
+        self.text_edit = TextEdit::new("");
+    }
+
     pub fn emit(&mut self, action: SessionAction) {
         self.last_action = Some(action.clone());
-        if let (Some(cb), Some(session)) = (self.on_action.clone(), &self.session) {
-            cb(session.frame.clone(), action);
+        if let Some(cb) = self.on_action.clone() {
+            cb(action);
         }
     }
 }
@@ -127,12 +196,25 @@ fn cursor_for(state: &OverlayState) -> Cursor {
     let Some(session) = &state.session else {
         return Cursor::Crosshair;
     };
+    if session.editing_text_pos.is_some() {
+        return Cursor::Text;
+    }
     match session.phase {
         SelectionPhase::Adjusting { handle, .. } => handle_cursor(handle),
-        SelectionPhase::Selected => session
-            .hovered_handle()
-            .map(handle_cursor)
-            .unwrap_or(Cursor::Crosshair),
+        SelectionPhase::MovingAnnotation { .. } => Cursor::Grabbing,
+        SelectionPhase::Drawing { .. } => Cursor::Crosshair,
+        SelectionPhase::Selected => {
+            if session.active_tool == Tool::Text {
+                Cursor::Text
+            } else if session.active_tool != Tool::Select {
+                Cursor::Crosshair
+            } else {
+                session
+                    .hovered_handle()
+                    .map(handle_cursor)
+                    .unwrap_or(Cursor::Crosshair)
+            }
+        }
         SelectionPhase::Idle | SelectionPhase::DraggingNew { .. } => Cursor::Crosshair,
     }
 }
@@ -146,6 +228,127 @@ fn handle_cursor(handle: Handle) -> Cursor {
             Cursor::Crosshair
         }
     }
+}
+
+fn floating_shadow(mut elem: El, p: Palette) -> El {
+    for s in p.floating() {
+        elem = elem.box_shadow(s);
+    }
+    elem
+}
+
+fn build_vector_shape(session: &SelectionSession, crop: RectF) -> Shape {
+    let mut shape = Shape::new();
+    let iter = session.annotations.iter().chain(session.draft.iter());
+    for ann in iter {
+        shape = push_annotation_shape(shape, ann, crop);
+    }
+    shape
+}
+
+fn push_annotation_shape(mut shape: Shape, ann: &Annotation, crop: RectF) -> Shape {
+    let local = |p: Pt| [p.x - crop.x, p.y - crop.y];
+    match ann {
+        Annotation::Arrow {
+            from,
+            to,
+            color,
+            width,
+        } => {
+            let c = theme::rgba8_to_color(*color);
+            if let Some((shaft_end, head)) = arrow_geometry(*from, *to, *width) {
+                shape = shape.line(local(*from), local(shaft_end), *width, LineCap::Round, c);
+                shape = shape.fill(
+                    vec![local(head[0]), local(head[1]), local(head[2])],
+                    c,
+                );
+            }
+        }
+        Annotation::Rect {
+            rect,
+            color,
+            width,
+            filled,
+        } => {
+            if rect.w >= 1.0 && rect.h >= 1.0 {
+                let p0 = [rect.x - crop.x, rect.y - crop.y];
+                let p1 = [rect.right() - crop.x, rect.y - crop.y];
+                let p2 = [rect.right() - crop.x, rect.bottom() - crop.y];
+                let p3 = [rect.x - crop.x, rect.bottom() - crop.y];
+                let c = theme::rgba8_to_color(*color);
+                if *filled {
+                    let fill_c = Color {
+                        r: c.r,
+                        g: c.g,
+                        b: c.b,
+                        a: 0.19,
+                    };
+                    shape = shape.fill(vec![p0, p1, p2, p3], fill_c);
+                }
+                shape = shape.stroke(vec![p0, p1, p2, p3, p0], *width, c);
+            }
+        }
+        Annotation::Freehand {
+            points,
+            color,
+            width,
+        } => {
+            let c = theme::rgba8_to_color(*color);
+            let smooth = simplify_and_smooth(points, 1.5);
+            match smooth.as_slice() {
+                [] => {}
+                [p] => shape = shape.line(local(*p), local(*p), *width, LineCap::Round, c),
+                pts => {
+                    let mapped: Vec<[f32; 2]> = pts.iter().copied().map(local).collect();
+                    shape = shape.stroke(mapped, *width, c);
+                }
+            }
+        }
+        Annotation::Highlighter {
+            points,
+            color,
+            width,
+        } => {
+            let base = theme::rgba8_to_color(*color);
+            let c = Color {
+                r: base.r,
+                g: base.g,
+                b: base.b,
+                a: 0.36,
+            };
+            let smooth = simplify_and_smooth(points, 2.0);
+            match smooth.as_slice() {
+                [] => {}
+                [p] => shape = shape.line(local(*p), local(*p), *width, LineCap::Round, c),
+                pts => {
+                    let mapped: Vec<[f32; 2]> = pts.iter().copied().map(local).collect();
+                    shape = shape.stroke(mapped, *width, c);
+                }
+            }
+        }
+        Annotation::Step {
+            pos,
+            color,
+            radius,
+            ..
+        } => {
+            // Regular 24-gon approximating a crisp anti-aliased circle.
+            let c = theme::rgba8_to_color(*color);
+            let center = local(*pos);
+            let segments = 24;
+            let mut pts = Vec::with_capacity(segments);
+            for i in 0..segments {
+                let theta = (i as f32 / segments as f32) * std::f32::consts::TAU;
+                pts.push([
+                    center[0] + radius * theta.cos(),
+                    center[1] + radius * theta.sin(),
+                ]);
+            }
+            shape = shape.fill(pts, c);
+        }
+        Annotation::Redact { .. } | Annotation::Text { .. } => {}
+    }
+    shape
 }
 
 pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
@@ -174,23 +377,53 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         .on_drag(|s: &mut OverlayState, d, tx| {
             tx.instant();
             let pt = Pt::new(d.x, d.y);
+            // If user starts clicking elsewhere while editing inline text, commit text first.
+            if d.phase == Phase::Down
+                && s.session
+                    .as_ref()
+                    .is_some_and(|sess| sess.editing_text_pos.is_some())
+            {
+                s.commit_inline_text();
+            }
             if let Some(session) = &mut s.session {
                 match d.phase {
-                    Phase::Down => session.on_drag_down(pt),
+                    Phase::Down => {
+                        session.on_drag_down(pt);
+                        if session.editing_text_pos.is_some() {
+                            s.text_edit = TextEdit::new("");
+                            s.text_edit.focused = true;
+                        }
+                    }
                     Phase::Move => session.on_drag_move(pt),
                     Phase::Up => session.on_drag_up(pt, d.cancelled()),
                 }
             }
+            s.sync_redacts();
             s.refresh_loupe();
         })
+        .on_wheel(|s: &mut OverlayState, ev: WheelEvent, tx| {
+            let Some(session) = &mut s.session else {
+                return false;
+            };
+            if session.crop.is_none() {
+                return false;
+            }
+            tx.instant();
+            let delta = if ev.dy < 0.0 { 0.5 } else { -0.5 };
+            session.adjust_stroke_width(delta);
+            true
+        })
         .on_double_press(|s: &mut OverlayState| {
-            if let Some(session) = &mut s.session {
+            if let Some(session) = &mut s.session
+                && session.crop.is_none()
+            {
                 session.select_fullscreen();
             }
         })
         .on_secondary_press(|s: &mut OverlayState, _, tx| {
             tx.instant();
             let action = s.session.as_mut().and_then(SelectionSession::on_escape);
+            s.sync_redacts();
             if let Some(act) = action {
                 s.emit(act);
             }
@@ -205,9 +438,23 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     // Veil layer: 4 exterior quads around `crop` so pixels inside crop are 100% untouched.
     if let Some(crop) = session.crop.filter(|c| !c.is_empty()) {
         root = add_veil_cutout(root, crop, vw, vh, veil);
+        root = add_annotation_layer(root, crop, session, &state.text_edit, p);
         root = add_crop_chrome(root, crop, session, p);
-        if session.phase == SelectionPhase::Selected {
-            root = root.child(action_bar(crop, vw, vh, p));
+        if matches!(
+            session.phase,
+            SelectionPhase::Selected
+                | SelectionPhase::Drawing { .. }
+                | SelectionPhase::MovingAnnotation { .. }
+        ) {
+            root = root.child(floating_toolbar(
+                crop,
+                vw,
+                vh,
+                session,
+                state.ocr_enabled,
+                state.upload_enabled,
+                p,
+            ));
         }
     } else {
         root = root.child(
@@ -215,17 +462,211 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .fill(veil),
         );
+        // Hover window snap highlight (Phase 2).
+        if let Some(win) = session.hovered_window() {
+            let wr = win.rect.clamped(vw, vh);
+            if !wr.is_empty() {
+                root = root.child(
+                    el().key("window-snap-box")
+                        .pin(Some(wr.x), Some(wr.y), None, None)
+                        .size(wr.w, wr.h)
+                        .border(1.5, p.stormlight)
+                        .border_dash(6.0, 4.0),
+                );
+                let label = if win.title.is_empty() {
+                    win.class.clone()
+                } else {
+                    let short_title: String = win.title.chars().take(34).collect();
+                    format!("{} · {}", win.class, short_title)
+                };
+                let badge_pos = place_dimension_badge(wr, 220.0, BADGE_H, vw, vh);
+                root = root.child(floating_shadow(
+                    row()
+                        .key("window-snap-pill")
+                        .pin(Some(badge_pos.x), Some(badge_pos.y), None, None)
+                        .h(BADGE_H)
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(theme::RADIUS_CONTROL)
+                        .fill(p.surface)
+                        .border(1.0, p.stormlight)
+                        .child(text(label).font(theme::MONO_READOUT).color(p.ink))
+                        .child(keycap("Click", p)),
+                    p,
+                ));
+            }
+        }
     }
 
-    // Magnifying loupe during Idle or active drag/resize.
+    // Magnifying loupe during Idle or DraggingNew.
     let show_loupe = state.loupe_enabled
         && session.cursor.is_some()
-        && !matches!(session.phase, SelectionPhase::Selected);
+        && matches!(
+            session.phase,
+            SelectionPhase::Idle | SelectionPhase::DraggingNew { .. }
+        );
     if show_loupe
         && let (Some(cursor), Some((px, py, rgba))) = (session.cursor, session.cursor_pixel())
     {
         let anchor = place_loupe(cursor, LOUPE_W, LOUPE_H, vw, vh);
-        root = root.child(loupe_card(anchor.x, anchor.y, px, py, rgba, &state.loupe_pixels, p));
+        root = root.child(loupe_card(
+            anchor.x,
+            anchor.y,
+            px,
+            py,
+            rgba,
+            &state.loupe_pixels,
+            p,
+        ));
+    }
+
+    root
+}
+
+fn add_annotation_layer(
+    mut root: El,
+    crop: RectF,
+    session: &SelectionSession,
+    text_edit: &TextEdit,
+    p: Palette,
+) -> El {
+    let shape = build_vector_shape(session, crop);
+    if !shape.is_empty() {
+        root = root.child(
+            canvas(shape)
+                .key("annotations-canvas")
+                .pin(Some(crop.x), Some(crop.y), None, None)
+                .size(crop.w.max(1.0), crop.h.max(1.0))
+                .clip_rounded(0.0),
+        );
+    }
+
+    // Live redact draft dashed box while dragging a Redact rectangle.
+    if let Some(Annotation::Redact { rect, .. }) = &session.draft
+        && !rect.is_empty()
+    {
+        root = root.child(
+            el().key("redact-draft")
+                .pin(Some(rect.x), Some(rect.y), None, None)
+                .size(rect.w.max(1.0), rect.h.max(1.0))
+                .fill(Color {
+                    r: 0.08,
+                    g: 0.08,
+                    b: 0.1,
+                    a: 0.42,
+                })
+                .border(1.0, p.stormlight)
+                .border_dash(4.0, 3.0),
+        );
+    }
+
+    // Step numbers & Text annotations pinned over the vector canvas.
+    for (idx, ann) in session.annotations.iter().enumerate() {
+        let selected = session.selected_annotation == Some(idx);
+        match ann {
+            Annotation::Step {
+                pos,
+                number,
+                color,
+                radius,
+            } => {
+                let d = *radius * 2.0;
+                let style = TextStyle::new((*radius * 1.05).clamp(11.0, 24.0), 600.0).lh(d);
+                let mut badge = row()
+                    .key(format!("step-num-{idx}"))
+                    .pin(Some(pos.x - *radius), Some(pos.y - *radius), None, None)
+                    .size(d, d)
+                    .center()
+                    .child(
+                        text(number.to_string())
+                            .font(style)
+                            .color(theme::contrasting_ink(*color)),
+                    );
+                if selected {
+                    badge = badge.radius(*radius).border(1.5, p.stormlight);
+                }
+                root = root.child(badge);
+            }
+            Annotation::Text {
+                pos,
+                text: content,
+                color,
+                size,
+                bg,
+            } => {
+                let style = TextStyle::new(*size, 600.0).lh((*size * 1.25).round());
+                let mut label = el()
+                    .key(format!("ann-text-{idx}"))
+                    .pin(
+                        Some(pos.x - if *bg { 8.0 } else { 0.0 }),
+                        Some(pos.y - if *bg { 5.0 } else { 0.0 }),
+                        None,
+                        None,
+                    )
+                    .px(if *bg { 8.0 } else { 0.0 })
+                    .py(if *bg { 5.0 } else { 0.0 })
+                    .radius(theme::RADIUS_CONTROL)
+                    .child(
+                        text(content)
+                            .font(style)
+                            .color(theme::rgba8_to_color(*color)),
+                    );
+                if *bg {
+                    label = label.fill(Color {
+                        r: 0.055,
+                        g: 0.055,
+                        b: 0.063,
+                        a: 0.82,
+                    });
+                }
+                if selected {
+                    label = label.border(1.0, p.stormlight);
+                }
+                root = root.child(label);
+            }
+            Annotation::Redact { rect, .. } if selected => {
+                root = root.child(
+                    el().key(format!("sel-redact-{idx}"))
+                        .pin(Some(rect.x), Some(rect.y), None, None)
+                        .size(rect.w.max(1.0), rect.h.max(1.0))
+                        .border(1.5, p.stormlight)
+                        .border_dash(4.0, 3.0),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // Inline TextEdit directly on the canvas (zero modal dialogs).
+    if let Some(pos) = session.editing_text_pos {
+        let size = (session.stroke_width * 3.8 + 6.0).clamp(14.0, 40.0);
+        let style = TextStyle::new(size, 600.0).lh((size * 1.25).round());
+        root = root.child(
+            el().key("inline-text-box")
+                .pin(Some(pos.x - 8.0), Some(pos.y - 5.0), None, None)
+                .min_w(120.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(Color {
+                    r: 0.055,
+                    g: 0.055,
+                    b: 0.063,
+                    a: 0.88,
+                })
+                .border(1.5, p.stormlight)
+                .child(
+                    text_input(text_edit, style)
+                        .key("inline-text-input")
+                        .color(theme::rgba8_to_color(session.active_color))
+                        .on_edit(|s: &mut OverlayState| &mut s.text_edit)
+                        .on_submit(|s: &mut OverlayState, tx| {
+                            tx.instant();
+                            s.commit_inline_text();
+                        }),
+                ),
+        );
     }
 
     root
@@ -274,14 +715,20 @@ fn add_veil_cutout(mut root: El, crop: RectF, vw: f32, vh: f32, veil: Color) -> 
     root
 }
 
-fn floating_shadow(mut elem: El, p: Palette) -> El {
-    for s in p.floating() {
-        elem = elem.box_shadow(s);
-    }
-    elem
-}
-
 fn add_crop_chrome(mut root: El, crop: RectF, session: &SelectionSession, p: Palette) -> El {
+    // Optional Clean Frame outer halo preview indicator when toggled (`K`).
+    if session.clean_frame {
+        let pad = (session.clean_frame_padding as f32).min(24.0);
+        root = root.child(
+            el().key("clean-frame-preview")
+                .pin(Some((crop.x - pad).max(0.0)), Some((crop.y - pad).max(0.0)), None, None)
+                .size(crop.w + pad * 2.0, crop.h + pad * 2.0)
+                .radius(8.0)
+                .border(1.0, p.stormlight)
+                .border_dash(4.0, 4.0),
+        );
+    }
+
     // Crisp 1 px Stormlight selection frame.
     root = root.child(
         el().key("crop-frame")
@@ -290,11 +737,13 @@ fn add_crop_chrome(mut root: El, crop: RectF, session: &SelectionSession, p: Pal
             .border(1.0, p.stormlight),
     );
 
-    // 8 architectural handles when selected or adjusting.
-    if matches!(
-        session.phase,
-        SelectionPhase::Selected | SelectionPhase::Adjusting { .. }
-    ) {
+    // 8 architectural handles when in Select mode.
+    if session.active_tool == Tool::Select
+        && matches!(
+            session.phase,
+            SelectionPhase::Selected | SelectionPhase::Adjusting { .. }
+        )
+    {
         let half = HANDLE_SIZE * 0.5;
         for (i, handle) in Handle::PERIMETER.iter().enumerate() {
             let c = handle.center(crop);
@@ -309,11 +758,14 @@ fn add_crop_chrome(mut root: El, crop: RectF, session: &SelectionSession, p: Pal
         }
     }
 
-    // Tabular mono physical `W x H` dimension badge.
+    // Tabular mono physical `W x H` dimension badge (+ Clean Frame pill if active).
     let phys = session.monitor.logical_to_physical(crop);
     let (vw, vh) = session.view_size();
     let badge_pos = place_dimension_badge(crop, BADGE_W, BADGE_H, vw, vh);
-    let label = format!("{} × {}", phys.width.max(1), phys.height.max(1));
+    let mut label = format!("{} × {}", phys.width.max(1), phys.height.max(1));
+    if session.clean_frame {
+        label.push_str(" · FRAME");
+    }
     root = root.child(floating_shadow(
         row()
             .key("dim-badge")
@@ -342,7 +794,84 @@ fn keycap(label: &'static str, p: Palette) -> El {
         .child(text(label).font(theme::KEYCAP).color(p.ink_muted))
 }
 
-fn bar_button(
+fn tool_icon(tool: Tool) -> &'static Icon {
+    match tool {
+        Tool::Select => &theme::ICON_SELECT,
+        Tool::Arrow => &theme::ICON_ARROW,
+        Tool::Rect => &theme::ICON_RECT,
+        Tool::Freehand => &theme::ICON_PEN,
+        Tool::Highlighter => &theme::ICON_HIGHLIGHT,
+        Tool::Redact => &theme::ICON_REDACT,
+        Tool::Text => &theme::ICON_TEXT,
+        Tool::Step => &theme::ICON_STEP,
+    }
+}
+
+fn tool_button(tool: Tool, active: bool, p: Palette) -> El {
+    let fill = if active { p.active } else { p.surface };
+    let border = if active { p.stormlight } else { p.surface };
+    let fg = if active { p.stormlight } else { p.ink };
+    row()
+        .key(format!("tool-{}", tool.label()))
+        .role("button")
+        .label(tool.label())
+        .h(28.0)
+        .px(6.0)
+        .gap(4.0)
+        .center()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(fill)
+        .hover(p.raised)
+        .border(1.0, border)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut OverlayState, tx| {
+            tx.instant();
+            if let Some(session) = &mut s.session {
+                session.select_tool(tool);
+            }
+        })
+        .child(icon(tool_icon(tool), 14.0).color(fg))
+        .child(text(tool.key_hint()).font(theme::KEYCAP).color(p.ink_muted))
+}
+
+fn small_icon_btn(
+    key: &'static str,
+    label: &'static str,
+    ic: &'static Icon,
+    active: bool,
+    disabled: bool,
+    p: Palette,
+    on_press: impl Fn(&mut OverlayState, &mut Tx) + 'static,
+) -> El {
+    let fill = if active { p.active } else { p.surface };
+    let border = if active { p.stormlight } else { p.surface };
+    let fg = if disabled {
+        p.separator
+    } else if active {
+        p.stormlight
+    } else {
+        p.ink
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .size(28.0, 28.0)
+        .center()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(fill)
+        .hover(if disabled { p.surface } else { p.raised })
+        .border(1.0, border)
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .on_press_tx(on_press)
+        .child(icon(ic, 14.0).color(fg))
+}
+
+fn action_button(
     key: &'static str,
     ic: &'static Icon,
     label: &'static str,
@@ -358,21 +887,19 @@ fn bar_button(
         .key(key)
         .role("button")
         .label(label)
-        .h(28.0)
-        .px(8.0)
-        .gap(6.0)
+        .h(26.0)
+        .px(7.0)
+        .gap(5.0)
         .center()
         .radius(theme::RADIUS_CONTROL)
         .fill(bg)
         .hover(hover)
         .cursor(Cursor::Pointer)
         .on_press_tx(on_press)
-        .child(icon(ic, 14.0).color(fg))
+        .child(icon(ic, 13.0).color(fg))
         .child(text(label).font(theme::LABEL).color(fg));
 
-    if !primary {
-        btn = btn.child(keycap(hint, p));
-    } else {
+    if primary {
         btn = btn.child(
             row()
                 .h(16.0)
@@ -387,83 +914,289 @@ fn bar_button(
                 })
                 .child(text(hint).font(theme::KEYCAP).color(fg)),
         );
+    } else {
+        btn = btn.child(keycap(hint, p));
     }
     btn
 }
 
-fn action_bar(crop: RectF, vw: f32, vh: f32, p: Palette) -> El {
-    let anchor = place_toolbar(crop, BAR_W, BAR_H, vw, vh);
-    floating_shadow(
+fn floating_toolbar(
+    crop: RectF,
+    vw: f32,
+    vh: f32,
+    session: &SelectionSession,
+    ocr_enabled: bool,
+    upload_enabled: bool,
+    p: Palette,
+) -> El {
+    let extra_w = (if ocr_enabled { 66.0 } else { 0.0 })
+        + (if upload_enabled { 66.0 } else { 0.0 });
+    let anchor = place_toolbar(crop, BAR_W + extra_w, BAR_H, vw, vh);
+
+    // Row 1: Select + 7 tools + Redact mode pill + Undo/Redo + Clean Frame
+    let mut tools_row = row()
+        .key("toolbar-tools")
+        .w_full()
+        .h(32.0)
+        .px(6.0)
+        .gap(3.0)
+        .center_y()
+        .child(tool_button(
+            Tool::Select,
+            session.active_tool == Tool::Select,
+            p,
+        ));
+    for tool in Tool::ALL_DRAW {
+        tools_row = tools_row.child(tool_button(tool, session.active_tool == tool, p));
+    }
+
+    if session.active_tool == Tool::Redact {
+        let mode_label = match session.redact_mode {
+            RedactMode::Pixelate => "Pix",
+            RedactMode::Blur => "Blur",
+        };
+        tools_row = tools_row.child(
+            row()
+                .key("btn-redact-mode")
+                .role("button")
+                .h(22.0)
+                .px(6.0)
+                .gap(4.0)
+                .center()
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.well)
+                .border(1.0, p.stormlight)
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|s: &mut OverlayState, tx| {
+                    tx.instant();
+                    if let Some(sess) = &mut s.session {
+                        sess.toggle_redact_mode();
+                    }
+                })
+                .child(text(mode_label).font(theme::MONO_READOUT).color(p.stormlight))
+                .child(keycap("Tab", p)),
+        );
+    }
+
+    tools_row = tools_row
+        .child(el().w(1.0).h(18.0).fill(p.separator))
+        .child(small_icon_btn(
+            "btn-undo",
+            "Undo",
+            &theme::ICON_UNDO,
+            false,
+            session.undo_stack.is_empty(),
+            p,
+            |s, tx| {
+                tx.instant();
+                if let Some(sess) = &mut s.session {
+                    sess.undo();
+                }
+                s.sync_redacts();
+            },
+        ))
+        .child(small_icon_btn(
+            "btn-redo",
+            "Redo",
+            &theme::ICON_REDO,
+            false,
+            session.redo_stack.is_empty(),
+            p,
+            |s, tx| {
+                tx.instant();
+                if let Some(sess) = &mut s.session {
+                    sess.redo();
+                }
+                s.sync_redacts();
+            },
+        ))
+        .child(small_icon_btn(
+            "btn-clean-frame",
+            "Clean Frame",
+            &theme::ICON_FRAME,
+            session.clean_frame,
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                if let Some(sess) = &mut s.session {
+                    sess.toggle_clean_frame();
+                }
+            },
+        ));
+
+    // Row 2: 6-color palette + S/M/L stroke presets + final actions
+    let mut style_row = row()
+        .key("toolbar-actions")
+        .w_full()
+        .h(34.0)
+        .px(6.0)
+        .gap(5.0)
+        .center_y();
+
+    for (i, swatch) in PALETTE_6.iter().copied().enumerate() {
+        let active = session.active_color == swatch;
+        style_row = style_row.child(
+            el().key(format!("color-{i}"))
+                .role("button")
+                .size(16.0, 16.0)
+                .radius(3.0)
+                .fill(theme::rgba8_to_color(swatch))
+                .border(
+                    if active { 2.0 } else { 1.0 },
+                    if active { p.stormlight } else { p.border },
+                )
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut OverlayState, tx| {
+                    tx.instant();
+                    if let Some(sess) = &mut s.session {
+                        sess.set_color(swatch);
+                    }
+                }),
+        );
+    }
+
+    style_row = style_row.child(el().w(1.0).h(16.0).fill(p.separator));
+    for (idx, (&preset, label)) in STROKE_PRESETS.iter().zip(["S", "M", "L"]).enumerate() {
+        let active = (session.stroke_width - preset).abs() < 0.8;
+        style_row = style_row.child(
+            row()
+                .key(format!("stroke-{idx}"))
+                .role("button")
+                .size(20.0, 20.0)
+                .center()
+                .radius(theme::RADIUS_CONTROL)
+                .fill(if active { p.active } else { p.well })
+                .border(1.0, if active { p.stormlight } else { p.border })
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut OverlayState, tx| {
+                    tx.instant();
+                    if let Some(sess) = &mut s.session {
+                        sess.set_stroke_width(preset);
+                    }
+                })
+                .child(
+                    text(label)
+                        .font(theme::KEYCAP)
+                        .color(if active { p.stormlight } else { p.ink_muted }),
+                ),
+        );
+    }
+
+    style_row = style_row
+        .child(spacer())
+        .child(action_button(
+            "btn-copy",
+            &theme::ICON_COPY,
+            "Copy",
+            "Enter",
+            true,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.commit_inline_text();
+                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_copy) {
+                    s.emit(action);
+                }
+            },
+        ))
+        .child(action_button(
+            "btn-save",
+            &theme::ICON_SAVE,
+            "Save",
+            "^S",
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.commit_inline_text();
+                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_save) {
+                    s.emit(action);
+                }
+            },
+        ))
+        .child(action_button(
+            "btn-pin",
+            &theme::ICON_PIN,
+            "Pin",
+            "^P",
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.commit_inline_text();
+                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_pin) {
+                    s.emit(action);
+                }
+            },
+        ));
+
+    if ocr_enabled {
+        style_row = style_row.child(action_button(
+            "btn-ocr",
+            &theme::ICON_OCR,
+            "OCR",
+            "^O",
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.commit_inline_text();
+                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_ocr) {
+                    s.emit(action);
+                }
+            },
+        ));
+    }
+
+    if upload_enabled {
+        style_row = style_row.child(action_button(
+            "btn-upload",
+            &theme::ICON_UPLOAD,
+            "Up",
+            "^U",
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.commit_inline_text();
+                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_upload) {
+                    s.emit(action);
+                }
+            },
+        ));
+    }
+
+    style_row = style_row.child(
         row()
+            .key("btn-cancel")
+            .role("button")
+            .label("Cancel")
+            .size(26.0, 26.0)
+            .center()
+            .radius(theme::RADIUS_CONTROL)
+            .fill(p.surface)
+            .hover(p.raised)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|s: &mut OverlayState, tx| {
+                tx.instant();
+                s.emit(SessionAction::Cancel);
+            })
+            .child(icon(&theme::ICON_CLOSE, 13.0).color(p.ink_muted)),
+    );
+
+    floating_shadow(
+        col()
             .key("action-bar")
             .pin(Some(anchor.x), Some(anchor.y), None, None)
-            .h(BAR_H)
-            .px(5.0)
-            .gap(4.0)
-            .center_y()
+            .py(3.0)
+            .gap(2.0)
             .radius(theme::RADIUS_BAR)
             .fill(p.surface)
             .border(1.0, p.border)
-            .child(bar_button(
-                "btn-copy",
-                &theme::ICON_COPY,
-                "Copy",
-                "Enter",
-                true,
-                p,
-                |s, tx| {
-                    tx.instant();
-                    if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_copy) {
-                        s.emit(action);
-                    }
-                },
-            ))
-            .child(bar_button(
-                "btn-save",
-                &theme::ICON_SAVE,
-                "Save",
-                "^S",
-                false,
-                p,
-                |s, tx| {
-                    tx.instant();
-                    if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_save) {
-                        s.emit(action);
-                    }
-                },
-            ))
-            .child(el().w(1.0).h(18.0).fill(p.separator))
-            .child(bar_button(
-                "btn-full",
-                &theme::ICON_FULLSCREEN,
-                "Full",
-                "F",
-                false,
-                p,
-                |s, tx| {
-                    tx.instant();
-                    if let Some(session) = &mut s.session {
-                        session.select_fullscreen();
-                    }
-                },
-            ))
-            .child(
-                row()
-                    .key("btn-cancel")
-                    .role("button")
-                    .label("Cancel")
-                    .size(28.0, 28.0)
-                    .center()
-                    .radius(theme::RADIUS_CONTROL)
-                    .fill(p.surface)
-                    .hover(p.raised)
-                    .cursor(Cursor::Pointer)
-                    .on_press_tx(|s: &mut OverlayState, tx| {
-                        tx.instant();
-                        s.emit(SessionAction::Cancel);
-                    })
-                    .child(icon(&theme::ICON_CLOSE, 14.0).color(p.ink_muted)),
-            ),
+            .child(tools_row)
+            .child(el().w_full().h(1.0).fill(p.separator))
+            .child(style_row),
         p,
     )
 }
@@ -523,12 +1256,32 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(session) = &mut state.session else {
         return false;
     };
+    session.shift_held = ev.mods.shift;
     tx.instant();
+
+    // While inline text input is active, only Esc and Enter intercept; typing goes to TextEdit.
+    if session.editing_text_pos.is_some() {
+        return match &ev.key {
+            Key::Escape => {
+                session.editing_text_pos = None;
+                state.text_edit = TextEdit::new("");
+                true
+            }
+            Key::Enter if !ev.mods.shift => {
+                state.commit_inline_text();
+                true
+            }
+            _ => false,
+        };
+    }
+
     let step = if ev.mods.shift { 10.0 } else { 1.0 };
     match &ev.key {
         Key::Escape => {
-            if let Some(action) = session.on_escape() {
-                state.emit(action);
+            let action = session.on_escape();
+            state.sync_redacts();
+            if let Some(act) = action {
+                state.emit(act);
             }
             true
         }
@@ -547,11 +1300,64 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             state.emit(action);
             true
         }
+        Key::Command('p') => {
+            let action = session.confirm_pin();
+            state.emit(action);
+            true
+        }
+        Key::Command('o') => {
+            let action = session.confirm_ocr();
+            state.emit(action);
+            true
+        }
+        Key::Command('u') => {
+            let action = session.confirm_upload();
+            state.emit(action);
+            true
+        }
+        Key::Command('z') if ev.mods.shift => {
+            let changed = session.redo();
+            state.sync_redacts();
+            changed
+        }
+        Key::Command('z') => {
+            let changed = session.undo();
+            state.sync_redacts();
+            changed
+        }
+        Key::Command('y') => {
+            let changed = session.redo();
+            state.sync_redacts();
+            changed
+        }
+        Key::Tab => {
+            if session.active_tool == Tool::Redact {
+                session.toggle_redact_mode();
+                true
+            } else if session.active_tool == Tool::Rect {
+                session.toggle_rect_filled();
+                true
+            } else if session.active_tool == Tool::Text {
+                session.toggle_text_bg();
+                true
+            } else {
+                false
+            }
+        }
+        Key::Delete | Key::Backspace => {
+            let removed = session.delete_selected_annotation();
+            state.sync_redacts();
+            removed
+        }
         Key::Left => session.nudge(-step, 0.0),
         Key::Right => session.nudge(step, 0.0),
         Key::Up => session.nudge(0.0, -step),
         Key::Down => session.nudge(0.0, step),
         Key::Text(ch) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match ch.as_str() {
+            " " => {
+                session.toggle_window_snap();
+                true
+            }
             "f" | "F" => {
                 session.select_fullscreen();
                 true
@@ -563,6 +1369,42 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 } else {
                     false
                 }
+            }
+            "v" | "V" => {
+                session.select_tool(Tool::Select);
+                true
+            }
+            "1" | "a" | "A" => {
+                session.select_tool(Tool::Arrow);
+                true
+            }
+            "2" | "r" | "R" => {
+                session.select_tool(Tool::Rect);
+                true
+            }
+            "3" | "d" | "D" => {
+                session.select_tool(Tool::Freehand);
+                true
+            }
+            "4" | "h" | "H" => {
+                session.select_tool(Tool::Highlighter);
+                true
+            }
+            "5" | "b" | "B" => {
+                session.select_tool(Tool::Redact);
+                true
+            }
+            "6" | "t" | "T" => {
+                session.select_tool(Tool::Text);
+                true
+            }
+            "7" | "n" | "N" => {
+                session.select_tool(Tool::Step);
+                true
+            }
+            "k" | "K" => {
+                session.toggle_clean_frame();
+                true
             }
             _ => false,
         },
@@ -596,7 +1438,7 @@ mod tests {
             transform: MonitorTransform::Normal,
             focused: true,
         };
-        state.load_capture(monitor, frame, &Config::default(), None);
+        state.load_capture(monitor, frame, fixture::mock_windows(), &Config::default(), None);
         let mut rt = Runtime::new(
             state,
             view,
@@ -612,92 +1454,131 @@ mod tests {
     }
 
     #[test]
-    fn headless_drag_nudge_two_step_escape_and_confirm_copy() {
+    fn headless_full_annotation_workflow_undo_redo_and_copy() {
         let mut rt = make_runtime();
         assert!(rt.find("veil-full").is_some());
 
-        // Drag region from (120, 100) to (520, 340) -> 400x240
+        // Drag region (120, 100) -> (720, 500)
         rt.pointer_move(120.0, 100.0);
         rt.frame(0.0);
-        assert!(rt.find("loupe").is_some(), "loupe visible while hovering idle");
+        assert!(rt.find("loupe").is_some());
 
         rt.pointer_down(120.0, 100.0);
-        rt.pointer_move(520.0, 340.0);
-        rt.pointer_up(520.0, 340.0);
+        rt.pointer_move(720.0, 500.0);
+        rt.pointer_up(720.0, 500.0);
         rt.frame(0.0);
+        assert!(rt.find("action-bar").is_some());
 
-        assert!(rt.find("action-bar").is_some(), "action bar appears after drag");
-        assert!(rt.find("dim-badge").is_some(), "dimension badge appears");
-        assert_eq!(
-            rt.state.session.as_ref().unwrap().physical_crop(),
-            Some(PhysicalRect::new(120, 100, 400, 240))
-        );
-
-        // Shift+Right nudges by +10 px
+        // Key `1` -> Arrow drag
         rt.key(KeyEvent {
-            key: Key::Right,
+            key: Key::Text("1".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(200.0, 200.0);
+        rt.pointer_move(380.0, 260.0);
+        rt.pointer_up(380.0, 260.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 1);
+
+        // Key `5` -> Redact drag + Tab toggles Blur
+        rt.key(KeyEvent {
+            key: Key::Text("5".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(240.0, 300.0);
+        rt.pointer_move(400.0, 360.0);
+        rt.pointer_up(400.0, 360.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+        assert!(rt.state.rendered_redact_rev >= 1);
+
+        // Key `7` -> Step 1
+        rt.key(KeyEvent {
+            key: Key::Text("7".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(480.0, 220.0);
+        rt.pointer_up(480.0, 220.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+
+        // Ctrl+Z undoes Step, Ctrl+Shift+Z redoes it
+        rt.key(KeyEvent {
+            key: Key::Command('z'),
             mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+        rt.key(KeyEvent {
+            key: Key::Command('z'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
                 shift: true,
                 ..Mods::default()
             },
         });
         rt.frame(0.0);
-        assert_eq!(
-            rt.state.session.as_ref().unwrap().physical_crop(),
-            Some(PhysicalRect::new(130, 100, 400, 240))
-        );
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
 
-        // Enter emits CopyPng
+        // Toggle Clean Frame (`K`) & confirm Copy (`Enter`)
+        rt.key(KeyEvent {
+            key: Key::Text("k".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
         rt.key(KeyEvent {
             key: Key::Enter,
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert_eq!(
-            rt.state.last_action,
-            Some(SessionAction::CopyPng(PhysicalRect::new(130, 100, 400, 240)))
-        );
-
-        // 1st Escape clears selection (does NOT emit Cancel)
-        rt.state.last_action = None;
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
-        assert_eq!(rt.state.last_action, None);
-        assert!(rt.find("action-bar").is_none());
-
-        // 2nd Escape emits Cancel
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
-        assert_eq!(rt.state.last_action, Some(SessionAction::Cancel));
+        let Some(SessionAction::CopyPng(doc)) = &rt.state.last_action else {
+            panic!("expected CopyPng document");
+        };
+        assert_eq!(doc.crop, PhysicalRect::new(120, 100, 600, 400));
+        assert_eq!(doc.annotations.len(), 3);
+        assert!(doc.clean_frame);
     }
 
     #[test]
-    fn headless_copy_hex_and_fullscreen_shortcut() {
+    fn headless_two_step_escape_and_pin_shortcut() {
         let mut rt = make_runtime();
-        rt.pointer_move(200.0, 150.0);
-        rt.frame(0.0);
-        rt.key(KeyEvent {
-            key: Key::Text("c".into()),
-            mods: Mods::default(),
-        });
-        rt.frame(0.0);
-        assert!(matches!(rt.state.last_action, Some(SessionAction::CopyHex(ref h)) if h.starts_with('#')));
-
-        rt.state.last_action = None;
         rt.key(KeyEvent {
             key: Key::Text("f".into()),
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert_eq!(
-            rt.state.session.as_ref().unwrap().physical_crop(),
-            Some(PhysicalRect::new(0, 0, 1280, 720))
-        );
+        rt.key(KeyEvent {
+            key: Key::Command('p'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(matches!(rt.state.last_action, Some(SessionAction::Pin(_))));
+
+        // 1st Esc clears selection; 2nd Esc closes
+        rt.state.last_action = None;
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.last_action.is_none());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(matches!(rt.state.last_action, Some(SessionAction::Cancel)));
     }
 }

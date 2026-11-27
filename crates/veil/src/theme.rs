@@ -1,7 +1,9 @@
-//! Fabrials UI 0.12 design tokens, embedded IBM Plex fonts, and stroke icons.
+//! Fabrials UI 0.12 design tokens, embedded IBM Plex fonts, stroke icons, and
+//! procedural RGBA tray icon.
 
 use fabrials_theme::{Oklch, families, palette as house_palette, radii};
 use rune::tok::{Family, TextStyle};
+use rune::tray::TrayIcon;
 use rune::{Color, Icon, Shadow, oklcha};
 
 fn color(c: Oklch) -> Color {
@@ -21,6 +23,7 @@ pub const RADIUS_KEYCAP: f32 = radii::TAG; // 2 px
 pub const RADIUS_CONTROL: f32 = radii::CONTROL; // 4 px
 pub const RADIUS_BAR: f32 = radii::MENU; // 6 px
 
+pub const HEADING: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
 pub const LABEL: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 pub const MONO_READOUT: TextStyle = TextStyle::new(11.0, 500.0)
     .lh(15.0)
@@ -34,6 +37,7 @@ pub const KEYCAP: TextStyle = TextStyle::new(10.0, 500.0)
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
+    pub page: Color,
     pub surface: Color,
     pub raised: Color,
     pub well: Color,
@@ -43,12 +47,15 @@ pub struct Palette {
     pub ink_muted: Color,
     pub stormlight: Color,
     pub on_stormlight: Color,
+    pub active: Color,
+    pub danger: Color,
 }
 
 pub fn palette(dark: bool) -> Palette {
     let t = house_palette(dark);
     Palette {
         dark: t.dark,
+        page: color(t.page),
         surface: color(t.surface),
         raised: color(t.raised),
         well: color(t.sunken),
@@ -58,6 +65,8 @@ pub fn palette(dark: bool) -> Palette {
         ink_muted: color(t.ink_muted),
         stormlight: color(t.brand_ink),
         on_stormlight: color(t.on_brand),
+        active: color(t.active),
+        danger: color(t.danger),
     }
 }
 
@@ -107,6 +116,63 @@ pub fn rgba8_to_color(c: veil_core::Rgba8) -> Color {
     }
 }
 
+pub fn contrasting_ink(bg: veil_core::Rgba8) -> Color {
+    let luma = 0.299 * f32::from(bg.r) + 0.587 * f32::from(bg.g) + 0.114 * f32::from(bg.b);
+    if luma > 160.0 {
+        Color {
+            r: 0.06,
+            g: 0.06,
+            b: 0.07,
+            a: 1.0,
+        }
+    } else {
+        Color {
+            r: 0.96,
+            g: 0.96,
+            b: 0.97,
+            a: 1.0,
+        }
+    }
+}
+
+/// Crisp 24x24 RGBA tray icon: architectural viewfinder brackets + Stormlight center dot.
+pub fn tray_icon() -> TrayIcon {
+    const N: usize = 24;
+    let mut rgba = vec![0u8; N * N * 4];
+    let mut set = |x: usize, y: usize, c: [u8; 4]| {
+        if x < N && y < N {
+            let i = (y * N + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&c);
+        }
+    };
+    let ink = [240, 242, 245, 255];
+    let storm = [156, 196, 255, 255];
+    // Four corner brackets (thickness 2 px)
+    for d in 0..6 {
+        for t in 0..2 {
+            // Top-left
+            set(3 + d, 3 + t, ink);
+            set(3 + t, 3 + d, ink);
+            // Top-right
+            set(N - 4 - d, 3 + t, ink);
+            set(N - 4 - t, 3 + d, ink);
+            // Bottom-left
+            set(3 + d, N - 4 - t, ink);
+            set(3 + t, N - 4 - d, ink);
+            // Bottom-right
+            set(N - 4 - d, N - 4 - t, ink);
+            set(N - 4 - t, N - 4 - d, ink);
+        }
+    }
+    // Center 4x4 Stormlight reticle
+    for y in 10..14 {
+        for x in 10..14 {
+            set(x, y, storm);
+        }
+    }
+    TrayIcon::rgba(N as u32, N as u32, rgba)
+}
+
 macro_rules! stroke_icon {
     ($name:ident, $id:literal, $body:literal) => {
         pub static $name: Icon = Icon {
@@ -122,6 +188,76 @@ macro_rules! stroke_icon {
 }
 
 stroke_icon!(
+    ICON_SELECT,
+    "veil-select",
+    r#"<path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/>"#
+);
+stroke_icon!(
+    ICON_ARROW,
+    "veil-arrow",
+    r#"<path d="M5 19L19 5"/><path d="M9 5h10v10"/>"#
+);
+stroke_icon!(
+    ICON_RECT,
+    "veil-rect",
+    r#"<rect x="4" y="5" width="16" height="14" rx="1"/>"#
+);
+stroke_icon!(
+    ICON_PEN,
+    "veil-pen",
+    r#"<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>"#
+);
+stroke_icon!(
+    ICON_HIGHLIGHT,
+    "veil-highlight",
+    r#"<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>"#
+);
+stroke_icon!(
+    ICON_REDACT,
+    "veil-redact",
+    r#"<rect x="3" y="3" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="9" y="9" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/><rect x="15" y="15" width="6" height="6"/>"#
+);
+stroke_icon!(
+    ICON_TEXT,
+    "veil-text",
+    r#"<path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>"#
+);
+stroke_icon!(
+    ICON_STEP,
+    "veil-step",
+    r#"<circle cx="12" cy="12" r="9"/><path d="M10.5 9.5 12 8v8"/><path d="M10 16h4"/>"#
+);
+stroke_icon!(
+    ICON_UNDO,
+    "veil-undo",
+    r#"<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>"#
+);
+stroke_icon!(
+    ICON_REDO,
+    "veil-redo",
+    r#"<path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/>"#
+);
+stroke_icon!(
+    ICON_FRAME,
+    "veil-frame",
+    r#"<rect x="3" y="3" width="18" height="18" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1"/>"#
+);
+stroke_icon!(
+    ICON_PIN,
+    "veil-pin",
+    r#"<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>"#
+);
+stroke_icon!(
+    ICON_OCR,
+    "veil-ocr",
+    r#"<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 9h10"/><path d="M7 12h10"/><path d="M7 15h6"/>"#
+);
+stroke_icon!(
+    ICON_UPLOAD,
+    "veil-upload",
+    r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>"#
+);
+stroke_icon!(
     ICON_COPY,
     "veil-copy",
     r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#
@@ -132,12 +268,12 @@ stroke_icon!(
     r#"<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/>"#
 );
 stroke_icon!(
-    ICON_FULLSCREEN,
-    "veil-fullscreen",
-    r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#
-);
-stroke_icon!(
     ICON_CLOSE,
     "veil-close",
     r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#
+);
+stroke_icon!(
+    ICON_CHECK,
+    "veil-check",
+    r#"<path d="M20 6 9 17l-5-5"/>"#
 );

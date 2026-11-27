@@ -1,5 +1,5 @@
 //! Immutable capture source + editable crop & annotation scene (`Document`)
-//! with unlimited undo/redo.
+//! with unlimited undo/redo, 6-color palette, and Clean Frame metadata.
 
 use std::sync::Arc;
 
@@ -8,7 +8,20 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{PhysicalRect, Pt, RectF};
 use crate::pixel::{CaptureFrame, Rgba8};
 
-/// The 7 annotation tools (Phase 1), plus `Select` (Phase 0/1).
+/// Compact high-contrast 6-color annotation palette (Fabrials UI 0.12).
+pub const PALETTE_6: [Rgba8; 6] = [
+    Rgba8::rgb(229, 72, 77),   // Garnet
+    Rgba8::rgb(245, 166, 35),  // Amber
+    Rgba8::rgb(247, 209, 84),  // Yellow
+    Rgba8::rgb(61, 188, 128),  // Verdigris
+    Rgba8::rgb(156, 196, 255), // Stormlight
+    Rgba8::rgb(242, 242, 242), // Ink White
+];
+
+/// Quick stroke width presets (S / M / L).
+pub const STROKE_PRESETS: [f32; 3] = [2.0, 3.5, 6.5];
+
+/// The 7 annotation tools + `Select` mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     #[default]
@@ -20,6 +33,44 @@ pub enum Tool {
     Redact,
     Text,
     Step,
+}
+
+impl Tool {
+    pub const ALL_DRAW: [Tool; 7] = [
+        Tool::Arrow,
+        Tool::Rect,
+        Tool::Freehand,
+        Tool::Highlighter,
+        Tool::Redact,
+        Tool::Text,
+        Tool::Step,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Arrow => "Arrow",
+            Self::Rect => "Rect",
+            Self::Freehand => "Pen",
+            Self::Highlighter => "Highlight",
+            Self::Redact => "Redact",
+            Self::Text => "Text",
+            Self::Step => "Step",
+        }
+    }
+
+    pub const fn key_hint(self) -> &'static str {
+        match self {
+            Self::Select => "V",
+            Self::Arrow => "1",
+            Self::Rect => "2",
+            Self::Freehand => "3",
+            Self::Highlighter => "4",
+            Self::Redact => "5",
+            Self::Text => "6",
+            Self::Step => "7",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +122,23 @@ pub enum Annotation {
     },
 }
 
+impl Annotation {
+    pub fn set_color(&mut self, new_color: Rgba8) -> bool {
+        match self {
+            Self::Arrow { color, .. }
+            | Self::Rect { color, .. }
+            | Self::Freehand { color, .. }
+            | Self::Highlighter { color, .. }
+            | Self::Text { color, .. }
+            | Self::Step { color, .. } => {
+                *color = new_color;
+                true
+            }
+            Self::Redact { .. } => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Push(Annotation),
@@ -85,10 +153,13 @@ pub struct Document {
     pub source: Arc<CaptureFrame>,
     /// Selected crop rectangle in physical pixels of `source`.
     pub crop: PhysicalRect,
-    /// Ordered annotation stack (z-order).
+    /// Ordered annotation stack (z-order) in physical coordinates of `source`.
     pub annotations: Vec<Annotation>,
     pub undo_stack: Vec<Command>,
     pub redo_stack: Vec<Command>,
+    /// Optional Clean Frame wrapper (padding + subtle backdrop + soft shadow).
+    pub clean_frame: bool,
+    pub clean_frame_padding: u32,
 }
 
 impl Document {
@@ -100,6 +171,8 @@ impl Document {
             annotations: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            clean_frame: false,
+            clean_frame_padding: 32,
         }
     }
 
@@ -120,6 +193,19 @@ impl Document {
         });
         self.redo_stack.clear();
         Some(annotation)
+    }
+
+    pub fn replace(&mut self, index: usize, new: Annotation) -> bool {
+        let Some(slot) = self.annotations.get_mut(index) else {
+            return false;
+        };
+        let old = std::mem::replace(slot, new.clone());
+        if old == new {
+            return false;
+        }
+        self.undo_stack.push(Command::Replace { index, old, new });
+        self.redo_stack.clear();
+        true
     }
 
     pub fn undo(&mut self) -> bool {
@@ -191,28 +277,42 @@ mod tests {
     }
 
     #[test]
-    fn undo_redo_and_step_numbering() {
+    fn undo_redo_replace_and_step_numbering() {
         let mut doc = blank_doc();
         assert_eq!(doc.next_step_number(), 1);
         doc.push(Annotation::Step {
             pos: Pt::new(10.0, 10.0),
             number: 1,
-            color: Rgba8::rgb(229, 72, 77),
+            color: PALETTE_6[0],
             radius: 14.0,
         });
         assert_eq!(doc.next_step_number(), 2);
         doc.push(Annotation::Step {
             pos: Pt::new(40.0, 40.0),
             number: 2,
-            color: Rgba8::rgb(229, 72, 77),
+            color: PALETTE_6[0],
             radius: 14.0,
         });
-        assert_eq!(doc.annotations.len(), 2);
+        assert!(doc.replace(
+            0,
+            Annotation::Step {
+                pos: Pt::new(25.0, 25.0),
+                number: 1,
+                color: PALETTE_6[4],
+                radius: 14.0,
+            }
+        ));
         assert!(doc.undo());
-        assert_eq!(doc.annotations.len(), 1);
-        assert_eq!(doc.next_step_number(), 2);
+        assert_eq!(
+            doc.annotations[0],
+            Annotation::Step {
+                pos: Pt::new(10.0, 10.0),
+                number: 1,
+                color: PALETTE_6[0],
+                radius: 14.0,
+            }
+        );
         assert!(doc.redo());
-        assert_eq!(doc.annotations.len(), 2);
         assert_eq!(doc.next_step_number(), 3);
     }
 }

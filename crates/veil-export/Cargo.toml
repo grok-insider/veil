@@ -1,6 +1,6 @@
 [package]
 name = "veil-export"
-description = "1:1 CPU crop, destructive redaction, vector rasterizer, and PNG/WebP/JPEG encoder for Veil"
+description = "1:1 CPU crop, destructive redaction, vector + glyph rasterizer, Clean Frame, and PNG/WebP/JPEG encoder for Veil"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ab_glyph.workspace = true
 image.workspace = true
 png.workspace = true
 thiserror.workspace = true

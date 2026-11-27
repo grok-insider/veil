@@ -24,6 +24,7 @@ unsafe_code = "warn"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+ab_glyph = "0.2.32"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.6.9", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 fabrials-theme = { git = "https://github.com/grok-insider/fabrials-ui", rev = "9df1da32d9e7a688c90be1a905dc17d57e35677f" }
