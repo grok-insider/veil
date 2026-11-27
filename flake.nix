@@ -29,16 +29,34 @@
                 let base = baseNameOf path;
                 in base != "target" && base != "result" && base != "docs" && base != ".github";
             };
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              outputHashes = {
-                "fabrials-theme-0.1.0" = "sha256-vSJ869CXUArRlG/NxGwR8wITAYzVJ71gSV7T+L22YNk=";
-                "rune-0.0.1" = "sha256-RDHDvgGnZ0WBUrY4HbjOQR2RACtREu/LFbIqSrexexM=";
-                "rune-motion-0.1.0" = "sha256-RDHDvgGnZ0WBUrY4HbjOQR2RACtREu/LFbIqSrexexM=";
-                "rune-staging-0.0.1" = "sha256-RDHDvgGnZ0WBUrY4HbjOQR2RACtREu/LFbIqSrexexM=";
-                "rune-taffy-0.0.1" = "sha256-RDHDvgGnZ0WBUrY4HbjOQR2RACtREu/LFbIqSrexexM=";
+            cargoLock =
+              let
+                runeHash = "sha256-atUXPY9sLwdeoTm0yrl80LrIT+gQfSJ36eeX3P5yAmc=";
+              in
+              {
+                lockFile = ./Cargo.lock;
+                outputHashes = {
+                  "fabrials-theme-0.1.0" = "sha256-vSJ869CXUArRlG/NxGwR8wITAYzVJ71gSV7T+L22YNk=";
+                  "accesskit_atspi_common-0.21.1" = runeHash;
+                  "accesskit_macos-0.27.2" = runeHash;
+                  "accesskit_windows-0.35.2" = runeHash;
+                  "parley_engine-0.12.0" = runeHash;
+                  "rune-0.0.1" = runeHash;
+                  "rune-core-0.0.1" = runeHash;
+                  "rune-edit-0.0.1" = runeHash;
+                  "rune-gpu-0.0.1" = runeHash;
+                  "rune-image-0.0.1" = runeHash;
+                  "rune-media-0.0.1" = runeHash;
+                  "rune-motion-0.1.0" = runeHash;
+                  "rune-spell-0.0.1" = runeHash;
+                  "rune-staging-0.0.1" = runeHash;
+                  "rune-taffy-0.0.1" = runeHash;
+                  "rune-text-0.0.1" = runeHash;
+                  "rune-tiny-skia-path-0.11.4" = runeHash;
+                  "sctk-adwaita-0.10.1" = runeHash;
+                  "winit-0.30.13" = runeHash;
+                };
               };
-            };
             nativeBuildInputs = [ pkgs.pkg-config pkgs.makeBinaryWrapper ];
             buildInputs = windowLibs;
             doCheck = true;
