@@ -23,6 +23,19 @@ pub const MAX_OPACITY: f32 = 1.0;
 pub type PinPlaceCallback = Arc<dyn Fn(f32, f32, f32, f32) + Send + Sync>;
 pub type PinCopyCallback = Arc<dyn Fn(Arc<CaptureFrame>) + Send + Sync>;
 pub type PinCloseCallback = Arc<dyn Fn() + Send + Sync>;
+pub type PinCursorCallback = Arc<dyn Fn() -> Option<(f32, f32)> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug)]
+struct DragSession {
+    origin_x: f32,
+    origin_y: f32,
+    /// Global cursor position at drag start when the compositor exposes it (Hyprland IPC).
+    /// Using global cursor deltas avoids feedback oscillation when a Wayland layer surface
+    /// moves underneath its own surface-local pointer stream.
+    global_down: Option<(f32, f32)>,
+    /// Fallback surface-local grab offset when no global cursor query is available.
+    local_grab: (f32, f32),
+}
 
 pub struct PinState {
     pub frame: Option<Arc<CaptureFrame>>,
@@ -35,10 +48,12 @@ pub struct PinState {
     pub opacity: f32,
     pub hovered: bool,
     pub dark: Option<bool>,
-    drag_origin: Option<(f32, f32)>,
+    drag: Option<DragSession>,
+    last_sent_placement: Option<(i32, i32, i32, i32)>,
     pub on_place: Option<PinPlaceCallback>,
     pub on_copy: Option<PinCopyCallback>,
     pub on_close: Option<PinCloseCallback>,
+    pub on_cursor: Option<PinCursorCallback>,
     /// Observed by headless `Runtime` tests.
     pub copied_count: u32,
     pub closed: bool,
@@ -57,10 +72,12 @@ impl Default for PinState {
             opacity: 1.0,
             hovered: false,
             dark: None,
-            drag_origin: None,
+            drag: None,
+            last_sent_placement: None,
             on_place: None,
             on_copy: None,
             on_close: None,
+            on_cursor: None,
             copied_count: 0,
             closed: false,
         }
@@ -68,6 +85,7 @@ impl Default for PinState {
 }
 
 impl PinState {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         &mut self,
         frame: Arc<CaptureFrame>,
@@ -76,6 +94,7 @@ impl PinState {
         on_place: Option<PinPlaceCallback>,
         on_copy: Option<PinCopyCallback>,
         on_close: Option<PinCloseCallback>,
+        on_cursor: Option<PinCursorCallback>,
     ) {
         let s = scale.max(1.0);
         self.base_w = (frame.width as f32 / s).clamp(48.0, 1400.0);
@@ -85,7 +104,8 @@ impl PinState {
         self.zoom = 1.0;
         self.opacity = 1.0;
         self.hovered = false;
-        self.drag_origin = None;
+        self.drag = None;
+        self.last_sent_placement = None;
         self.copied_count = 0;
         self.closed = false;
         self.pixels
@@ -94,14 +114,18 @@ impl PinState {
         self.on_place = on_place;
         self.on_copy = on_copy;
         self.on_close = on_close;
+        self.on_cursor = on_cursor;
     }
 
     pub fn clear(&mut self) {
         self.frame = None;
         self.pixels = Pixels::new();
+        self.drag = None;
+        self.last_sent_placement = None;
         self.on_place = None;
         self.on_copy = None;
         self.on_close = None;
+        self.on_cursor = None;
     }
 
     pub fn current_size(&self) -> (f32, f32) {
@@ -111,10 +135,64 @@ impl PinState {
         )
     }
 
-    fn apply_placement(&self) {
+    fn apply_placement(&mut self) {
+        let (w, h) = self.current_size();
+        let key = (
+            self.x.round() as i32,
+            self.y.round() as i32,
+            w.round() as i32,
+            h.round() as i32,
+        );
+        if self.last_sent_placement == Some(key) {
+            return;
+        }
+        self.last_sent_placement = Some(key);
         if let Some(cb) = &self.on_place {
-            let (w, h) = self.current_size();
-            cb(self.x, self.y, w, h);
+            cb(key.0 as f32, key.1 as f32, key.2 as f32, key.3 as f32);
+        }
+    }
+
+    fn query_cursor(&self) -> Option<(f32, f32)> {
+        self.on_cursor.as_ref().and_then(|cb| cb())
+    }
+
+    pub fn begin_drag(&mut self, local_x: f32, local_y: f32) {
+        self.drag = Some(DragSession {
+            origin_x: self.x,
+            origin_y: self.y,
+            global_down: self.query_cursor(),
+            local_grab: (local_x, local_y),
+        });
+    }
+
+    pub fn move_drag(&mut self, local_x: f32, local_y: f32, dx: f32, dy: f32) {
+        let Some(session) = self.drag else {
+            return;
+        };
+        if let (Some((down_gx, down_gy)), Some((cur_gx, cur_gy))) =
+            (session.global_down, self.query_cursor())
+        {
+            self.x = (session.origin_x + (cur_gx - down_gx)).max(0.0);
+            self.y = (session.origin_y + (cur_gy - down_gy)).max(0.0);
+        } else if self.on_place.is_some() {
+            // Wayland layer-surface fallback without global pointer query: move by the
+            // pointer's offset relative to the grab point in the current surface frame.
+            self.x = (self.x + (local_x - session.local_grab.0)).max(0.0);
+            self.y = (self.y + (local_y - session.local_grab.1)).max(0.0);
+        } else {
+            self.x = (session.origin_x + dx).max(0.0);
+            self.y = (session.origin_y + dy).max(0.0);
+        }
+        self.apply_placement();
+    }
+
+    pub fn end_drag(&mut self, cancelled: bool) {
+        if let Some(session) = self.drag.take()
+            && cancelled
+        {
+            self.x = session.origin_x;
+            self.y = session.origin_y;
+            self.apply_placement();
         }
     }
 
@@ -165,24 +243,9 @@ pub fn view(state: &PinState, cx: &mut Cx<PinState>) -> El {
         .on_drag(|s: &mut PinState, d, tx| {
             tx.instant();
             match d.phase {
-                Phase::Down => s.drag_origin = Some((s.x, s.y)),
-                Phase::Move => {
-                    if let Some((ox, oy)) = s.drag_origin {
-                        s.x = (ox + d.dx).max(0.0);
-                        s.y = (oy + d.dy).max(0.0);
-                        s.apply_placement();
-                    }
-                }
-                Phase::Up => {
-                    if d.cancelled()
-                        && let Some((ox, oy)) = s.drag_origin
-                    {
-                        s.x = ox;
-                        s.y = oy;
-                        s.apply_placement();
-                    }
-                    s.drag_origin = None;
-                }
+                Phase::Down => s.begin_drag(d.x, d.y),
+                Phase::Move => s.move_drag(d.x, d.y, d.dx, d.dy),
+                Phase::Up => s.end_drag(d.cancelled()),
             }
         })
         .on_wheel(|s: &mut PinState, ev: WheelEvent, tx| {
@@ -296,7 +359,7 @@ mod tests {
     fn pin_zoom_opacity_copy_and_close_work_headless() {
         let mut st = PinState::default();
         let frame = Arc::new(CaptureFrame::new(320, 200, vec![40u8; 320 * 200 * 4]).unwrap());
-        st.load(frame, (100.0, 100.0), 1.0, None, None, None);
+        st.load(frame, (100.0, 100.0), 1.0, None, None, None, None);
         let mut rt = Runtime::new(
             st,
             view,
@@ -332,5 +395,60 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.state.closed);
+    }
+
+    #[test]
+    fn pin_drag_does_not_oscillate_when_surface_moves_under_pointer() {
+        use std::sync::Mutex;
+
+        let global_cursor = Arc::new(Mutex::new((500.0_f32, 300.0_f32)));
+        let placements = Arc::new(Mutex::new(Vec::<(f32, f32)>::new()));
+
+        let cur_cb: PinCursorCallback = {
+            let gc = global_cursor.clone();
+            Arc::new(move || Some(*gc.lock().unwrap()))
+        };
+        let place_cb: PinPlaceCallback = {
+            let pl = placements.clone();
+            Arc::new(move |x, y, _, _| pl.lock().unwrap().push((x, y)))
+        };
+
+        let mut st = PinState::default();
+        let frame = Arc::new(CaptureFrame::new(320, 200, vec![40u8; 320 * 200 * 4]).unwrap());
+        st.load(
+            frame,
+            (140.0, 120.0),
+            1.0,
+            Some(place_cb),
+            None,
+            None,
+            Some(cur_cb),
+        );
+
+        // Grab inside the pin at surface-local (50, 40), global (500, 300).
+        st.begin_drag(50.0, 40.0);
+
+        // Move pointer +100 right, +40 down globally.
+        *global_cursor.lock().unwrap() = (600.0, 340.0);
+        // Frame 1 (compositor has not moved surface yet): surface-local dx = +100.
+        st.move_drag(150.0, 80.0, 100.0, 40.0);
+        assert_eq!((st.x, st.y), (240.0, 160.0));
+
+        // Frame 2 (compositor moved surface to (240, 160), so surface-local dx drops back to 0!):
+        // Pin MUST stay at (240, 160) with zero backward jump and no duplicate placement.
+        st.move_drag(50.0, 40.0, 0.0, 0.0);
+        assert_eq!((st.x, st.y), (240.0, 160.0));
+        assert_eq!(placements.lock().unwrap().as_slice(), &[(240.0, 160.0)]);
+
+        // Move another +30 right globally while surface-local jumps around.
+        *global_cursor.lock().unwrap() = (630.0, 340.0);
+        st.move_drag(80.0, 40.0, 30.0, 0.0);
+        assert_eq!((st.x, st.y), (270.0, 160.0));
+        assert_eq!(
+            placements.lock().unwrap().as_slice(),
+            &[(240.0, 160.0), (270.0, 160.0)]
+        );
+
+        st.end_drag(false);
     }
 }

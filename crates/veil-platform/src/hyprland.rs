@@ -113,9 +113,22 @@ pub fn request_at(path: &Path, command: &str, timeout: Duration) -> io::Result<V
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct HyprCursorPos {
+    x: f64,
+    y: f64,
+}
+
 pub fn monitors() -> Option<Vec<HyprMonitor>> {
     let bytes = request("j/monitors", DEFAULT_TIMEOUT).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Global compositor pointer position in logical layout coordinates (`< 0.1 ms` over socket).
+pub fn cursor_pos() -> Option<(f32, f32)> {
+    let bytes = request("j/cursorpos", DEFAULT_TIMEOUT).ok()?;
+    let pos: HyprCursorPos = serde_json::from_slice(&bytes).ok()?;
+    Some((pos.x as f32, pos.y as f32))
 }
 
 pub fn active_window() -> Option<HyprWindow> {
@@ -194,5 +207,8 @@ mod tests {
                 height: 600
             }
         );
+
+        let cur: HyprCursorPos = serde_json::from_slice(br#"{"x":1605,"y":913}"#).unwrap();
+        assert_eq!((cur.x as f32, cur.y as f32), (1605.0, 913.0));
     }
 }

@@ -153,6 +153,8 @@ impl DaemonContext {
             h_close.update(|st, _| st.clear());
         });
 
+        let on_cursor: pin::PinCursorCallback = Arc::new(hyprland::cursor_pos);
+
         handle.set_display(DisplayTarget::Primary);
         handle.set_placement(Some(OverlayPlacement::Rect {
             x,
@@ -162,7 +164,15 @@ impl DaemonContext {
         }));
         handle.update(move |st, tx| {
             tx.instant();
-            st.load(frame, (x, y), 1.0, Some(on_place), Some(on_copy), Some(on_close));
+            st.load(
+                frame,
+                (x, y),
+                1.0,
+                Some(on_place),
+                Some(on_copy),
+                Some(on_close),
+                Some(on_cursor),
+            );
         });
         handle.show();
         handle.request_keys();
@@ -846,6 +856,8 @@ pub fn run_standalone_pin(path: &Path) -> Result<(), String> {
         app_handle.quit();
     });
 
+    let on_cursor: pin::PinCursorCallback = Arc::new(hyprland::cursor_pos);
+
     handle.set_display(DisplayTarget::Primary);
     handle.set_placement(Some(OverlayPlacement::Rect {
         x: 160.0,
@@ -862,6 +874,7 @@ pub fn run_standalone_pin(path: &Path) -> Result<(), String> {
             Some(on_place),
             Some(on_copy),
             Some(on_close),
+            Some(on_cursor),
         );
     });
     handle.show();

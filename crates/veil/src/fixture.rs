@@ -50,7 +50,7 @@ pub type PinScene = (&'static str, fn(&mut PinState));
 
 pub const PIN_SCENES: &[PinScene] = &[("pin-floating", |s| {
     let frame = Arc::new(synthetic_desktop(480, 300));
-    s.load(frame, (0.0, 0.0), 1.0, None, None, None);
+    s.load(frame, (0.0, 0.0), 1.0, None, None, None, None);
     s.hovered = true;
     s.dark = Some(true);
 })];
