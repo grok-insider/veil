@@ -141,17 +141,19 @@ fn run_headless_snap() {
     }
 }
 
-fn main() {
+fn prepare_ui() {
     startup::prepare();
     rune::set_app_id(APP_ID);
+}
 
+fn main() {
     if rune::is_headless() {
+        prepare_ui();
         run_headless_snap();
         return;
     }
 
     let cli = Cli::parse();
-    let config = load_config();
 
     let result = match cli.command.unwrap_or(Command::Capture {
         screen: false,
@@ -160,7 +162,10 @@ fn main() {
         output: None,
         oneshot: false,
     }) {
-        Command::Daemon => daemon::run_daemon(config),
+        Command::Daemon => {
+            prepare_ui();
+            daemon::run_daemon(load_config())
+        }
         Command::Status => {
             let sock = veil_ipc::socket_path();
             match veil_ipc::send(&sock, &Request::Status, Duration::from_secs(1)) {
@@ -188,9 +193,13 @@ fn main() {
                     Ok(Response::Accepted) => Ok(()),
                     Ok(Response::Error { message }) => Err(message),
                     Ok(_) => Ok(()),
-                    Err(_) => daemon::run_standalone_pin(&path),
+                    Err(_) => {
+                        prepare_ui();
+                        daemon::run_standalone_pin(&path)
+                    }
                 }
             } else {
+                prepare_ui();
                 daemon::run_standalone_pin(&path)
             }
         }
@@ -200,7 +209,10 @@ fn main() {
                 Ok(Response::Accepted) => Ok(()),
                 Ok(Response::Error { message }) => Err(message),
                 Ok(_) => Ok(()),
-                Err(_) => daemon::run_standalone_settings(config),
+                Err(_) => {
+                    prepare_ui();
+                    daemon::run_standalone_settings(load_config())
+                }
             }
         }
         Command::Capture {
@@ -230,17 +242,21 @@ fn main() {
             };
 
             if stdout || target != CaptureTarget::Region {
-                daemon::capture_immediate(&config, &req).map(|_| ())
+                daemon::capture_immediate(&load_config(), &req).map(|_| ())
             } else if !oneshot {
                 let sock = veil_ipc::socket_path();
                 match veil_ipc::send(&sock, &Request::Capture(req.clone()), Duration::from_secs(1)) {
                     Ok(Response::Accepted) => Ok(()),
                     Ok(Response::Error { message }) => Err(message),
                     Ok(_) => Ok(()),
-                    Err(_) => daemon::run_oneshot_region(config, req),
+                    Err(_) => {
+                        prepare_ui();
+                        daemon::run_oneshot_region(load_config(), req)
+                    }
                 }
             } else {
-                daemon::run_oneshot_region(config, req)
+                prepare_ui();
+                daemon::run_oneshot_region(load_config(), req)
             }
         }
     };

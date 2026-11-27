@@ -564,6 +564,16 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
 
 /// Capture all active Wayland outputs in parallel into canonical RGBA8 frames.
 pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
+    capture_outputs(include_cursor, None, None)
+}
+
+/// Capture either all Wayland outputs or a single named output (`only_output`),
+/// optionally reusing a pre-fetched Hyprland monitor list to avoid duplicate IPC.
+pub fn capture_outputs(
+    include_cursor: bool,
+    only_output: Option<&str>,
+    hypr_monitors: Option<&[hyprland::HyprMonitor]>,
+) -> Result<Vec<MonitorCapture>, PlatformError> {
     let conn =
         Connection::connect_to_env().map_err(|e| PlatformError::WaylandConnect(e.to_string()))?;
     let display = conn.display();
@@ -590,29 +600,69 @@ pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, 
         .roundtrip(&mut state)
         .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
 
-    let hypr_focus: HashMap<String, (bool, f64)> = hyprland::monitors()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| (m.name, (m.focused, m.scale)))
+    let target_indices: Vec<usize> = match only_output {
+        Some(target) => {
+            let matched: Vec<usize> = state
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.name == target)
+                .map(|(i, _)| i)
+                .collect();
+            if matched.is_empty() {
+                (0..state.outputs.len()).collect()
+            } else {
+                matched
+            }
+        }
+        None => (0..state.outputs.len()).collect(),
+    };
+
+    let fetched_mons;
+    let mons_slice: &[hyprland::HyprMonitor] = match hypr_monitors {
+        Some(m) => m,
+        None => {
+            fetched_mons = hyprland::monitors().unwrap_or_default();
+            &fetched_mons
+        }
+    };
+    let hypr_focus: HashMap<&str, (bool, f64)> = mons_slice
+        .iter()
+        .map(|m| (m.name.as_str(), (m.focused, m.scale)))
         .collect();
 
     // Prefer ext-image-copy-capture-v1, fall back to zwlr-screencopy-v1.
     let raw_results = if let (Some(src_mgr), Some(cap_mgr)) =
         (state.ext_source_mgr.clone(), state.ext_capture_mgr.clone())
     {
-        capture_via_ext(&mut queue, &qh, &mut state, &src_mgr, &cap_mgr, include_cursor)?
+        capture_via_ext(
+            &mut queue,
+            &qh,
+            &mut state,
+            &target_indices,
+            &src_mgr,
+            &cap_mgr,
+            include_cursor,
+        )?
     } else if let Some(wlr_mgr) = state.wlr_screencopy.clone() {
-        capture_via_wlr(&mut queue, &qh, &mut state, &wlr_mgr, include_cursor)?
+        capture_via_wlr(
+            &mut queue,
+            &qh,
+            &mut state,
+            &target_indices,
+            &wlr_mgr,
+            include_cursor,
+        )?
     } else {
         return Err(PlatformError::UnsupportedCompositor);
     };
 
     let any_hypr_focused = hypr_focus.values().any(|(f, _)| *f);
     let mut captures = Vec::with_capacity(raw_results.len());
-    for (idx, (frame, transform)) in raw_results.into_iter().enumerate() {
+    for (idx, frame, transform) in raw_results {
         let out = &state.outputs[idx];
         let (focused, hypr_scale) = hypr_focus
-            .get(&out.name)
+            .get(out.name.as_str())
             .copied()
             .unwrap_or((!any_hypr_focused && idx == 0, 0.0));
         let logical_w = if out.logical_w > 0 {
@@ -663,25 +713,81 @@ pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, 
     Ok(captures)
 }
 
+fn unpack_batch(
+    jobs: Vec<(usize, ShmBuffer, bool, MonitorTransform)>,
+) -> Result<Vec<(usize, veil_core::CaptureFrame, MonitorTransform)>, PlatformError> {
+    if jobs.len() <= 1 {
+        let mut out = Vec::with_capacity(jobs.len());
+        for (idx, shm, y_invert, transform) in jobs {
+            let frame = unpack_shm_to_rgba(
+                &shm.mmap,
+                shm.width,
+                shm.height,
+                shm.stride,
+                shm.format,
+                y_invert,
+                transform,
+            )?;
+            shm.destroy();
+            out.push((idx, frame, transform));
+        }
+        return Ok(out);
+    }
+
+    // Unpack multiple captured monitors simultaneously while borrowing each mmap.
+    let results: Vec<Result<veil_core::CaptureFrame, veil_core::pixel::PixelError>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|(_, shm, y_invert, transform)| {
+                    scope.spawn(move || {
+                        unpack_shm_to_rgba(
+                            &shm.mmap,
+                            shm.width,
+                            shm.height,
+                            shm.stride,
+                            shm.format,
+                            *y_invert,
+                            *transform,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("unpack worker panicked"))
+                .collect()
+        });
+
+    let mut out = Vec::with_capacity(jobs.len());
+    for ((idx, shm, _, transform), res) in jobs.into_iter().zip(results) {
+        shm.destroy();
+        out.push((idx, res?, transform));
+    }
+    Ok(out)
+}
+
 fn capture_via_ext(
     queue: &mut wayland_client::EventQueue<State>,
     qh: &QueueHandle<State>,
     state: &mut State,
+    target_indices: &[usize],
     src_mgr: &ExtOutputImageCaptureSourceManagerV1,
     cap_mgr: &ExtImageCopyCaptureManagerV1,
     include_cursor: bool,
-) -> Result<Vec<(veil_core::CaptureFrame, MonitorTransform)>, PlatformError> {
+) -> Result<Vec<(usize, veil_core::CaptureFrame, MonitorTransform)>, PlatformError> {
     let options = if include_cursor {
         ext_image_copy_capture_manager_v1::Options::PaintCursors
     } else {
         ext_image_copy_capture_manager_v1::Options::empty()
     };
-    let mut sources = Vec::with_capacity(state.outputs.len());
-    let mut sessions = Vec::with_capacity(state.outputs.len());
+    let mut sources = Vec::with_capacity(target_indices.len());
+    let mut sessions = Vec::with_capacity(target_indices.len());
     state.ext_sessions.clear();
-    for (idx, out) in state.outputs.iter().enumerate() {
+    for (slot, &idx) in target_indices.iter().enumerate() {
+        let out = &state.outputs[idx];
         let source = src_mgr.create_source(&out.wl_output, qh, ());
-        let session = cap_mgr.create_session(&source, options, qh, idx);
+        let session = cap_mgr.create_session(&source, options, qh, slot);
         sources.push(source);
         sessions.push(session);
         state.ext_sessions.push(ExtSessionState {
@@ -697,7 +803,7 @@ fn capture_via_ext(
             .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
     }
 
-    let mut out_frames = Vec::with_capacity(state.ext_sessions.len());
+    let mut jobs = Vec::with_capacity(state.ext_sessions.len());
     let ext_sessions = std::mem::take(&mut state.ext_sessions);
     for (ss, (source, session)) in ext_sessions.into_iter().zip(sources.into_iter().zip(sessions)) {
         if let Some(frame_obj) = ss.frame {
@@ -722,33 +828,25 @@ fn capture_via_ext(
         let transform = ss
             .transform
             .unwrap_or(state.outputs[ss.output_idx].transform);
-        let frame = unpack_shm_to_rgba(
-            &shm.mmap,
-            shm.width,
-            shm.height,
-            shm.stride,
-            shm.format,
-            false,
-            transform,
-        )?;
-        shm.destroy();
-        out_frames.push((frame, transform));
+        jobs.push((ss.output_idx, shm, false, transform));
     }
-    Ok(out_frames)
+    unpack_batch(jobs)
 }
 
 fn capture_via_wlr(
     queue: &mut wayland_client::EventQueue<State>,
     qh: &QueueHandle<State>,
     state: &mut State,
+    target_indices: &[usize],
     wlr_mgr: &ZwlrScreencopyManagerV1,
     include_cursor: bool,
-) -> Result<Vec<(veil_core::CaptureFrame, MonitorTransform)>, PlatformError> {
+) -> Result<Vec<(usize, veil_core::CaptureFrame, MonitorTransform)>, PlatformError> {
     let overlay_cursor = i32::from(include_cursor);
-    let mut frame_objs = Vec::with_capacity(state.outputs.len());
+    let mut frame_objs = Vec::with_capacity(target_indices.len());
     state.wlr_frames.clear();
-    for (idx, out) in state.outputs.iter().enumerate() {
-        let frame = wlr_mgr.capture_output(overlay_cursor, &out.wl_output, qh, idx);
+    for (slot, &idx) in target_indices.iter().enumerate() {
+        let out = &state.outputs[idx];
+        let frame = wlr_mgr.capture_output(overlay_cursor, &out.wl_output, qh, slot);
         frame_objs.push(frame);
         state.wlr_frames.push(WlrFrameState {
             output_idx: idx,
@@ -785,7 +883,7 @@ fn capture_via_wlr(
             .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
     }
 
-    let mut out_frames = Vec::with_capacity(state.wlr_frames.len());
+    let mut jobs = Vec::with_capacity(state.wlr_frames.len());
     let wlr_frames = std::mem::take(&mut state.wlr_frames);
     for (fs, frame_obj) in wlr_frames.into_iter().zip(frame_objs) {
         frame_obj.destroy();
@@ -804,17 +902,7 @@ fn capture_via_wlr(
             reason: "missing shm buffer".into(),
         })?;
         let transform = state.outputs[fs.output_idx].transform;
-        let frame = unpack_shm_to_rgba(
-            &shm.mmap,
-            shm.width,
-            shm.height,
-            shm.stride,
-            shm.format,
-            fs.y_invert,
-            transform,
-        )?;
-        shm.destroy();
-        out_frames.push((frame, transform));
+        jobs.push((fs.output_idx, shm, fs.y_invert, transform));
     }
-    Ok(out_frames)
+    unpack_batch(jobs)
 }

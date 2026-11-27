@@ -242,44 +242,69 @@ pub fn unpack_shm_to_rgba(
     let h_usize = height as usize;
     let out_w_usize = out_w as usize;
 
-    // Fast path for normal upright buffers (the 99% case).
+    // Fast path for normal upright buffers (the 99% case), parallelized across row bands.
     if transform == MonitorTransform::Normal {
-        for y in 0..h_usize {
-            let src_y = if y_invert { h_usize - 1 - y } else { y };
-            let src_row = &raw[src_y * stride_usize..src_y * stride_usize + w_usize * 4];
-            let dst_row = &mut out[y * out_w_usize * 4..(y + 1) * out_w_usize * 4];
-            match format {
-                PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => {
-                    dst_row.copy_from_slice(src_row);
-                    for px in dst_row.as_chunks_mut::<4>().0 {
-                        px[3] = 255;
+        let row_bytes = out_w_usize * 4;
+        let unpack_band = |dst_band: &mut [u8], y_start: usize| {
+            for (local_y, dst_row) in dst_band.chunks_exact_mut(row_bytes).enumerate() {
+                let y = y_start + local_y;
+                let src_y = if y_invert { h_usize - 1 - y } else { y };
+                let src_row = &raw[src_y * stride_usize..src_y * stride_usize + w_usize * 4];
+                match format {
+                    PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => {
+                        for (src_px, dst_px) in src_row
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst_row.as_chunks_mut::<4>().0)
+                        {
+                            *dst_px = [src_px[0], src_px[1], src_px[2], 255];
+                        }
                     }
-                }
-                PixelFormat::Xrgb8888 | PixelFormat::Argb8888 => {
-                    for (src_px, dst_px) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0)
-                    {
-                        dst_px[0] = src_px[2];
-                        dst_px[1] = src_px[1];
-                        dst_px[2] = src_px[0];
-                        dst_px[3] = 255;
+                    PixelFormat::Xrgb8888 | PixelFormat::Argb8888 => {
+                        for (src_px, dst_px) in src_row
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst_row.as_chunks_mut::<4>().0)
+                        {
+                            *dst_px = [src_px[2], src_px[1], src_px[0], 255];
+                        }
                     }
-                }
-                _ => {
-                    for (src_px, dst_px) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0)
-                    {
-                        *dst_px = unpack_pixel(*src_px, format);
+                    _ => {
+                        for (src_px, dst_px) in src_row
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst_row.as_chunks_mut::<4>().0)
+                        {
+                            *dst_px = unpack_pixel(*src_px, format);
+                        }
                     }
                 }
             }
+        };
+
+        let threads = if h_usize >= 256 {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(4))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        if threads > 1 {
+            let rows_per_band = h_usize.div_ceil(threads);
+            let band_bytes = rows_per_band * row_bytes;
+            std::thread::scope(|scope| {
+                for (band_idx, dst_band) in out.chunks_mut(band_bytes).enumerate() {
+                    let y_start = band_idx * rows_per_band;
+                    scope.spawn(move || unpack_band(dst_band, y_start));
+                }
+            });
+        } else {
+            unpack_band(&mut out, 0);
         }
+
         return Ok(CaptureFrame {
             width: out_w,
             height: out_h,
@@ -317,55 +342,73 @@ pub fn unpack_shm_to_rgba(
 }
 
 /// Build a pixel-perfect 11x11 magnifying loupe RGBA texture centered at
-/// physical pixel `(cx, cy)`. Each source pixel occupies `cell_px x cell_px`
-/// with a subtle 1 px dark grid and a Stormlight (`#9CC4FF`) center highlight.
-pub fn build_loupe_rgba(frame: &CaptureFrame, cx: i32, cy: i32, cell_px: u32) -> (u32, u32, Vec<u8>) {
+/// physical pixel `(cx, cy)` into a reusable `buf` (zero steady-state allocations).
+pub fn build_loupe_rgba_into(
+    frame: &CaptureFrame,
+    cx: i32,
+    cy: i32,
+    cell_px: u32,
+    buf: &mut Vec<u8>,
+) -> (u32, u32) {
     const GRID: i32 = 11;
     const HALF: i32 = GRID / 2; // 5
+    const CENTER_RING: [u8; 4] = [156, 196, 255, 255]; // Stormlight (#9cc4ff)
+
     let cell = cell_px.max(4) as usize;
     let size = (GRID as usize) * cell;
-    let mut out = vec![0u8; size * size * 4];
+    let needed = size * size * 4;
+    buf.resize(needed, 0);
     let fw = frame.width as i32;
     let fh = frame.height as i32;
 
     for gy in 0..GRID {
+        let sy = cy + (gy - HALF);
+        let base_y = (gy as usize) * cell;
         for gx in 0..GRID {
             let sx = cx + (gx - HALF);
-            let sy = cy + (gy - HALF);
             let color = if sx >= 0 && sy >= 0 && sx < fw && sy < fh {
                 frame.sample(sx as u32, sy as u32)
             } else {
                 Rgba8::rgb(10, 10, 10)
             };
+            let fill = [color.r, color.g, color.b, 255];
+            let grid = [
+                ((u16::from(color.r) * 194) / 255) as u8,
+                ((u16::from(color.g) * 194) / 255) as u8,
+                ((u16::from(color.b) * 194) / 255) as u8,
+                255,
+            ];
             let is_center = gx == HALF && gy == HALF;
             let base_x = (gx as usize) * cell;
-            let base_y = (gy as usize) * cell;
+
             for py in 0..cell {
-                for px in 0..cell {
-                    let on_grid = px == 0 || py == 0;
-                    let on_center_ring =
-                        is_center && (px == 0 || py == 0 || px == cell - 1 || py == cell - 1);
-                    let pixel = if on_center_ring {
-                        // Stormlight accent (#9cc4ff)
-                        [156, 196, 255, 255]
-                    } else if on_grid {
-                        // Subtle dark hairline blend (24% black over sample)
-                        [
-                            ((u16::from(color.r) * 194) / 255) as u8,
-                            ((u16::from(color.g) * 194) / 255) as u8,
-                            ((u16::from(color.b) * 194) / 255) as u8,
-                            255,
-                        ]
-                    } else {
-                        [color.r, color.g, color.b, 255]
-                    };
-                    let idx = ((base_y + py) * size + (base_x + px)) * 4;
-                    out[idx..idx + 4].copy_from_slice(&pixel);
+                let row_start = ((base_y + py) * size + base_x) * 4;
+                let row = &mut buf[row_start..row_start + cell * 4];
+                let row_px = row.as_chunks_mut::<4>().0;
+                if is_center && (py == 0 || py == cell - 1) {
+                    row_px.fill(CENTER_RING);
+                } else if py == 0 {
+                    row_px.fill(grid);
+                } else {
+                    row_px.fill(fill);
+                    row_px[0] = if is_center { CENTER_RING } else { grid };
+                    if is_center {
+                        row_px[cell - 1] = CENTER_RING;
+                    }
                 }
             }
         }
     }
-    (size as u32, size as u32, out)
+    (size as u32, size as u32)
+}
+
+/// Build a pixel-perfect 11x11 magnifying loupe RGBA texture centered at
+/// physical pixel `(cx, cy)`. Each source pixel occupies `cell_px x cell_px`
+/// with a subtle 1 px dark grid and a Stormlight (`#9CC4FF`) center highlight.
+pub fn build_loupe_rgba(frame: &CaptureFrame, cx: i32, cy: i32, cell_px: u32) -> (u32, u32, Vec<u8>) {
+    let mut out = Vec::new();
+    let (w, h) = build_loupe_rgba_into(frame, cx, cy, cell_px, &mut out);
+    (w, h, out)
 }
 
 #[cfg(test)]

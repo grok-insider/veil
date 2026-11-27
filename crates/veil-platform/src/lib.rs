@@ -46,3 +46,12 @@ pub struct MonitorCapture {
 pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
     wayland::capture_all_outputs(include_cursor)
 }
+
+/// Capture either all outputs or one named output, optionally reusing pre-fetched Hyprland monitors.
+pub fn capture_outputs(
+    include_cursor: bool,
+    only_output: Option<&str>,
+    hypr_monitors: Option<&[hyprland::HyprMonitor]>,
+) -> Result<Vec<MonitorCapture>, PlatformError> {
+    wayland::capture_outputs(include_cursor, only_output, hypr_monitors)
+}

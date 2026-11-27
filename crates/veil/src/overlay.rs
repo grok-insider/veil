@@ -21,7 +21,7 @@ use veil_core::geometry::{
     Handle, Pt, RectF, arrow_geometry, place_dimension_badge, place_loupe, place_toolbar,
     scale_annotation_to_physical, simplify_and_smooth,
 };
-use veil_core::pixel::build_loupe_rgba;
+use veil_core::pixel::build_loupe_rgba_into;
 use veil_core::{
     Annotation, CaptureFrame, Config, MonitorGeometry, PALETTE_6, RedactMode, STROKE_PRESETS,
     SelectionPhase, SelectionSession, SessionAction, Tool, WindowCandidate,
@@ -51,6 +51,7 @@ pub struct OverlayState {
     pub session: Option<SelectionSession>,
     pub screen_pixels: Pixels,
     pub loupe_pixels: Pixels,
+    loupe_spare: Vec<u8>,
     last_loupe_px: Option<(u32, u32)>,
     rendered_redact_rev: u64,
     pub text_edit: TextEdit,
@@ -70,6 +71,7 @@ impl Default for OverlayState {
             session: None,
             screen_pixels: Pixels::new(),
             loupe_pixels: Pixels::new(),
+            loupe_spare: Vec::new(),
             last_loupe_px: None,
             rendered_redact_rev: 0,
             text_edit: TextEdit::new(""),
@@ -93,8 +95,22 @@ impl OverlayState {
         config: &Config,
         on_action: Option<ActionCallback>,
     ) {
-        self.screen_pixels
-            .set(frame.width, frame.height, frame.rgba.clone());
+        let gpu_rgba = frame.rgba.clone();
+        self.load_capture_with_buffer(monitor, frame, gpu_rgba, windows, config, on_action);
+    }
+
+    /// Same as [`OverlayState::load_capture`], accepting a pre-cloned RGBA buffer
+    /// prepared off the UI thread so the main loop never stalls on a multi-MB copy.
+    pub fn load_capture_with_buffer(
+        &mut self,
+        monitor: MonitorGeometry,
+        frame: Arc<CaptureFrame>,
+        gpu_rgba: Vec<u8>,
+        windows: Vec<WindowCandidate>,
+        config: &Config,
+        on_action: Option<ActionCallback>,
+    ) {
+        self.screen_pixels.set(frame.width, frame.height, gpu_rgba);
         self.veil_opacity = config.appearance.veil_opacity;
         self.loupe_enabled = config.capture.loupe_enabled;
         self.ocr_enabled = config.ocr.enabled;
@@ -122,6 +138,8 @@ impl OverlayState {
         self.on_action = None;
         self.screen_pixels = Pixels::new();
         self.loupe_pixels = Pixels::new();
+        self.loupe_spare.clear();
+        self.loupe_spare.shrink_to_fit();
     }
 
     pub fn refresh_loupe(&mut self) {
@@ -131,14 +149,28 @@ impl OverlayState {
         let Some(session) = &self.session else {
             return;
         };
+        // Skip loupe rasterization completely when the loupe is not visible.
+        if !matches!(
+            session.phase,
+            SelectionPhase::Idle | SelectionPhase::DraggingNew { .. }
+        ) {
+            return;
+        }
         let Some((px, py, _)) = session.cursor_pixel() else {
             return;
         };
         if self.last_loupe_px == Some((px, py)) {
             return;
         }
-        let (lw, lh, rgba) = build_loupe_rgba(&session.frame, px as i32, py as i32, LOUPE_CELL_PX);
-        self.loupe_pixels.set(lw, lh, rgba);
+        let mut buf = std::mem::take(&mut self.loupe_spare);
+        let (lw, lh) = build_loupe_rgba_into(
+            &session.frame,
+            px as i32,
+            py as i32,
+            LOUPE_CELL_PX,
+            &mut buf,
+        );
+        self.loupe_spare = self.loupe_pixels.replace(lw, lh, buf);
         self.last_loupe_px = Some((px, py));
     }
 

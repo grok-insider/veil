@@ -142,14 +142,13 @@ pub fn clients() -> Option<Vec<HyprWindow>> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Return mapped, visible windows per monitor name, converted to monitor-local
-/// logical coordinates and sorted floating-first (so hover snap picks frontmost).
-pub fn visible_windows_by_monitor() -> HashMap<String, Vec<WindowCandidate>> {
-    let (Some(mons), Some(clients)) = (monitors(), clients()) else {
+/// Return mapped, visible windows per monitor name using a pre-fetched monitor list.
+pub fn visible_windows_for_monitors(mons: &[HyprMonitor]) -> HashMap<String, Vec<WindowCandidate>> {
+    let Some(clients) = clients() else {
         return HashMap::new();
     };
     let mut out: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
-    for mon in &mons {
+    for mon in mons {
         let active_ws = mon.active_workspace.as_ref().map(|w| w.id);
         let mut wins: Vec<&HyprWindow> = clients
             .iter()
@@ -181,6 +180,15 @@ pub fn visible_windows_by_monitor() -> HashMap<String, Vec<WindowCandidate>> {
         out.insert(mon.name.clone(), list);
     }
     out
+}
+
+/// Return mapped, visible windows per monitor name, converted to monitor-local
+/// logical coordinates and sorted floating-first (so hover snap picks frontmost).
+pub fn visible_windows_by_monitor() -> HashMap<String, Vec<WindowCandidate>> {
+    let Some(mons) = monitors() else {
+        return HashMap::new();
+    };
+    visible_windows_for_monitors(&mons)
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 //! - Lightweight Unix socket IPC thread (`$XDG_RUNTIME_DIR/veil/ipc.sock`).
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use rune::{
 use veil_core::{
     CaptureFrame, Config, Document, PhysicalRect, SessionAction,
 };
-use veil_export::{encode_image, render_document, save_atomic};
+use veil_export::{encode_image, render_document_arc, save_atomic};
 use veil_ipc::{CaptureRequest, CaptureTarget, Request, Response};
 use veil_platform::ocr::{CommandOcr, OcrPort};
 use veil_platform::upload::{CurlUpload, UploadPort};
@@ -188,12 +189,26 @@ impl DaemonContext {
                 std::thread::sleep(Duration::from_millis(cap_req.delay_ms));
             }
             let cfg = ctx.config.lock().unwrap().clone();
-            let windows_map = if cfg.capture.window_snap {
-                hyprland::visible_windows_by_monitor()
-            } else {
-                Default::default()
-            };
-            match veil_platform::capture_all_outputs(cfg.capture.include_cursor) {
+            let hypr_mons = hyprland::monitors();
+            let (captures_res, windows_map) = std::thread::scope(|scope| {
+                let win_handle = scope.spawn(|| {
+                    if cfg.capture.window_snap {
+                        match &hypr_mons {
+                            Some(mons) => hyprland::visible_windows_for_monitors(mons),
+                            None => hyprland::visible_windows_by_monitor(),
+                        }
+                    } else {
+                        Default::default()
+                    }
+                });
+                let cap_res = veil_platform::capture_outputs(
+                    cfg.capture.include_cursor,
+                    None,
+                    hypr_mons.as_deref(),
+                );
+                (cap_res, win_handle.join().unwrap_or_default())
+            });
+            match captures_res {
                 Ok(captures) => {
                     present_captures(
                         &ctx.overlays,
@@ -243,7 +258,7 @@ pub fn execute_action(
             }))
         }
         SessionAction::CopyPng(doc) => {
-            let rendered = Arc::new(render_document(&doc).map_err(|e| e.to_string())?);
+            let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let dims = format!("{} × {}", rendered.width, rendered.height);
             if req.stdout {
                 let bytes = encode_image(&rendered, config.general.format, config.general.jpeg_quality)
@@ -287,7 +302,7 @@ pub fn execute_action(
             }))
         }
         SessionAction::SavePng(doc) => {
-            let rendered = Arc::new(render_document(&doc).map_err(|e| e.to_string())?);
+            let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let dims = format!("{} × {}", rendered.width, rendered.height);
             let bytes = encode_image(&rendered, config.general.format, config.general.jpeg_quality)
                 .map_err(|e| e.to_string())?;
@@ -316,7 +331,7 @@ pub fn execute_action(
             }))
         }
         SessionAction::Pin(doc) => {
-            let rendered = Arc::new(render_document(&doc).map_err(|e| e.to_string())?);
+            let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             Ok(Some(ActionReport {
                 title: format!("Pinned {} × {}", rendered.width, rendered.height),
                 subtitle: "Scroll zooms · Alt+Scroll opacity · Esc closes".into(),
@@ -325,7 +340,7 @@ pub fn execute_action(
             }))
         }
         SessionAction::Ocr(doc) => {
-            let rendered = Arc::new(render_document(&doc).map_err(|e| e.to_string())?);
+            let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
                 .map_err(|e| e.to_string())?;
             let ocr = CommandOcr::from_config(&config.ocr);
@@ -340,7 +355,7 @@ pub fn execute_action(
             }))
         }
         SessionAction::Upload(doc) => {
-            let rendered = Arc::new(render_document(&doc).map_err(|e| e.to_string())?);
+            let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let bytes = encode_image(&rendered, config.general.format, config.general.jpeg_quality)
                 .map_err(|e| e.to_string())?;
             let filename = format!(
@@ -364,12 +379,42 @@ pub fn execute_action(
 }
 
 /// Immediate non-interactive capture (`--screen` or `--window`).
+/// Captures only the single target Wayland output when Hyprland reports it,
+/// avoiding redundant multi-monitor reads.
 pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option<ActionReport>, String> {
     if req.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(req.delay_ms));
     }
-    let captures = veil_platform::capture_all_outputs(config.capture.include_cursor)
-        .map_err(|e| e.to_string())?;
+    let hypr_mons = hyprland::monitors();
+    let active_win = if req.target == CaptureTarget::Window {
+        Some(
+            hyprland::active_window()
+                .ok_or_else(|| "no active Hyprland window found".to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let only_output: Option<&str> = match (&req.target, &active_win, hypr_mons.as_deref()) {
+        (CaptureTarget::Window, Some(win), Some(mons)) => mons
+            .iter()
+            .find(|m| m.id == win.monitor)
+            .or_else(|| mons.iter().find(|m| m.focused))
+            .map(|m| m.name.as_str()),
+        (CaptureTarget::Screen | CaptureTarget::Region, _, Some(mons)) => mons
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| mons.first())
+            .map(|m| m.name.as_str()),
+        _ => None,
+    };
+
+    let captures = veil_platform::capture_outputs(
+        config.capture.include_cursor,
+        only_output,
+        hypr_mons.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
 
     let (cap, rect) = match req.target {
         CaptureTarget::Screen | CaptureTarget::Region => {
@@ -382,8 +427,7 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
             (cap, rect)
         }
         CaptureTarget::Window => {
-            let win = hyprland::active_window()
-                .ok_or_else(|| "no active Hyprland window found".to_string())?;
+            let win = active_win.as_ref().expect("window checked above");
             let wrect = win.logical_rect();
             let cap = captures
                 .iter()
@@ -547,7 +591,34 @@ fn present_captures(
     });
 
     let active_count = captures.len().min(handles.len());
-    for (cap, handle) in captures.into_iter().take(active_count).zip(handles.iter()) {
+    // Prepare GPU RGBA upload buffers in parallel off the UI thread so `handle.update`
+    // never blocks the Rune event loop copying multi-megabyte frames.
+    let gpu_buffers: Vec<Vec<u8>> = if active_count > 1 {
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = captures
+                .iter()
+                .take(active_count)
+                .map(|cap| scope.spawn(move || cap.frame.rgba.clone()))
+                .collect();
+            tasks
+                .into_iter()
+                .map(|t| t.join().expect("gpu buffer clone panicked"))
+                .collect()
+        })
+    } else {
+        captures
+            .iter()
+            .take(active_count)
+            .map(|cap| cap.frame.rgba.clone())
+            .collect()
+    };
+
+    for ((cap, gpu_rgba), handle) in captures
+        .into_iter()
+        .take(active_count)
+        .zip(gpu_buffers)
+        .zip(handles.iter())
+    {
         let display = DisplayTarget::Native(NativeDisplayId::Wayland(cap.monitor.wayland_name));
         let focused = cap.monitor.focused;
         let wins = windows_by_monitor.remove(&cap.monitor.name).unwrap_or_default();
@@ -559,7 +630,7 @@ fn present_captures(
         handle.set_placement(Some(OverlayPlacement::FullScreen));
         handle.update(move |st, tx| {
             tx.instant();
-            st.load_capture(mon, frame, wins, &cfg, Some(cb));
+            st.load_capture_with_buffer(mon, frame, gpu_rgba, wins, &cfg, Some(cb));
         });
         handle.show();
         if focused {
@@ -604,6 +675,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let app_handle = app.handle();
     let busy = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let wake_fd = create_eventfd();
 
     let ctx = DaemonContext {
         overlays,
@@ -618,6 +690,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     // System tray (StatusNotifierItem over D-Bus on Linux). Kept alive for daemon lifetime.
     let tray_ctx = ctx.clone();
     let tray_shutdown = shutdown.clone();
+    let tray_wake_fd = wake_fd;
     let tray_spec = TraySpec::new("dev.fabrials.veil", "Veil", theme::tray_icon())
         .tooltip("Veil — Freeze-first screenshots")
         .menu(vec![
@@ -681,6 +754,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             }
             "quit" => {
                 tray_shutdown.store(true, Ordering::SeqCst);
+                signal_eventfd(tray_wake_fd);
                 tray_ctx.app.quit();
             }
             _ => {}
@@ -700,74 +774,88 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         }
     });
 
-    std::thread::Builder::new()
+    let ipc_thread = std::thread::Builder::new()
         .name("veil-ipc".into())
         .spawn(move || {
+            let listener_fd = listener.as_raw_fd();
             while !ipc_shutdown.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let ctx = ipc_ctx.clone();
-                        let shutdown = ipc_shutdown.clone();
-                        let save_cb = ipc_save_cb.clone();
-                        let _ = veil_ipc::handle_connection(stream, move |req| match req {
-                            Request::Ping => Response::Pong,
-                            Request::Status => Response::Status {
-                                overlays: ctx.overlays.len(),
-                                busy: ctx.busy.load(Ordering::Relaxed),
-                            },
-                            Request::Shutdown => {
-                                shutdown.store(true, Ordering::SeqCst);
-                                ctx.app.quit();
-                                Response::Accepted
-                            }
-                            Request::Settings => {
-                                let cfg = ctx.config.lock().unwrap().clone();
-                                ctx.app.update(move |st, _| {
-                                    *st = SettingsState::from_config(cfg, Some(save_cb));
-                                });
-                                ctx.app.open();
-                                Response::Accepted
-                            }
-                            Request::Pin { path } => match load_image_frame(&path) {
-                                Ok(frame) => {
-                                    ctx.spawn_pin(frame);
+                if !wait_for_ipc_or_wake(listener_fd, wake_fd) {
+                    continue;
+                }
+                if ipc_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let ctx = ipc_ctx.clone();
+                            let shutdown = ipc_shutdown.clone();
+                            let save_cb = ipc_save_cb.clone();
+                            let _ = veil_ipc::handle_connection(stream, move |req| match req {
+                                Request::Ping => Response::Pong,
+                                Request::Status => Response::Status {
+                                    overlays: ctx.overlays.len(),
+                                    busy: ctx.busy.load(Ordering::Relaxed),
+                                },
+                                Request::Shutdown => {
+                                    shutdown.store(true, Ordering::SeqCst);
+                                    signal_eventfd(wake_fd);
+                                    ctx.app.quit();
                                     Response::Accepted
                                 }
-                                Err(message) => Response::Error { message },
-                            },
-                            Request::Capture(cap_req) => {
-                                if cap_req.target != CaptureTarget::Region {
-                                    let ctx_imm = ctx.clone();
-                                    std::thread::spawn(move || {
-                                        let cfg = ctx_imm.config.lock().unwrap().clone();
-                                        match capture_immediate(&cfg, &cap_req) {
-                                            Ok(Some(rep)) => {
-                                                ctx_imm.show_toast(
-                                                    rep.title,
-                                                    rep.subtitle,
-                                                    rep.frame,
-                                                    false,
-                                                );
-                                            }
-                                            Ok(None) => {}
-                                            Err(err) => {
-                                                ctx_imm.show_toast("Capture failed", err, None, true)
-                                            }
-                                        }
+                                Request::Settings => {
+                                    let cfg = ctx.config.lock().unwrap().clone();
+                                    ctx.app.update(move |st, _| {
+                                        *st = SettingsState::from_config(cfg, Some(save_cb));
                                     });
-                                    return Response::Accepted;
+                                    ctx.app.open();
+                                    Response::Accepted
                                 }
-                                match ctx.trigger_region_capture(cap_req) {
-                                    Ok(()) => Response::Accepted,
+                                Request::Pin { path } => match load_image_frame(&path) {
+                                    Ok(frame) => {
+                                        ctx.spawn_pin(frame);
+                                        Response::Accepted
+                                    }
                                     Err(message) => Response::Error { message },
+                                },
+                                Request::Capture(cap_req) => {
+                                    if cap_req.target != CaptureTarget::Region {
+                                        let ctx_imm = ctx.clone();
+                                        std::thread::spawn(move || {
+                                            let cfg = ctx_imm.config.lock().unwrap().clone();
+                                            match capture_immediate(&cfg, &cap_req) {
+                                                Ok(Some(rep)) => {
+                                                    ctx_imm.show_toast(
+                                                        rep.title,
+                                                        rep.subtitle,
+                                                        rep.frame,
+                                                        false,
+                                                    );
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => ctx_imm.show_toast(
+                                                    "Capture failed",
+                                                    err,
+                                                    None,
+                                                    true,
+                                                ),
+                                            }
+                                        });
+                                        return Response::Accepted;
+                                    }
+                                    match ctx.trigger_region_capture(cap_req) {
+                                        Ok(()) => Response::Accepted,
+                                        Err(message) => Response::Error { message },
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            ipc_shutdown.store(true, Ordering::SeqCst);
+                            break;
+                        }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(12));
-                    }
-                    Err(_) => break,
                 }
             }
             let _ = std::fs::remove_file(&sock_path);
@@ -776,7 +864,63 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
 
     let result = app.try_run();
     shutdown.store(true, Ordering::SeqCst);
+    signal_eventfd(wake_fd);
+    let _ = ipc_thread.join();
+    close_eventfd(wake_fd);
     result
+}
+
+/// Create a Linux `eventfd` to wake the blocking `poll(2)` IPC loop on shutdown.
+fn create_eventfd() -> libc::c_int {
+    // SAFETY: valid flags, returns a new file descriptor or -1 on error.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)
+    }
+}
+
+fn signal_eventfd(fd: libc::c_int) {
+    if fd < 0 {
+        return;
+    }
+    let val: u64 = 1;
+    // SAFETY: `val` is a valid 8-byte buffer and `fd` is an open eventfd.
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = libc::write(fd, (&val as *const u64).cast(), std::mem::size_of::<u64>());
+    }
+}
+
+fn close_eventfd(fd: libc::c_int) {
+    if fd >= 0 {
+        // SAFETY: `fd` is uniquely owned by `run_daemon` and closed once after joining IPC thread.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::close(fd);
+        }
+    }
+}
+
+/// Block with 0 CPU wakeups until `listener_fd` accepts a connection or `wake_fd` fires.
+fn wait_for_ipc_or_wake(listener_fd: libc::c_int, wake_fd: libc::c_int) -> bool {
+    let mut fds = [
+        libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if wake_fd >= 0 { 2 } else { 1 };
+    let timeout = if wake_fd >= 0 { -1 } else { 250 };
+    // SAFETY: `fds` holds `nfds` initialized `pollfd` structs.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
+    rc > 0
 }
 
 /// Run an interactive `--oneshot` capture without a running daemon.
@@ -784,13 +928,26 @@ pub fn run_oneshot_region(config: Config, req: CaptureRequest) -> Result<(), Str
     if req.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(req.delay_ms));
     }
-    let windows_map = if config.capture.window_snap {
-        hyprland::visible_windows_by_monitor()
-    } else {
-        Default::default()
-    };
-    let captures = veil_platform::capture_all_outputs(config.capture.include_cursor)
-        .map_err(|e| e.to_string())?;
+    let hypr_mons = hyprland::monitors();
+    let (captures_res, windows_map) = std::thread::scope(|scope| {
+        let win_handle = scope.spawn(|| {
+            if config.capture.window_snap {
+                match &hypr_mons {
+                    Some(mons) => hyprland::visible_windows_for_monitors(mons),
+                    None => hyprland::visible_windows_by_monitor(),
+                }
+            } else {
+                Default::default()
+            }
+        });
+        let cap_res = veil_platform::capture_outputs(
+            config.capture.include_cursor,
+            None,
+            hypr_mons.as_deref(),
+        );
+        (cap_res, win_handle.join().unwrap_or_default())
+    });
+    let captures = captures_res.map_err(|e| e.to_string())?;
     let slot_count = captures.len().clamp(1, MAX_OVERLAY_SLOTS);
 
     let spec = AppSpec {

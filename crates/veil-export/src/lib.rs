@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use image::codecs::jpeg::JpegEncoder;
@@ -57,6 +58,26 @@ pub fn crop_frame(frame: &CaptureFrame, crop: PhysicalRect) -> Result<CaptureFra
         height: crop.height,
         rgba,
     })
+}
+
+/// Zero-copy fast path of [`render_document`]: when the crop covers the full
+/// source frame and there are no annotations or Clean Frame wrapper, returns
+/// `Arc::clone(&doc.source)` without copying the pixel buffer.
+pub fn render_document_arc(doc: &Document) -> Result<Arc<CaptureFrame>, ExportError> {
+    let crop = doc.crop.clamped_to(doc.source.width, doc.source.height);
+    if crop.is_empty() {
+        return Err(ExportError::EmptyCrop);
+    }
+    if doc.annotations.is_empty()
+        && !doc.clean_frame
+        && crop.x == 0
+        && crop.y == 0
+        && crop.width == doc.source.width
+        && crop.height == doc.source.height
+    {
+        return Ok(Arc::clone(&doc.source));
+    }
+    render_document(doc).map(Arc::new)
 }
 
 /// Render a `Document` into its final cropped RGBA8 image:
@@ -211,46 +232,87 @@ pub fn apply_redact(frame: &mut CaptureFrame, rect: RectF, kind: RedactKind) {
                 let dst = row * rw * 4;
                 buf[dst..dst + rw * 4].copy_from_slice(&frame.rgba[src..src + rw * 4]);
             }
-            // 3-pass separable box blur with sliding window O(1) per pixel.
+            // 3-pass separable box blur with true O(1) sliding-window accumulators.
             for _ in 0..3 {
-                // Horizontal
+                // Horizontal pass: sliding window over [lo..=hi] per row.
                 for y in 0..rh {
+                    let row_off = y * rw;
+                    let init_hi = r.min(rw - 1);
+                    let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                    for k in 0..=init_hi {
+                        let idx = (row_off + k) * 4;
+                        sr += u32::from(buf[idx]);
+                        sg += u32::from(buf[idx + 1]);
+                        sb += u32::from(buf[idx + 2]);
+                    }
                     for x in 0..rw {
                         let lo = x.saturating_sub(r);
                         let hi = (x + r).min(rw - 1);
                         let count = (hi - lo + 1) as u32;
-                        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-                        for k in lo..=hi {
-                            let idx = (y * rw + k) * 4;
-                            sr += u32::from(buf[idx]);
-                            sg += u32::from(buf[idx + 1]);
-                            sb += u32::from(buf[idx + 2]);
-                        }
-                        let dst = (y * rw + x) * 4;
+                        let dst = (row_off + x) * 4;
                         tmp[dst] = (sr / count) as u8;
                         tmp[dst + 1] = (sg / count) as u8;
                         tmp[dst + 2] = (sb / count) as u8;
                         tmp[dst + 3] = 255;
+
+                        // Advance sliding window from x to x + 1.
+                        if x >= r {
+                            let rem = (row_off + (x - r)) * 4;
+                            sr -= u32::from(buf[rem]);
+                            sg -= u32::from(buf[rem + 1]);
+                            sb -= u32::from(buf[rem + 2]);
+                        }
+                        if x + r + 1 < rw {
+                            let add = (row_off + (x + r + 1)) * 4;
+                            sr += u32::from(buf[add]);
+                            sg += u32::from(buf[add + 1]);
+                            sb += u32::from(buf[add + 2]);
+                        }
                     }
                 }
-                // Vertical
+                // Vertical pass: cache-friendly row-major sliding window with column sums.
+                let mut col_r = vec![0u32; rw];
+                let mut col_g = vec![0u32; rw];
+                let mut col_b = vec![0u32; rw];
+                let init_hi = r.min(rh - 1);
+                for k in 0..=init_hi {
+                    let row_slice = &tmp[k * rw * 4..(k + 1) * rw * 4];
+                    for (x, px) in row_slice.as_chunks::<4>().0.iter().enumerate() {
+                        col_r[x] += u32::from(px[0]);
+                        col_g[x] += u32::from(px[1]);
+                        col_b[x] += u32::from(px[2]);
+                    }
+                }
                 for y in 0..rh {
                     let lo = y.saturating_sub(r);
                     let hi = (y + r).min(rh - 1);
                     let count = (hi - lo + 1) as u32;
-                    for x in 0..rw {
-                        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-                        for k in lo..=hi {
-                            let idx = (k * rw + x) * 4;
-                            sr += u32::from(tmp[idx]);
-                            sg += u32::from(tmp[idx + 1]);
-                            sb += u32::from(tmp[idx + 2]);
+                    let dst_row = &mut buf[y * rw * 4..(y + 1) * rw * 4];
+                    for (x, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *dst_px = [
+                            (col_r[x] / count) as u8,
+                            (col_g[x] / count) as u8,
+                            (col_b[x] / count) as u8,
+                            255,
+                        ];
+                    }
+                    if y >= r {
+                        let rem_y = y - r;
+                        let rem_row = &tmp[rem_y * rw * 4..(rem_y + 1) * rw * 4];
+                        for (x, px) in rem_row.as_chunks::<4>().0.iter().enumerate() {
+                            col_r[x] -= u32::from(px[0]);
+                            col_g[x] -= u32::from(px[1]);
+                            col_b[x] -= u32::from(px[2]);
                         }
-                        let dst = (y * rw + x) * 4;
-                        buf[dst] = (sr / count) as u8;
-                        buf[dst + 1] = (sg / count) as u8;
-                        buf[dst + 2] = (sb / count) as u8;
-                        buf[dst + 3] = 255;
+                    }
+                    if y + r + 1 < rh {
+                        let add_y = y + r + 1;
+                        let add_row = &tmp[add_y * rw * 4..(add_y + 1) * rw * 4];
+                        for (x, px) in add_row.as_chunks::<4>().0.iter().enumerate() {
+                            col_r[x] += u32::from(px[0]);
+                            col_g[x] += u32::from(px[1]);
+                            col_b[x] += u32::from(px[2]);
+                        }
                     }
                 }
             }
@@ -543,48 +605,90 @@ pub fn apply_clean_frame(inner: &CaptureFrame, padding: u32) -> CaptureFrame {
         rgba: vec![0u8; (out_w as usize) * (out_h as usize) * 4],
     };
 
-    // Subtle obsidian slate diagonal gradient backdrop
-    for y in 0..out_h {
-        let v = y as f32 / out_h.max(1) as f32;
-        for x in 0..out_w {
-            let u = x as f32 / out_w.max(1) as f32;
-            let t = (u * 0.65 + v * 0.35).clamp(0.0, 1.0);
-            let r = (24.0 - t * 10.0) as u8;
-            let g = (27.0 - t * 11.0) as u8;
-            let b = (34.0 - t * 13.0) as u8;
-            let idx = (y as usize * out_w as usize + x as usize) * 4;
-            out.rgba[idx] = r;
-            out.rgba[idx + 1] = g;
-            out.rgba[idx + 2] = b;
-            out.rgba[idx + 3] = 255;
-        }
-    }
-
-    // Soft drop shadow around the inset image
+    let radius = 8.0f32
+        .min(inner.width as f32 * 0.25)
+        .min(inner.height as f32 * 0.25);
+    let r_px = radius.ceil() as u32;
     let shadow_r = (pad as f32 * 0.55).clamp(6.0, 24.0);
     let sh_y_off = (pad as f32 * 0.18).clamp(2.0, 8.0);
     let rx0 = pad as f32;
     let ry0 = pad as f32;
     let rx1 = (pad + inner.width) as f32;
     let ry1 = (pad + inner.height) as f32;
-    for y in 0..out_h {
+    let inv_w = 1.0 / out_w.max(1) as f32;
+    let inv_h = 1.0 / out_h.max(1) as f32;
+
+    // Interior rectangle strictly inside the rounded corners is overwritten 100% opaquely
+    // by `inner`, so skip backdrop/shadow computation there.
+    let opaque_x0 = pad + r_px;
+    let opaque_x1 = (pad + inner.width).saturating_sub(r_px);
+    let opaque_y0 = pad + r_px;
+    let opaque_y1 = (pad + inner.height).saturating_sub(r_px);
+
+    let paint_backdrop_px = |rgba: &mut [u8], x: u32, y: u32| {
+        let u = x as f32 * inv_w;
+        let v = y as f32 * inv_h;
+        let t = (u * 0.65 + v * 0.35).clamp(0.0, 1.0);
+        let mut r = 24.0 - t * 10.0;
+        let mut g = 27.0 - t * 11.0;
+        let mut b = 34.0 - t * 13.0;
+        let fx = x as f32;
         let fy = y as f32 - sh_y_off;
-        for x in 0..out_w {
-            let fx = x as f32;
-            let dx = (rx0 - fx).max(0.0).max(fx - rx1);
-            let dy = (ry0 - fy).max(0.0).max(fy - ry1);
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > 0.0 && dist < shadow_r {
-                let falloff = 1.0 - dist / shadow_r;
-                let alpha = falloff * falloff * 0.52;
-                blend_pixel(&mut out, x as i32, y as i32, Rgba8::rgb(0, 0, 0), alpha);
+        let dx = (rx0 - fx).max(0.0).max(fx - rx1);
+        let dy = (ry0 - fy).max(0.0).max(fy - ry1);
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq > 0.0 && dist_sq < shadow_r * shadow_r {
+            let falloff = 1.0 - dist_sq.sqrt() / shadow_r;
+            let inv = 1.0 - falloff * falloff * 0.52;
+            r *= inv;
+            g *= inv;
+            b *= inv;
+        }
+        let idx = (y as usize * out_w as usize + x as usize) * 4;
+        rgba[idx] = r.round() as u8;
+        rgba[idx + 1] = g.round() as u8;
+        rgba[idx + 2] = b.round() as u8;
+        rgba[idx + 3] = 255;
+    };
+
+    for y in 0..out_h {
+        let in_opaque_y = y >= opaque_y0 && y < opaque_y1 && opaque_x0 < opaque_x1;
+        if in_opaque_y {
+            for x in 0..opaque_x0 {
+                paint_backdrop_px(&mut out.rgba, x, y);
+            }
+            for x in opaque_x1..out_w {
+                paint_backdrop_px(&mut out.rgba, x, y);
+            }
+        } else {
+            for x in 0..out_w {
+                paint_backdrop_px(&mut out.rgba, x, y);
             }
         }
     }
 
-    // Blit inner image with crisp 8 px rounded corners
-    let radius = 8.0f32.min(inner.width as f32 * 0.25).min(inner.height as f32 * 0.25);
+    // Fast path: blit the opaque middle rows of `inner` via memcpy; only run corner AA
+    // on the top/bottom `r_px` bands.
+    let inner_stride = (inner.width as usize) * 4;
+    let out_stride = (out_w as usize) * 4;
     for iy in 0..inner.height {
+        let in_corner_band = iy < r_px || iy + r_px >= inner.height;
+        if !in_corner_band {
+            let src_start = iy as usize * inner_stride;
+            let dst_start = (pad + iy) as usize * out_stride + (pad as usize) * 4;
+            out.rgba[dst_start..dst_start + inner_stride]
+                .copy_from_slice(&inner.rgba[src_start..src_start + inner_stride]);
+            // 1 px subtle architectural hairline on left & right edges.
+            blend_pixel(&mut out, pad as i32, (pad + iy) as i32, Rgba8::rgb(255, 255, 255), 0.12);
+            blend_pixel(
+                &mut out,
+                (pad + inner.width - 1) as i32,
+                (pad + iy) as i32,
+                Rgba8::rgb(255, 255, 255),
+                0.12,
+            );
+            continue;
+        }
         for ix in 0..inner.width {
             let fx = ix as f32 + 0.5;
             let fy = iy as f32 + 0.5;
@@ -597,7 +701,6 @@ pub fn apply_clean_frame(inner: &CaptureFrame, padding: u32) -> CaptureFrame {
             }
             let src = inner.sample(ix, iy);
             blend_pixel(&mut out, (pad + ix) as i32, (pad + iy) as i32, src, cov);
-            // 1 px subtle architectural border along the rounded outline
             if (corner_dist - (radius - 0.8)).abs() <= 0.75
                 || ix == 0
                 || iy == 0
@@ -627,15 +730,28 @@ pub fn encode_image(
     if frame.width == 0 || frame.height == 0 {
         return Err(ExportError::EmptyCrop);
     }
-    let mut out = Vec::new();
+    let px_count = (frame.width as usize) * (frame.height as usize);
+    let mut out = Vec::with_capacity(px_count.min(4 * 1024 * 1024));
     match format {
         ImageFormat::Png => {
+            let opaque = frame.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
             let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
-            encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.set_compression(png::Compression::Fast);
-            let mut writer = encoder.write_header()?;
-            writer.write_image_data(&frame.rgba)?;
+            encoder.set_filter(png::Filter::Sub);
+            if opaque {
+                encoder.set_color(png::ColorType::Rgb);
+                let mut rgb = Vec::with_capacity(px_count * 3);
+                for px in frame.rgba.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&px[0..3]);
+                }
+                let mut writer = encoder.write_header()?;
+                writer.write_image_data(&rgb)?;
+            } else {
+                encoder.set_color(png::ColorType::Rgba);
+                let mut writer = encoder.write_header()?;
+                writer.write_image_data(&frame.rgba)?;
+            }
         }
         ImageFormat::Webp => {
             let encoder = WebPEncoder::new_lossless(Cursor::new(&mut out));
@@ -647,7 +763,7 @@ pub fn encode_image(
             )?;
         }
         ImageFormat::Jpeg => {
-            let mut rgb = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 3);
+            let mut rgb = Vec::with_capacity(px_count * 3);
             for px in frame.rgba.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&px[0..3]);
             }
@@ -713,6 +829,20 @@ mod tests {
         let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (20, 16));
         assert_eq!(decoded.as_raw().as_slice(), cropped.rgba.as_slice());
+
+        // Full-frame document with no annotations or clean frame reuses source Arc zero-copy.
+        let src = Arc::new(frame);
+        let full_doc = Document::new(Arc::clone(&src), PhysicalRect::new(0, 0, 64, 48));
+        let fast = render_document_arc(&full_doc).unwrap();
+        assert!(Arc::ptr_eq(&src, &fast));
+
+        // Translucent PNG preserves alpha channel intact.
+        let mut semi_rgba = vec![100u8, 150, 200, 128];
+        semi_rgba.extend_from_slice(&[10, 20, 30, 255]);
+        let semi = CaptureFrame::new(2, 1, semi_rgba).unwrap();
+        let semi_png = encode_image(&semi, ImageFormat::Png, 92).unwrap();
+        let semi_dec = image::load_from_memory(&semi_png).unwrap().to_rgba8();
+        assert_eq!(semi_dec.as_raw().as_slice(), semi.rgba.as_slice());
     }
 
     #[test]
