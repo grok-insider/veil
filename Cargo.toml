@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/veil-core",
+    "crates/veil-export",
+    "crates/veil-platform",
+    "crates/veil-ipc",
+    "crates/veil",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Grok Insider <admin@grokinsider.net>"]
+repository = "https://github.com/grok-insider/veil"
+publish = false
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.6.9", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+fabrials-theme = { git = "https://github.com/grok-insider/fabrials-ui", rev = "9df1da32d9e7a688c90be1a905dc17d57e35677f" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2.191"
+memmap2 = "0.9.12"
+png = "0.18.1"
+rune = { git = "https://github.com/anomalyco/rune", rev = "1ffa8ce5665854b5bf02b7dae415c5facde3af44", default-features = false, features = ["accessibility", "dbus", "svg"] }
+rustix = { version = "1.1.6", features = ["fs", "mm", "shm"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+thiserror = "2.0.21"
+tiny-skia = "0.12.0"
+toml = { version = "1.2.2", default-features = false, features = ["parse", "display", "serde"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+
+veil-core = { path = "crates/veil-core" }
+veil-export = { path = "crates/veil-export" }
+veil-platform = { path = "crates/veil-platform" }
+veil-ipc = { path = "crates/veil-ipc" }
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.package.rune]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

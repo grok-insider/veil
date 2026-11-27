@@ -1,0 +1,18 @@
+[package]
+name = "veil-core"
+description = "Pure domain model, geometry, pixel unpacking, and config for Veil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

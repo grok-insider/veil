@@ -1,0 +1,42 @@
+//! Platform adapters for Veil (Phase 0–1: Linux/Wayland + Hyprland).
+
+pub mod clipboard;
+pub mod hyprland;
+pub mod wayland;
+
+use std::sync::Arc;
+
+use thiserror::Error;
+use veil_core::{CaptureFrame, MonitorGeometry};
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("Wayland connection failed: {0}")]
+    WaylandConnect(String),
+    #[error("Wayland dispatch failed: {0}")]
+    WaylandDispatch(String),
+    #[error("compositor supports neither ext-image-copy-capture-v1 nor zwlr-screencopy-v1")]
+    UnsupportedCompositor,
+    #[error("no active outputs found")]
+    NoOutputs,
+    #[error("capture failed for output {output}: {reason}")]
+    CaptureFailed { output: String, reason: String },
+    #[error("shared memory allocation failed: {0}")]
+    Shm(#[from] std::io::Error),
+    #[error("pixel unpack failed: {0}")]
+    Pixel(#[from] veil_core::pixel::PixelError),
+    #[error("clipboard error: {0}")]
+    Clipboard(String),
+}
+
+/// Captured RGBA frame paired with its monitor geometry.
+#[derive(Clone, Debug)]
+pub struct MonitorCapture {
+    pub monitor: MonitorGeometry,
+    pub frame: Arc<CaptureFrame>,
+}
+
+/// Capture all active Wayland outputs into memory in parallel.
+pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
+    wayland::capture_all_outputs(include_cursor)
+}

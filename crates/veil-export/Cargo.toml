@@ -1,0 +1,19 @@
+[package]
+name = "veil-export"
+description = "1:1 CPU crop, destructive redaction, vector rasterizer, and PNG/WebP/JPEG encoder for Veil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image.workspace = true
+png.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+veil-core.workspace = true

@@ -1,0 +1,820 @@
+//! Parallel multi-monitor Wayland screen capture directly to RGBA memory.
+//!
+//! Prefers `ext-image-copy-capture-v1` (with `ext-output-image-capture-source-manager-v1`)
+//! and falls back automatically to `zwlr-screencopy-v1`. Every active `wl_output`
+//! is captured in parallel on a single Wayland roundtrip cycle via `memfd` + `wl_shm`.
+
+use std::collections::HashMap;
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
+
+use memmap2::MmapMut;
+use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+use veil_core::pixel::unpack_shm_to_rgba;
+use veil_core::{LogicalRect, MonitorGeometry, MonitorTransform, PixelFormat};
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer,
+    wl_output::{self, WlOutput},
+    wl_registry::{self, WlRegistry},
+    wl_shm::{self, WlShm},
+    wl_shm_pool::WlShmPool,
+};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+    ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
+    ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+    ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+};
+
+use crate::{MonitorCapture, PlatformError, hyprland};
+
+struct OutputInfo {
+    wayland_name: u32,
+    wl_output: WlOutput,
+    name: String,
+    logical_x: i32,
+    logical_y: i32,
+    logical_w: u32,
+    logical_h: u32,
+    mode_w: u32,
+    mode_h: u32,
+    scale: i32,
+    transform: MonitorTransform,
+    xdg_output: Option<ZxdgOutputV1>,
+}
+
+struct ShmBuffer {
+    _fd: OwnedFd,
+    mmap: MmapMut,
+    pool: WlShmPool,
+    buffer: WlBuffer,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: PixelFormat,
+}
+
+impl ShmBuffer {
+    fn create(
+        shm: &WlShm,
+        qh: &QueueHandle<State>,
+        width: u32,
+        height: u32,
+        stride: u32,
+        wl_format: wl_shm::Format,
+        format: PixelFormat,
+    ) -> Result<Self, PlatformError> {
+        let size = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| {
+                PlatformError::Shm(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "shm size overflow",
+                ))
+            })?;
+        let fd = memfd_create("veil-capture", MemfdFlags::CLOEXEC)
+            .map_err(|e| PlatformError::Shm(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+        ftruncate(&fd, size as u64)
+            .map_err(|e| PlatformError::Shm(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+        // SAFETY: `fd` is a freshly created, uniquely owned memfd truncated to `size`.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { MmapMut::map_mut(&fd)? };
+        let pool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            wl_format,
+            qh,
+            (),
+        );
+        Ok(Self {
+            _fd: fd,
+            mmap,
+            pool,
+            buffer,
+            width,
+            height,
+            stride,
+            format,
+        })
+    }
+
+    fn destroy(self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+#[derive(Default)]
+struct WlrFrameState {
+    output_idx: usize,
+    pending_format: Option<(wl_shm::Format, PixelFormat, u32, u32, u32)>,
+    buffer_done: bool,
+    shm: Option<ShmBuffer>,
+    y_invert: bool,
+    ready: bool,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct ExtSessionState {
+    output_idx: usize,
+    width: u32,
+    height: u32,
+    formats: Vec<(wl_shm::Format, PixelFormat)>,
+    constraints_done: bool,
+    stopped: bool,
+    frame_started: bool,
+    shm: Option<ShmBuffer>,
+    transform: Option<MonitorTransform>,
+    ready: bool,
+    failed: bool,
+    frame: Option<ExtImageCopyCaptureFrameV1>,
+}
+
+struct State {
+    shm: Option<WlShm>,
+    xdg_output_mgr: Option<ZxdgOutputManagerV1>,
+    wlr_screencopy: Option<ZwlrScreencopyManagerV1>,
+    ext_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
+    ext_capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
+    outputs: Vec<OutputInfo>,
+    wlr_frames: Vec<WlrFrameState>,
+    ext_sessions: Vec<ExtSessionState>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            shm: None,
+            xdg_output_mgr: None,
+            wlr_screencopy: None,
+            ext_source_mgr: None,
+            ext_capture_mgr: None,
+            outputs: Vec::new(),
+            wlr_frames: Vec::new(),
+            ext_sessions: Vec::new(),
+        }
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    let idx = state.outputs.len();
+                    let wl_output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, idx);
+                    state.outputs.push(OutputInfo {
+                        wayland_name: name,
+                        wl_output,
+                        name: format!("output-{name}"),
+                        logical_x: 0,
+                        logical_y: 0,
+                        logical_w: 0,
+                        logical_h: 0,
+                        mode_w: 0,
+                        mode_h: 0,
+                        scale: 1,
+                        transform: MonitorTransform::Normal,
+                        xdg_output: None,
+                    });
+                }
+                "zxdg_output_manager_v1" => {
+                    state.xdg_output_mgr =
+                        Some(registry.bind::<ZxdgOutputManagerV1, _, _>(name, version.min(3), qh, ()));
+                }
+                "zwlr_screencopy_manager_v1" => {
+                    state.wlr_screencopy = Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(
+                        name,
+                        version.min(3),
+                        qh,
+                        (),
+                    ));
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.ext_source_mgr = Some(
+                        registry.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    state.ext_capture_mgr = Some(
+                        registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<WlShm, ()> for State {
+    fn event(_: &mut Self, _: &WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlShmPool, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlShmPool,
+        _: wayland_client::protocol::wl_shm_pool::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlBuffer,
+        _: wayland_client::protocol::wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlOutput, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        &idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(out) = state.outputs.get_mut(idx) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(t),
+                ..
+            } => {
+                out.transform = MonitorTransform::from_wl_value(u32::from(t));
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } => {
+                let is_current = matches!(flags, WEnum::Value(f) if f.contains(wl_output::Mode::Current));
+                if is_current || (out.mode_w == 0 && out.mode_h == 0) {
+                    out.mode_w = width.max(0) as u32;
+                    out.mode_h = height.max(0) as u32;
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                out.scale = factor.max(1);
+            }
+            wl_output::Event::Name { name } => {
+                out.name = name;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZxdgOutputManagerV1,
+        _: wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        &idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(out) = state.outputs.get_mut(idx) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                out.logical_x = x;
+                out.logical_y = y;
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                out.logical_w = width.max(0) as u32;
+                out.logical_h = height.max(0) as u32;
+            }
+            zxdg_output_v1::Event::Name { name } => {
+                out.name = name;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrScreencopyManagerV1,
+        _: wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
+    fn event(
+        state: &mut Self,
+        frame: &ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        &slot: &usize,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(fs) = state.wlr_frames.get_mut(slot) else {
+            return;
+        };
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format,
+                width,
+                height,
+                stride,
+            } => {
+                if let WEnum::Value(wl_fmt) = format
+                    && let Some(pf) = PixelFormat::from_wl_shm(u32::from(wl_fmt))
+                {
+                    let replace = fs
+                        .pending_format
+                        .is_none_or(|(_, cur, _, _, _)| pf.preference() > cur.preference());
+                    if replace {
+                        fs.pending_format = Some((wl_fmt, pf, width, height, stride));
+                    }
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
+                fs.buffer_done = true;
+                if let (Some(shm), Some((wl_fmt, pf, w, h, stride))) =
+                    (state.shm.as_ref(), fs.pending_format)
+                {
+                    match ShmBuffer::create(shm, qh, w, h, stride, wl_fmt, pf) {
+                        Ok(buf) => {
+                            frame.copy(&buf.buffer);
+                            fs.shm = Some(buf);
+                        }
+                        Err(_) => {
+                            fs.failed = true;
+                        }
+                    }
+                } else {
+                    fs.failed = true;
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::Flags {
+                flags: WEnum::Value(f),
+            } => {
+                fs.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                fs.ready = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Failed => {
+                fs.failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtOutputImageCaptureSourceManagerV1,
+        _: wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCaptureSourceV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtImageCaptureSourceV1,
+        _: wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtImageCopyCaptureManagerV1,
+        _: ext_image_copy_capture_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, usize> for State {
+    fn event(
+        state: &mut Self,
+        session: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        &slot: &usize,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(ss) = state.ext_sessions.get_mut(slot) else {
+            return;
+        };
+        match event {
+            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                ss.width = width;
+                ss.height = height;
+            }
+            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
+                if let WEnum::Value(wl_fmt) = format
+                    && let Some(pf) = PixelFormat::from_wl_shm(u32::from(wl_fmt))
+                {
+                    ss.formats.push((wl_fmt, pf));
+                }
+            }
+            ext_image_copy_capture_session_v1::Event::Done => {
+                ss.constraints_done = true;
+                if ss.frame_started || ss.width == 0 || ss.height == 0 {
+                    return;
+                }
+                let best = ss
+                    .formats
+                    .iter()
+                    .copied()
+                    .max_by_key(|(_, pf)| pf.preference());
+                if let (Some(shm), Some((wl_fmt, pf))) = (state.shm.as_ref(), best) {
+                    let stride = ss.width * 4;
+                    match ShmBuffer::create(shm, qh, ss.width, ss.height, stride, wl_fmt, pf) {
+                        Ok(buf) => {
+                            let frame = session.create_frame(qh, slot);
+                            frame.attach_buffer(&buf.buffer);
+                            frame.damage_buffer(0, 0, ss.width as i32, ss.height as i32);
+                            frame.capture();
+                            ss.shm = Some(buf);
+                            ss.frame = Some(frame);
+                            ss.frame_started = true;
+                        }
+                        Err(_) => ss.failed = true,
+                    }
+                } else {
+                    ss.failed = true;
+                }
+            }
+            ext_image_copy_capture_session_v1::Event::Stopped => {
+                ss.stopped = true;
+                if !ss.ready {
+                    ss.failed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        &slot: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(ss) = state.ext_sessions.get_mut(slot) else {
+            return;
+        };
+        match event {
+            ext_image_copy_capture_frame_v1::Event::Transform {
+                transform: WEnum::Value(t),
+            } => {
+                ss.transform = Some(MonitorTransform::from_wl_value(u32::from(t)));
+            }
+            ext_image_copy_capture_frame_v1::Event::Ready => {
+                ss.ready = true;
+            }
+            ext_image_copy_capture_frame_v1::Event::Failed { .. } => {
+                ss.failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Capture all active Wayland outputs in parallel into canonical RGBA8 frames.
+pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
+    let conn =
+        Connection::connect_to_env().map_err(|e| PlatformError::WaylandConnect(e.to_string()))?;
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut state = State::new();
+
+    let _registry = display.get_registry(&qh, ());
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+
+    if state.outputs.is_empty() {
+        return Err(PlatformError::NoOutputs);
+    }
+
+    // Bind xdg_output for every wl_output to get exact logical coordinates & sizes.
+    if let Some(mgr) = state.xdg_output_mgr.clone() {
+        for (idx, out) in state.outputs.iter_mut().enumerate() {
+            out.xdg_output = Some(mgr.get_xdg_output(&out.wl_output, &qh, idx));
+        }
+    }
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+
+    let hypr_focus: HashMap<String, (bool, f64)> = hyprland::monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.name, (m.focused, m.scale)))
+        .collect();
+
+    // Prefer ext-image-copy-capture-v1, fall back to zwlr-screencopy-v1.
+    let raw_results = if let (Some(src_mgr), Some(cap_mgr)) =
+        (state.ext_source_mgr.clone(), state.ext_capture_mgr.clone())
+    {
+        capture_via_ext(&mut queue, &qh, &mut state, &src_mgr, &cap_mgr, include_cursor)?
+    } else if let Some(wlr_mgr) = state.wlr_screencopy.clone() {
+        capture_via_wlr(&mut queue, &qh, &mut state, &wlr_mgr, include_cursor)?
+    } else {
+        return Err(PlatformError::UnsupportedCompositor);
+    };
+
+    let any_hypr_focused = hypr_focus.values().any(|(f, _)| *f);
+    let mut captures = Vec::with_capacity(raw_results.len());
+    for (idx, (frame, transform)) in raw_results.into_iter().enumerate() {
+        let out = &state.outputs[idx];
+        let (focused, hypr_scale) = hypr_focus
+            .get(&out.name)
+            .copied()
+            .unwrap_or((!any_hypr_focused && idx == 0, 0.0));
+        let logical_w = if out.logical_w > 0 {
+            out.logical_w
+        } else {
+            (frame.width / out.scale.max(1) as u32).max(1)
+        };
+        let logical_h = if out.logical_h > 0 {
+            out.logical_h
+        } else {
+            (frame.height / out.scale.max(1) as u32).max(1)
+        };
+        let scale = if hypr_scale > 0.0 {
+            hypr_scale
+        } else if logical_w > 0 {
+            f64::from(frame.width) / f64::from(logical_w)
+        } else {
+            f64::from(out.scale.max(1))
+        };
+        let monitor = MonitorGeometry {
+            wayland_name: out.wayland_name,
+            name: out.name.clone(),
+            logical: LogicalRect {
+                x: out.logical_x,
+                y: out.logical_y,
+                width: logical_w,
+                height: logical_h,
+            },
+            physical_width: frame.width,
+            physical_height: frame.height,
+            scale,
+            transform,
+            focused,
+        };
+        captures.push(MonitorCapture {
+            monitor,
+            frame: Arc::new(frame),
+        });
+    }
+
+    // Clean up xdg_outputs.
+    for out in &state.outputs {
+        if let Some(xo) = &out.xdg_output {
+            xo.destroy();
+        }
+    }
+    let _ = conn.flush();
+    Ok(captures)
+}
+
+fn capture_via_ext(
+    queue: &mut wayland_client::EventQueue<State>,
+    qh: &QueueHandle<State>,
+    state: &mut State,
+    src_mgr: &ExtOutputImageCaptureSourceManagerV1,
+    cap_mgr: &ExtImageCopyCaptureManagerV1,
+    include_cursor: bool,
+) -> Result<Vec<(veil_core::CaptureFrame, MonitorTransform)>, PlatformError> {
+    let options = if include_cursor {
+        ext_image_copy_capture_manager_v1::Options::PaintCursors
+    } else {
+        ext_image_copy_capture_manager_v1::Options::empty()
+    };
+    let mut sources = Vec::with_capacity(state.outputs.len());
+    let mut sessions = Vec::with_capacity(state.outputs.len());
+    state.ext_sessions.clear();
+    for (idx, out) in state.outputs.iter().enumerate() {
+        let source = src_mgr.create_source(&out.wl_output, qh, ());
+        let session = cap_mgr.create_session(&source, options, qh, idx);
+        sources.push(source);
+        sessions.push(session);
+        state.ext_sessions.push(ExtSessionState {
+            output_idx: idx,
+            ..Default::default()
+        });
+    }
+
+    // Dispatch until every session reaches ready or failed.
+    while state.ext_sessions.iter().any(|s| !s.ready && !s.failed) {
+        queue
+            .blocking_dispatch(state)
+            .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+    }
+
+    let mut out_frames = Vec::with_capacity(state.ext_sessions.len());
+    let ext_sessions = std::mem::take(&mut state.ext_sessions);
+    for (ss, (source, session)) in ext_sessions.into_iter().zip(sources.into_iter().zip(sessions)) {
+        if let Some(frame_obj) = ss.frame {
+            frame_obj.destroy();
+        }
+        session.destroy();
+        source.destroy();
+        let output_name = state.outputs[ss.output_idx].name.clone();
+        if ss.failed || !ss.ready {
+            if let Some(shm) = ss.shm {
+                shm.destroy();
+            }
+            return Err(PlatformError::CaptureFailed {
+                output: output_name,
+                reason: "ext-image-copy-capture frame failed".into(),
+            });
+        }
+        let shm = ss.shm.ok_or_else(|| PlatformError::CaptureFailed {
+            output: output_name.clone(),
+            reason: "missing shm buffer".into(),
+        })?;
+        let transform = ss
+            .transform
+            .unwrap_or(state.outputs[ss.output_idx].transform);
+        let frame = unpack_shm_to_rgba(
+            &shm.mmap,
+            shm.width,
+            shm.height,
+            shm.stride,
+            shm.format,
+            false,
+            transform,
+        )?;
+        shm.destroy();
+        out_frames.push((frame, transform));
+    }
+    Ok(out_frames)
+}
+
+fn capture_via_wlr(
+    queue: &mut wayland_client::EventQueue<State>,
+    qh: &QueueHandle<State>,
+    state: &mut State,
+    wlr_mgr: &ZwlrScreencopyManagerV1,
+    include_cursor: bool,
+) -> Result<Vec<(veil_core::CaptureFrame, MonitorTransform)>, PlatformError> {
+    let overlay_cursor = i32::from(include_cursor);
+    let mut frame_objs = Vec::with_capacity(state.outputs.len());
+    state.wlr_frames.clear();
+    for (idx, out) in state.outputs.iter().enumerate() {
+        let frame = wlr_mgr.capture_output(overlay_cursor, &out.wl_output, qh, idx);
+        frame_objs.push(frame);
+        state.wlr_frames.push(WlrFrameState {
+            output_idx: idx,
+            ..Default::default()
+        });
+    }
+
+    // Handle compositors speaking screencopy v2 (no buffer_done event) vs v3.
+    queue
+        .roundtrip(state)
+        .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+
+    for (slot, frame_obj) in frame_objs.iter().enumerate() {
+        let fs = &mut state.wlr_frames[slot];
+        if !fs.buffer_done
+            && fs.shm.is_none()
+            && !fs.failed
+            && let (Some(shm), Some((wl_fmt, pf, w, h, stride))) =
+                (state.shm.as_ref(), fs.pending_format)
+        {
+            match ShmBuffer::create(shm, qh, w, h, stride, wl_fmt, pf) {
+                Ok(buf) => {
+                    frame_obj.copy(&buf.buffer);
+                    fs.shm = Some(buf);
+                }
+                Err(_) => fs.failed = true,
+            }
+        }
+    }
+
+    while state.wlr_frames.iter().any(|f| !f.ready && !f.failed) {
+        queue
+            .blocking_dispatch(state)
+            .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+    }
+
+    let mut out_frames = Vec::with_capacity(state.wlr_frames.len());
+    let wlr_frames = std::mem::take(&mut state.wlr_frames);
+    for (fs, frame_obj) in wlr_frames.into_iter().zip(frame_objs) {
+        frame_obj.destroy();
+        let output_name = state.outputs[fs.output_idx].name.clone();
+        if fs.failed || !fs.ready {
+            if let Some(shm) = fs.shm {
+                shm.destroy();
+            }
+            return Err(PlatformError::CaptureFailed {
+                output: output_name,
+                reason: "zwlr-screencopy frame failed".into(),
+            });
+        }
+        let shm = fs.shm.ok_or_else(|| PlatformError::CaptureFailed {
+            output: output_name.clone(),
+            reason: "missing shm buffer".into(),
+        })?;
+        let transform = state.outputs[fs.output_idx].transform;
+        let frame = unpack_shm_to_rgba(
+            &shm.mmap,
+            shm.width,
+            shm.height,
+            shm.stride,
+            shm.format,
+            fs.y_invert,
+            transform,
+        )?;
+        shm.destroy();
+        out_frames.push((frame, transform));
+    }
+    Ok(out_frames)
+}

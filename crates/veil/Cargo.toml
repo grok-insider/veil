@@ -1,0 +1,27 @@
+[package]
+name = "veil"
+description = "Freeze-first native screenshot and annotation tool in Rust + Rune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "veil"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+fabrials-theme.workspace = true
+libc.workspace = true
+rune.workspace = true
+veil-core.workspace = true
+veil-export.workspace = true
+veil-ipc.workspace = true
+veil-platform.workspace = true
