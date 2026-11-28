@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Color, Cursor, Cx, El, Key, KeyEvent, Tx, el, icon, row, text};
-use veil_core::{AudioMode, RecordKind};
+use veil_core::{AudioMode, RecordKind, RectF};
 
 use crate::theme;
 
 pub const HUD_NAMESPACE: &str = "veil-hud";
+pub const FRAME_NAMESPACE: &str = "veil-frame";
 pub const HUD_SIZE: (f32, f32) = (360.0, 38.0);
 
 pub type HudCallback = Arc<dyn Fn() + Send + Sync>;
@@ -249,4 +250,123 @@ pub fn view(state: &HudState, cx: &mut Cx<HudState>) -> El {
         card = card.box_shadow(sh);
     }
     card
+}
+
+/// Visual accent for the live click-through capture zone outline (`veil-frame`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameKind {
+    #[default]
+    Recording,
+    Scrolling,
+}
+
+/// Click-through fullscreen frame overlay showing the exact region being recorded or
+/// scroll-captured. Draws strictly OUTSIDE `rect` (2 px outward) so the border itself
+/// is never captured inside the recorded MP4/GIF or stitched screenshot.
+#[derive(Default)]
+pub struct FrameState {
+    pub rect: Option<RectF>,
+    pub kind: FrameKind,
+    pub dark: Option<bool>,
+}
+
+impl FrameState {
+    pub fn show(&mut self, rect: RectF, kind: FrameKind) {
+        self.rect = Some(rect);
+        self.kind = kind;
+    }
+
+    pub fn clear(&mut self) {
+        self.rect = None;
+    }
+}
+
+pub fn frame_view(state: &FrameState, cx: &mut Cx<FrameState>) -> El {
+    let Some(r) = state.rect.filter(|r| !r.is_empty()) else {
+        return el().key("frame-empty").w_full().h_full();
+    };
+    let dark = state.dark.unwrap_or_else(|| cx.system_dark());
+    let p = theme::palette(dark);
+    let accent = match state.kind {
+        FrameKind::Recording => p.danger,
+        FrameKind::Scrolling => p.stormlight,
+    };
+
+    // Place the 2 px border strictly OUTSIDE `(r.x, r.y, r.w, r.h)` so `wf-recorder -g`
+    // and scrolling `crop_frame` record clean pixels with zero border contamination.
+    let pad = 2.0f32;
+    let bx = (r.x - pad).max(0.0);
+    let by = (r.y - pad).max(0.0);
+    let bw = (r.right() + pad - bx).max(4.0);
+    let bh = (r.bottom() + pad - by).max(4.0);
+
+    // Subtle corner L-brackets outside the border for instant visibility on any wallpaper.
+    let tick = 12.0f32.min(bw * 0.25).min(bh * 0.25);
+    let thick = 2.5f32;
+    let outer_x = (bx - thick).max(0.0);
+    let outer_y = (by - thick).max(0.0);
+    let right_x = bx + bw;
+    let bottom_y = by + bh;
+
+    el().key("frame-root")
+        .w_full()
+        .h_full()
+        .child(
+            el().key("frame-border")
+                .pin(Some(bx), Some(by), None, None)
+                .size(bw, bh)
+                .border(pad, accent),
+        )
+        // Top-left bracket
+        .child(
+            el().key("frame-tl-h")
+                .pin(Some(outer_x), Some(outer_y), None, None)
+                .size(tick + thick, thick)
+                .fill(accent),
+        )
+        .child(
+            el().key("frame-tl-v")
+                .pin(Some(outer_x), Some(outer_y), None, None)
+                .size(thick, tick + thick)
+                .fill(accent),
+        )
+        // Top-right bracket
+        .child(
+            el().key("frame-tr-h")
+                .pin(Some((right_x - tick).max(0.0)), Some(outer_y), None, None)
+                .size(tick + thick, thick)
+                .fill(accent),
+        )
+        .child(
+            el().key("frame-tr-v")
+                .pin(Some(right_x), Some(outer_y), None, None)
+                .size(thick, tick + thick)
+                .fill(accent),
+        )
+        // Bottom-left bracket
+        .child(
+            el().key("frame-bl-h")
+                .pin(Some(outer_x), Some(bottom_y), None, None)
+                .size(tick + thick, thick)
+                .fill(accent),
+        )
+        .child(
+            el().key("frame-bl-v")
+                .pin(Some(outer_x), Some((bottom_y - tick).max(0.0)), None, None)
+                .size(thick, tick + thick)
+                .fill(accent),
+        )
+        // Bottom-right bracket
+        .child(
+            el().key("frame-br-h")
+                .pin(Some((right_x - tick).max(0.0)), Some(bottom_y), None, None)
+                .size(tick + thick, thick)
+                .fill(accent),
+        )
+        .child(
+            el().key("frame-br-v")
+                .pin(Some(right_x), Some((bottom_y - tick).max(0.0)), None, None)
+                .size(thick, tick + thick)
+                .fill(accent),
+        )
 }

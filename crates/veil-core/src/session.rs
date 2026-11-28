@@ -81,15 +81,20 @@ pub enum SessionAction {
     /// Start live MP4 video or animated GIF recording of the selected region.
     StartRecording {
         rect: PhysicalRect,
+        logical_rect: RectF,
         monitor_name: String,
+        monitor_wayland_name: u32,
         monitor_logical: LogicalRect,
+        monitor_scale: f32,
         kind: RecordKind,
         audio: AudioMode,
     },
     /// Start live vertical scrolling screenshot capture on the selected region.
     StartScrolling {
         rect: PhysicalRect,
+        logical_rect: RectF,
         monitor_name: String,
+        monitor_wayland_name: u32,
     },
     /// Copy `#RRGGBB` under cursor to clipboard, then close overlay.
     CopyHex(String),
@@ -166,7 +171,7 @@ impl SelectionSession {
             crop: None,
             extra_crops: Vec::new(),
             multi_region_mode: false,
-            multi_layout: MultiLayout::StackHorizontal,
+            multi_layout: MultiLayout::Spatial,
             aspect_preset: AspectPreset::Free,
             export_scale: config.general.export_scale,
             record_audio: config.record.audio,
@@ -225,6 +230,27 @@ impl SelectionSession {
         self.extra_crops.len() + usize::from(self.crop.is_some_and(|r| !r.is_empty()))
     }
 
+    /// Bounding box enclosing all selected regions (used for Spatial multi-region export & live annotations).
+    pub fn union_crop(&self) -> Option<RectF> {
+        let crops = self.all_crops();
+        if crops.is_empty() {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for r in crops {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(r.right());
+            max_y = max_y.max(r.bottom());
+        }
+        let w = (max_x - min_x).max(0.0);
+        let h = (max_y - min_y).max(0.0);
+        (w > 0.0 && h > 0.0).then_some(RectF::new(min_x, min_y, w, h))
+    }
+
     pub fn physical_crop(&self) -> Option<PhysicalRect> {
         let rect = self.crop?;
         let phys = self.monitor.logical_to_physical(rect);
@@ -232,17 +258,16 @@ impl SelectionSession {
     }
 
     /// Snap hierarchy at the current cursor in `Idle`:
-    /// visual inner boxes (smallest → largest), then matching Hyprland window, then full monitor.
+    /// level 0 = exact Hyprland window (when under cursor), then verified straight-border
+    /// visual UI panels inside that window (smallest → largest), then full display.
     pub fn snap_candidates_at(&self, pt: Pt) -> Vec<(RectF, String)> {
         let (vw, vh) = self.view_size();
         let mut out: Vec<(RectF, String)> = Vec::new();
         let (px, py) = self.monitor.logical_point_to_physical(pt);
         let (sx, sy) = self.monitor.scale_xy();
-        // 1. Visual boxes detected on `CaptureFrame` (only added if user scrolls down/into boxes or when no window matches).
-        let visual = detect_visual_boxes(&self.frame, px, py);
-        // Put Hyprland window first at level 0 so existing single-click window snap behavior stays 100% preserved,
-        // and let scroll wheel step into finer visual boxes OR up to fullscreen!
-        if let Some(win) = self.windows.iter().find(|w| w.rect.contains(pt)) {
+
+        let hovered_win = self.windows.iter().find(|w| w.rect.contains(pt));
+        let search_bounds = if let Some(win) = hovered_win {
             let wr = win.rect.clamped(vw, vh);
             if !wr.is_empty() {
                 let label = if win.title.is_empty() {
@@ -252,18 +277,25 @@ impl SelectionSession {
                     format!("{} · {}", win.class, short)
                 };
                 out.push((wr, label));
+                Some(self.monitor.logical_to_physical(wr))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+
+        let visual = detect_visual_boxes(&self.frame, px, py, search_bounds);
         for vb in visual {
             let logical = RectF::new(vb.x / sx, vb.y / sy, vb.w / sx, vb.h / sy).clamped(vw, vh);
             let dup = out.iter().any(|(r, _)| {
-                (r.x - logical.x).abs() < 8.0
-                    && (r.y - logical.y).abs() < 8.0
-                    && (r.w - logical.w).abs() < 12.0
-                    && (r.h - logical.h).abs() < 12.0
+                (r.x - logical.x).abs() < 10.0
+                    && (r.y - logical.y).abs() < 10.0
+                    && (r.w - logical.w).abs() < 14.0
+                    && (r.h - logical.h).abs() < 14.0
             });
-            if !dup && logical.w >= 20.0 && logical.h >= 16.0 {
-                let label = format!("Element {} × {}", vb.w.round() as u32, vb.h.round() as u32);
+            if !dup && logical.w >= 40.0 && logical.h >= 24.0 {
+                let label = format!("Panel {} × {}", vb.w.round() as u32, vb.h.round() as u32);
                 out.push((logical, label));
             }
         }
@@ -288,7 +320,11 @@ impl SelectionSession {
             return None;
         }
         let idx = self.snap_level.min(candidates.len() - 1);
-        Some(candidates[idx].clone())
+        let (rect, mut label) = candidates[idx].clone();
+        if candidates.len() > 1 {
+            label.push_str(&format!(" · {}/{}", idx + 1, candidates.len()));
+        }
+        Some((rect, label))
     }
 
     /// Cycle snap hierarchy level via scroll wheel in `Idle`.
@@ -562,7 +598,17 @@ impl SelectionSession {
 
     pub fn on_pointer_move(&mut self, pt: Pt) {
         let (vw, vh) = self.view_size();
-        self.cursor = Some(Pt::new(pt.x.clamp(0.0, vw), pt.y.clamp(0.0, vh)));
+        let next_pt = Pt::new(pt.x.clamp(0.0, vw), pt.y.clamp(0.0, vh));
+        if self.phase == SelectionPhase::Idle && self.snap_level > 0 {
+            let prev_win = self
+                .cursor
+                .and_then(|old| self.windows.iter().position(|w| w.rect.contains(old)));
+            let next_win = self.windows.iter().position(|w| w.rect.contains(next_pt));
+            if prev_win != next_win {
+                self.snap_level = 0;
+            }
+        }
+        self.cursor = Some(next_pt);
     }
 
     fn current_redact_kind(&self) -> RedactKind {
@@ -1045,25 +1091,40 @@ impl SelectionSession {
     }
 
     pub fn confirm_record(&self, kind: RecordKind) -> SessionAction {
+        let (vw, vh) = self.view_size();
+        let logical_rect = self
+            .crop
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| RectF::new(0.0, 0.0, vw, vh));
         let rect = self.physical_crop().unwrap_or_else(|| {
             PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
         });
         SessionAction::StartRecording {
             rect,
+            logical_rect,
             monitor_name: self.monitor.name.clone(),
+            monitor_wayland_name: self.monitor.wayland_name,
             monitor_logical: self.monitor.logical,
+            monitor_scale: self.monitor.scale.max(1.0) as f32,
             kind,
             audio: self.record_audio,
         }
     }
 
     pub fn confirm_scrolling(&self) -> SessionAction {
+        let (vw, vh) = self.view_size();
+        let logical_rect = self
+            .crop
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| RectF::new(0.0, 0.0, vw, vh));
         let rect = self.physical_crop().unwrap_or_else(|| {
             PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
         });
         SessionAction::StartScrolling {
             rect,
+            logical_rect,
             monitor_name: self.monitor.name.clone(),
+            monitor_wayland_name: self.monitor.wayland_name,
         }
     }
 
@@ -1259,9 +1320,10 @@ mod tests {
         // Ctrl+P with 2 regions produces PinMultiple(2)
         assert!(matches!(s.confirm_pin(), SessionAction::PinMultiple(ref v) if v.len() == 2));
 
-        // Cycle multi layout
+        // Cycle multi layout (Spatial default -> StackHorizontal)
+        assert_eq!(s.multi_layout, MultiLayout::Spatial);
         s.cycle_multi_layout();
-        assert_eq!(s.multi_layout, MultiLayout::StackVertical);
+        assert_eq!(s.multi_layout, MultiLayout::StackHorizontal);
 
         // Aspect ratio preset lock
         s.cycle_aspect_preset();

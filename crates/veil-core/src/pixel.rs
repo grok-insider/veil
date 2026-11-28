@@ -511,34 +511,221 @@ pub fn measure_pixel_ruler(frame: &CaptureFrame, cx: u32, cy: u32, threshold: u8
     }
 }
 
-/// Detect concentric visual UI boxes around physical pixel `(cx, cy)` using
-/// multi-threshold ray casting so the scroll wheel can step from inner control
-/// → panel/card → larger container without AT-SPI overhead.
-pub fn detect_visual_boxes(frame: &CaptureFrame, cx: u32, cy: u32) -> Vec<RectF> {
-    if frame.width < 16 || frame.height < 16 {
+/// Detect genuine rectangular UI panels/cards around physical pixel `(cx, cy)`
+/// inside `bounds` (typically the hovered Hyprland window, or the full frame)
+/// using 2D straight-edge continuity projection.
+///
+/// Unlike naive 4-ray flood casting (which breaks on individual letters/icons),
+/// every candidate boundary must exhibit strong continuous straight-line contrast
+/// across its span (`>= 68%` edge continuity), eliminating noisy text-hit boxes.
+pub fn detect_visual_boxes(
+    frame: &CaptureFrame,
+    cx: u32,
+    cy: u32,
+    bounds: Option<crate::geometry::PhysicalRect>,
+) -> Vec<RectF> {
+    if frame.width < 64 || frame.height < 48 {
         return Vec::new();
     }
+    let b = bounds
+        .unwrap_or_else(|| crate::geometry::PhysicalRect::new(0, 0, frame.width, frame.height))
+        .clamped_to(frame.width, frame.height);
+    if b.width < 64 || b.height < 48 {
+        return Vec::new();
+    }
+    let bx0 = b.x;
+    let by0 = b.y;
+    let bx1 = b.x + b.width;
+    let by1 = b.y + b.height;
+    if cx < bx0 + 4 || cx + 4 >= bx1 || cy < by0 + 4 || cy + 4 >= by1 {
+        return Vec::new();
+    }
+
+    // Check if column `x` forms a straight vertical edge across `[y_start..y_end]`.
+    let col_edge_ratio = |x: u32, y_start: u32, y_end: u32, thr: u8| -> f32 {
+        if x == 0 || x + 1 >= frame.width || y_end <= y_start + 4 {
+            return 0.0;
+        }
+        let step = ((y_end - y_start) / 48).max(1);
+        let mut hits = 0u32;
+        let mut total = 0u32;
+        let mut y = y_start;
+        while y < y_end {
+            let cur = frame.sample(x, y);
+            let left = frame.sample(x - 1, y);
+            let right = frame.sample(x + 1, y);
+            if color_diff(cur, left) >= thr || color_diff(cur, right) >= thr {
+                hits += 1;
+            }
+            total += 1;
+            y += step;
+        }
+        if total == 0 {
+            0.0
+        } else {
+            hits as f32 / total as f32
+        }
+    };
+
+    // Check if row `y` forms a straight horizontal edge across `[x_start..x_end]`.
+    let row_edge_ratio = |y: u32, x_start: u32, x_end: u32, thr: u8| -> f32 {
+        if y == 0 || y + 1 >= frame.height || x_end <= x_start + 4 {
+            return 0.0;
+        }
+        let step = ((x_end - x_start) / 48).max(1);
+        let mut hits = 0u32;
+        let mut total = 0u32;
+        let mut x = x_start;
+        while x < x_end {
+            let cur = frame.sample(x, y);
+            let up = frame.sample(x, y - 1);
+            let down = frame.sample(x, y + 1);
+            if color_diff(cur, up) >= thr || color_diff(cur, down) >= thr {
+                hits += 1;
+            }
+            total += 1;
+            x += step;
+        }
+        if total == 0 {
+            0.0
+        } else {
+            hits as f32 / total as f32
+        }
+    };
+
     let mut boxes: Vec<RectF> = Vec::new();
-    for threshold in [16u8, 38u8, 72u8] {
-        let r = measure_pixel_ruler(frame, cx, cy, threshold);
-        let x0 = r.origin_x.saturating_sub(r.left);
-        let y0 = r.origin_y.saturating_sub(r.up);
-        let w = r.span_x();
-        let h = r.span_y();
-        if w >= 20 && h >= 16 && (w + 8 < frame.width || h + 8 < frame.height) {
-            let rect = RectF::new(x0 as f32, y0 as f32, w as f32, h as f32);
-            let duplicate = boxes.iter().any(|b| {
-                (b.x - rect.x).abs() < 6.0
-                    && (b.y - rect.y).abs() < 6.0
-                    && (b.w - rect.w).abs() < 8.0
-                    && (b.h - rect.h).abs() < 8.0
-            });
-            if !duplicate {
-                boxes.push(rect);
+    let mut try_push = |x0: u32, y0: u32, x1: u32, y1: u32, thr: u8| {
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w < 48 || h < 28 {
+            return;
+        }
+        // Reject near-duplicate of the entire containing window/frame.
+        if w + 10 >= b.width && h + 10 >= b.height {
+            return;
+        }
+        // Reject extreme thin slivers.
+        if w > h * 24 || h > w * 24 {
+            return;
+        }
+        // Validate continuous straight borders along the candidate rectangle itself.
+        let inset_x = (w / 10).clamp(3, 12);
+        let inset_y = (h / 10).clamp(3, 12);
+        let verify_thr = (thr / 2).max(8);
+        let top_ok = y0 <= by0 + 2 || row_edge_ratio(y0, x0 + inset_x, x1 - inset_x, verify_thr) >= 0.68;
+        let bot_ok = y1 + 2 >= by1 || row_edge_ratio(y1.saturating_sub(1), x0 + inset_x, x1 - inset_x, verify_thr) >= 0.68;
+        let left_ok = x0 <= bx0 + 2 || col_edge_ratio(x0, y0 + inset_y, y1 - inset_y, verify_thr) >= 0.68;
+        let right_ok = x1 + 2 >= bx1 || col_edge_ratio(x1.saturating_sub(1), y0 + inset_y, y1 - inset_y, verify_thr) >= 0.68;
+        let supported_sides = usize::from(top_ok)
+            + usize::from(bot_ok)
+            + usize::from(left_ok)
+            + usize::from(right_ok);
+        if supported_sides < 4 {
+            return;
+        }
+
+        let rect = RectF::new(x0 as f32, y0 as f32, w as f32, h as f32);
+        let duplicate = boxes.iter().any(|existing| {
+            (existing.x - rect.x).abs() < 10.0
+                && (existing.y - rect.y).abs() < 10.0
+                && (existing.w - rect.w).abs() < 14.0
+                && (existing.h - rect.h).abs() < 14.0
+        });
+        if !duplicate {
+            boxes.push(rect);
+        }
+    };
+
+    // Pass 1 (Vertical-first): detect panels/sidebars/cards with clean vertical walls
+    // spanning a 48 px probe around `cy`, then locate top/bottom horizontal walls.
+    let probe_y0 = cy.saturating_sub(24).max(by0 + 2);
+    let probe_y1 = (cy + 24).min(by1.saturating_sub(2));
+    // Pass 2 (Horizontal-first): detect wide horizontal cards/toolbars/headers with
+    // clean horizontal walls spanning a 64 px probe around `cx`, then locate left/right walls.
+    let probe_x0 = cx.saturating_sub(32).max(bx0 + 2);
+    let probe_x1 = (cx + 32).min(bx1.saturating_sub(2));
+
+    for thr in [16u8, 34u8] {
+        // Vertical-first search
+        if probe_y1 > probe_y0 + 16 {
+            let mut left_x = bx0;
+            for x in (bx0 + 1..cx.saturating_sub(4)).rev() {
+                if col_edge_ratio(x, probe_y0, probe_y1, thr) >= 0.72 {
+                    left_x = x;
+                    break;
+                }
+            }
+            let mut right_x = bx1;
+            for x in (cx + 4)..bx1.saturating_sub(1) {
+                if col_edge_ratio(x, probe_y0, probe_y1, thr) >= 0.72 {
+                    right_x = x + 1;
+                    break;
+                }
+            }
+            if right_x > left_x + 48 {
+                let sx0 = left_x + 6;
+                let sx1 = right_x.saturating_sub(6);
+                let mut top_y = by0;
+                for y in (by0 + 1..cy.saturating_sub(4)).rev() {
+                    if row_edge_ratio(y, sx0, sx1, thr) >= 0.72 {
+                        top_y = y;
+                        break;
+                    }
+                }
+                let mut bot_y = by1;
+                for y in (cy + 4)..by1.saturating_sub(1) {
+                    if row_edge_ratio(y, sx0, sx1, thr) >= 0.72 {
+                        bot_y = y + 1;
+                        break;
+                    }
+                }
+                try_push(left_x, top_y, right_x, bot_y, thr);
+            }
+        }
+
+        // Horizontal-first search
+        if probe_x1 > probe_x0 + 24 {
+            let mut top_y = by0;
+            for y in (by0 + 1..cy.saturating_sub(4)).rev() {
+                if row_edge_ratio(y, probe_x0, probe_x1, thr) >= 0.72 {
+                    top_y = y;
+                    break;
+                }
+            }
+            let mut bot_y = by1;
+            for y in (cy + 4)..by1.saturating_sub(1) {
+                if row_edge_ratio(y, probe_x0, probe_x1, thr) >= 0.72 {
+                    bot_y = y + 1;
+                    break;
+                }
+            }
+            if bot_y > top_y + 28 {
+                let sy0 = top_y + 4;
+                let sy1 = bot_y.saturating_sub(4);
+                let mut left_x = bx0;
+                for x in (bx0 + 1..cx.saturating_sub(4)).rev() {
+                    if col_edge_ratio(x, sy0, sy1, thr) >= 0.72 {
+                        left_x = x;
+                        break;
+                    }
+                }
+                let mut right_x = bx1;
+                for x in (cx + 4)..bx1.saturating_sub(1) {
+                    if col_edge_ratio(x, sy0, sy1, thr) >= 0.72 {
+                        right_x = x + 1;
+                        break;
+                    }
+                }
+                try_push(left_x, top_y, right_x, bot_y, thr);
             }
         }
     }
+
     boxes.sort_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)));
+    boxes.truncate(3);
     boxes
 }
 
@@ -645,10 +832,11 @@ impl ScrollingStitcher {
     /// Returns `Some(added_rows)` when downward scroll is detected, or `None` if
     /// the frame did not advance (or dimensions mismatched).
     pub fn push_frame(&mut self, next: CaptureFrame) -> Option<u32> {
-        if next.width != self.width || next.height != self.height || next.height < 24 {
+        if next.width != self.width || next.height != self.last_frame.height || next.height < 32 {
             return None;
         }
-        let shift = find_vertical_scroll(&self.last_frame, &next)?;
+        let footer_h = detect_sticky_footer(&self.last_frame, &next);
+        let shift = find_vertical_scroll(&self.last_frame, &next, footer_h)?;
         if shift == 0 {
             return None;
         }
@@ -658,10 +846,22 @@ impl ScrollingStitcher {
         if add == 0 {
             return None;
         }
-        let start_row = (next.height - add) as usize;
         let row_bytes = (self.width as usize) * 4;
-        self.rgba
-            .extend_from_slice(&next.rgba[start_row * row_bytes..]);
+        let scroll_bottom = (next.height - footer_h) as usize;
+        let new_start_row = scroll_bottom.saturating_sub(add as usize);
+        if footer_h > 0 {
+            // Splice newly revealed rows immediately above the sticky footer.
+            let footer_bytes = (footer_h as usize) * row_bytes;
+            let keep_len = self.rgba.len().saturating_sub(footer_bytes);
+            self.rgba.truncate(keep_len);
+            self.rgba
+                .extend_from_slice(&next.rgba[new_start_row * row_bytes..scroll_bottom * row_bytes]);
+            self.rgba
+                .extend_from_slice(&next.rgba[scroll_bottom * row_bytes..]);
+        } else {
+            self.rgba
+                .extend_from_slice(&next.rgba[new_start_row * row_bytes..]);
+        }
         self.height += add;
         self.frames += 1;
         self.last_frame = next;
@@ -677,24 +877,217 @@ impl ScrollingStitcher {
     }
 }
 
-/// Find downward scroll shift `dy` (in rows, `4..height*0.85`) such that
-/// `next[y]` matches `prev[y + dy]` across a sampled middle horizontal strip.
-fn find_vertical_scroll(prev: &CaptureFrame, next: &CaptureFrame) -> Option<u32> {
+/// Detect a stationary sticky footer (e.g. chat composer / browser bottom bar) at the
+/// bottom of `prev` and `next`. Returns `0` when bottom rows are merely blank margins.
+fn detect_sticky_footer(prev: &CaptureFrame, next: &CaptureFrame) -> u32 {
     let w = prev.width as usize;
     let h = prev.height as usize;
-    if w < 16 || h < 32 {
+    if w < 32 || h < 96 {
+        return 0;
+    }
+    let x_l = (w / 16).min(24);
+    let x_r = w.saturating_sub((w / 12).max(20));
+    if x_r <= x_l + 16 {
+        return 0;
+    }
+    let stride = w * 4;
+    let max_footer = h / 3;
+    let mut identical_rows = 0usize;
+    let mut last_textured_offset = 0usize;
+    let mut textured_rows = 0usize;
+
+    for offset in 0..max_footer {
+        let y = h - 1 - offset;
+        let row_off = y * stride;
+        let up_off = y.saturating_sub(1) * stride;
+        let mut changed = 0usize;
+        let mut total = 0usize;
+        let mut edge_hits = 0usize;
+        let mut x = x_l;
+        while x + 2 < x_r {
+            let pi = row_off + x * 4;
+            let diff = prev.rgba[pi]
+                .abs_diff(next.rgba[pi])
+                .max(prev.rgba[pi + 1].abs_diff(next.rgba[pi + 1]))
+                .max(prev.rgba[pi + 2].abs_diff(next.rgba[pi + 2]));
+            if diff > 10 {
+                changed += 1;
+            }
+            let ni = row_off + (x + 2) * 4;
+            let ui = up_off + x * 4;
+            let gh = prev.rgba[pi]
+                .abs_diff(prev.rgba[ni])
+                .max(prev.rgba[pi + 1].abs_diff(prev.rgba[ni + 1]))
+                .max(prev.rgba[pi + 2].abs_diff(prev.rgba[ni + 2]));
+            let gv = prev.rgba[pi]
+                .abs_diff(prev.rgba[ui])
+                .max(prev.rgba[pi + 1].abs_diff(prev.rgba[ui + 1]))
+                .max(prev.rgba[pi + 2].abs_diff(prev.rgba[ui + 2]));
+            if gh.max(gv) > 14 {
+                edge_hits += 1;
+            }
+            total += 1;
+            x += 3;
+        }
+        if total == 0 || changed * 100 > total {
+            break;
+        }
+        identical_rows += 1;
+        if edge_hits >= 2 {
+            textured_rows += 1;
+            last_textured_offset = offset + 1;
+        }
+    }
+
+    if identical_rows >= 12 && textured_rows >= 2 {
+        last_textured_offset as u32
+    } else {
+        0
+    }
+}
+
+/// Find downward scroll shift `dy` (in rows, `4..scroll_h*0.85`) such that
+/// `next[y]` matches `prev[y + dy]`.
+///
+/// Designed for both light/colorful web pages AND sparse dark-theme UIs (90%+ pure black
+/// with thin text strokes): dynamically picks high-gradient-energy anchor bands, uses
+/// dense horizontal sampling, coarse-to-fine search, and validates active-pixel agreement.
+fn find_vertical_scroll(prev: &CaptureFrame, next: &CaptureFrame, footer_h: u32) -> Option<u32> {
+    let w = prev.width as usize;
+    let h = prev.height as usize;
+    let scroll_h = h.saturating_sub(footer_h as usize);
+    if w < 16 || scroll_h < 32 {
         return None;
     }
-    let band_h = (h / 5).clamp(12, 48);
-    // Anchor strip near the bottom of `prev` (skipping bottom 10% in case of sticky footers).
-    let anchor_y = h.saturating_sub(band_h + h / 10);
-    let x_start = w / 5;
-    let x_end = (w * 4) / 5;
-    let x_step = ((x_end - x_start) / 64).max(1);
     let stride = w * 4;
+    let x_start = if w >= 96 { (w / 20).min(24) } else { 0 };
+    let x_end = if w >= 96 {
+        w.saturating_sub((w / 14).max(20))
+    } else {
+        w
+    };
+    let (x_start, x_end) = if x_end > x_start + 12 {
+        (x_start, x_end)
+    } else {
+        (0, w)
+    };
+    let y_top = (scroll_h / 14).min(40);
+    let y_bot = scroll_h;
 
-    // First verify if the frame didn't move at all (shift = 0).
-    let row_sad = |y_prev: usize, y_next: usize| -> u64 {
+    // Step 1: whole-interior changed-pixel check (immune to sparse dark themes).
+    let check_x_step = ((x_end - x_start) / 160).clamp(1, 4);
+    let check_y_step = (scroll_h / 160).clamp(1, 4);
+    let mut changed_px = 0usize;
+    let mut sampled_px = 0usize;
+    let mut y = y_top;
+    while y < y_bot {
+        let off = y * stride;
+        let mut x = x_start;
+        while x < x_end {
+            let i = off + x * 4;
+            let d = prev.rgba[i]
+                .abs_diff(next.rgba[i])
+                .max(prev.rgba[i + 1].abs_diff(next.rgba[i + 1]))
+                .max(prev.rgba[i + 2].abs_diff(next.rgba[i + 2]));
+            if d > 12 {
+                changed_px += 1;
+            }
+            sampled_px += 1;
+            x += check_x_step;
+        }
+        y += check_y_step;
+    }
+    if sampled_px == 0 || changed_px * 1000 < sampled_px {
+        return Some(0);
+    }
+
+    // Step 2: compute per-row contrast energy strictly on rows that actually moved
+    // between `prev` and `next` (automatically ignores sticky headers/footers and blank margins).
+    let x_step = ((x_end - x_start) / 220).clamp(1, 3);
+    let mut row_energy = vec![0u64; scroll_h];
+    for (ry, slot) in row_energy.iter_mut().enumerate().take(y_bot).skip(y_top) {
+        let off = ry * stride;
+        let up_off = ry.saturating_sub(1) * stride;
+        let mut e = 0u64;
+        let mut moved = false;
+        let mut x = x_start;
+        while x + x_step < x_end {
+            let i = off + x * 4;
+            let nx = off + (x + x_step) * 4;
+            let up = up_off + x * 4;
+            if !moved {
+                let d_time = prev.rgba[i]
+                    .abs_diff(next.rgba[i])
+                    .max(prev.rgba[i + 1].abs_diff(next.rgba[i + 1]))
+                    .max(prev.rgba[i + 2].abs_diff(next.rgba[i + 2]));
+                if d_time > 12 {
+                    moved = true;
+                }
+            }
+            let dh = prev.rgba[i]
+                .abs_diff(prev.rgba[nx])
+                .max(prev.rgba[i + 1].abs_diff(prev.rgba[nx + 1]))
+                .max(prev.rgba[i + 2].abs_diff(prev.rgba[nx + 2]));
+            let dv = prev.rgba[i]
+                .abs_diff(prev.rgba[up])
+                .max(prev.rgba[i + 1].abs_diff(prev.rgba[up + 1]))
+                .max(prev.rgba[i + 2].abs_diff(prev.rgba[up + 2]));
+            let g = dh.max(dv);
+            if g > 12 {
+                e += u64::from(g);
+            }
+            x += x_step;
+        }
+        *slot = if moved { e } else { 0 };
+    }
+
+    // Step 3: pick up to 3 high-energy anchor bands, always prioritizing a lower band
+    // (bottom 40% of scrollable area) so large single-frame scroll jumps stay in view!
+    let band_h = (scroll_h / 10).clamp(14, 36);
+    let max_ay = y_bot.saturating_sub(band_h);
+    if max_ay <= y_top + 4 {
+        return None;
+    }
+
+    let best_in_range = |lo: usize, hi: usize| -> Option<(usize, u64)> {
+        let lo = lo.clamp(y_top, max_ay);
+        let hi = hi.clamp(lo, max_ay);
+        let mut best_y = lo;
+        let mut best_e = 0u64;
+        let mut running: u64 = row_energy[lo..lo + band_h].iter().sum();
+        if running > best_e {
+            best_e = running;
+            best_y = lo;
+        }
+        for ay in (lo + 1)..=hi {
+            running = running - row_energy[ay - 1] + row_energy[ay + band_h - 1];
+            if running >= best_e {
+                best_e = running;
+                best_y = ay;
+            }
+        }
+        (best_e > 0).then_some((best_y, best_e))
+    };
+
+    let mut anchors: Vec<usize> = Vec::new();
+    let lower_lo = y_top + (scroll_h * 55) / 100;
+    let mid_lo = y_top + (scroll_h * 25) / 100;
+    for (lo, hi) in [
+        (lower_lo, max_ay),
+        (mid_lo, lower_lo.saturating_sub(band_h / 2).max(mid_lo)),
+        (y_top + 4, max_ay),
+    ] {
+        if let Some((ay, _)) = best_in_range(lo, hi)
+            && anchors.iter().all(|&existing| existing.abs_diff(ay) >= band_h / 2)
+        {
+            anchors.push(ay);
+        }
+    }
+    if anchors.is_empty() {
+        return None;
+    }
+
+    let band_sad = |y_prev: usize, y_next: usize| -> u64 {
         let mut sum = 0u64;
         for row in 0..band_h {
             let p_off = (y_prev + row) * stride;
@@ -712,29 +1105,123 @@ fn find_vertical_scroll(prev: &CaptureFrame, next: &CaptureFrame) -> Option<u32>
         sum
     };
 
+    let active_match_ratio = |y_prev: usize, y_next: usize| -> (usize, usize) {
+        let mut active = 0usize;
+        let mut matched = 0usize;
+        for row in 0..band_h {
+            let p_off = (y_prev + row) * stride;
+            let n_off = (y_next + row) * stride;
+            let mut x = x_start;
+            while x + x_step < x_end {
+                let pi = p_off + x * 4;
+                let px2 = p_off + (x + x_step) * 4;
+                let grad = prev.rgba[pi]
+                    .abs_diff(prev.rgba[px2])
+                    .max(prev.rgba[pi + 1].abs_diff(prev.rgba[px2 + 1]))
+                    .max(prev.rgba[pi + 2].abs_diff(prev.rgba[px2 + 2]));
+                if grad > 14 {
+                    active += 1;
+                    let ni = n_off + x * 4;
+                    let d = prev.rgba[pi]
+                        .abs_diff(next.rgba[ni])
+                        .max(prev.rgba[pi + 1].abs_diff(next.rgba[ni + 1]))
+                        .max(prev.rgba[pi + 2].abs_diff(next.rgba[ni + 2]));
+                    if d <= 20 {
+                        matched += 1;
+                    }
+                }
+                x += x_step;
+            }
+        }
+        (matched, active)
+    };
+
     let samples_per_row = (x_end - x_start).div_ceil(x_step) as u64;
     let total_channels = (band_h as u64) * samples_per_row * 3;
-    let zero_sad = row_sad(anchor_y, anchor_y);
-    if zero_sad <= total_channels * 2 {
-        return Some(0);
+    let lowest_ay = anchors.iter().copied().max().unwrap_or(0);
+    let max_shift = lowest_ay.saturating_sub(y_top);
+    if max_shift < 4 {
+        return None;
     }
 
-    let max_shift = anchor_y.saturating_sub(4);
+    // Score `dy` across all anchor bands that remain in-bounds after shifting up by `dy`.
+    let combined_sad = |dy: usize| -> (u64, u64, u64) {
+        let mut sad = 0u64;
+        let mut zero = 0u64;
+        let mut chans = 0u64;
+        for &ay in &anchors {
+            if ay >= dy + y_top {
+                sad += band_sad(ay, ay - dy);
+                zero += band_sad(ay, ay);
+                chans += total_channels;
+            }
+        }
+        (sad, zero, chans)
+    };
+
+    // Coarse pass (step 2) to find top 3 candidate shifts, then exact refinement +/- 2.
+    let mut top: [(usize, u64); 3] = [(0, u64::MAX); 3];
+    let mut dy = 4usize;
+    while dy <= max_shift {
+        let (sad, _, chans) = combined_sad(dy);
+        if let Some(norm) = sad.saturating_mul(1000).checked_div(chans)
+            && norm < top[2].1
+        {
+            top[2] = (dy, norm);
+            top.sort_by_key(|t| t.1);
+        }
+        dy += 2;
+    }
+
     let mut best_shift = 0usize;
+    let mut best_norm = u64::MAX;
     let mut best_sad = u64::MAX;
-    for dy in 4..=max_shift {
-        let sad = row_sad(anchor_y, anchor_y - dy);
-        if sad < best_sad {
-            best_sad = sad;
-            best_shift = dy;
-            if sad == 0 {
-                break;
+    let mut best_zero = 0u64;
+    let mut best_chans = total_channels;
+    for &(cand, score) in &top {
+        if score == u64::MAX || cand == 0 {
+            continue;
+        }
+        let lo = cand.saturating_sub(2).max(4);
+        let hi = (cand + 2).min(max_shift);
+        for d in lo..=hi {
+            let (sad, zero, chans) = combined_sad(d);
+            if chans == 0 {
+                continue;
+            }
+            let norm = sad.saturating_mul(1000) / chans;
+            if norm < best_norm {
+                best_norm = norm;
+                best_sad = sad;
+                best_zero = zero;
+                best_chans = chans;
+                best_shift = d;
             }
         }
     }
 
-    // Require strong average channel match (<= 10 / 255 mean error) and clearly better than shift=0.
-    if best_shift >= 4 && best_sad <= total_channels * 10 && best_sad * 2 < zero_sad {
+    if best_shift < 4 {
+        return None;
+    }
+
+    // Require strong global channel match AND high agreement on active textured pixels
+    // across the anchor bands that stayed in-bounds for `best_shift`.
+    let mut matched_active = 0usize;
+    let mut total_active = 0usize;
+    for &ay in &anchors {
+        if ay >= best_shift + y_top {
+            let (m, a) = active_match_ratio(ay, ay - best_shift);
+            matched_active += m;
+            total_active += a;
+        }
+    }
+    let active_ok = if total_active >= 8 {
+        matched_active * 100 >= total_active * 72
+    } else {
+        true
+    };
+    let better_than_zero = best_zero == 0 || best_sad * 2 < best_zero;
+    if best_sad <= best_chans * 10 && better_than_zero && active_ok {
         Some(best_shift as u32)
     } else {
         None
@@ -818,5 +1305,120 @@ mod tests {
         let cy = 5 * 12;
         let idx = (cy * 132 + cx) * 4;
         assert_eq!(&rgba[idx..idx + 4], &[156, 196, 255, 255]);
+    }
+
+    #[test]
+    fn visual_box_detector_finds_real_panel_and_ignores_scattered_text() {
+        let w = 400u32;
+        let h = 300u32;
+        let mut rgba = vec![12u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        // Scatter fake "text glyphs" (thin 2x10 strokes spaced every 14 px) across dark bg.
+        for row in (20..280).step_by(24) {
+            for col in (20..360).step_by(14) {
+                for dy in 0..10 {
+                    for dx in 0..2 {
+                        let idx = (((row + dy) * w + (col + dx)) * 4) as usize;
+                        rgba[idx..idx + 4].copy_from_slice(&[220, 220, 220, 255]);
+                    }
+                }
+            }
+        }
+        let text_frame = CaptureFrame::new(w, h, rgba.clone()).unwrap();
+        // Text strokes must NOT trigger bogus visual boxes.
+        assert!(
+            detect_visual_boxes(&text_frame, 150, 140, None).is_empty(),
+            "scattered text should not produce visual snap boxes"
+        );
+
+        // Now paint a real rectangular UI card (60..240, 50..180) with clean contrasting fill.
+        for y in 50..180 {
+            for x in 60..240 {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx..idx + 4].copy_from_slice(&[48, 54, 68, 255]);
+            }
+        }
+        let card_frame = CaptureFrame::new(w, h, rgba).unwrap();
+        let boxes = detect_visual_boxes(&card_frame, 140, 110, None);
+        assert!(!boxes.is_empty(), "real UI card should be detected");
+        let card = boxes[0];
+        assert!((card.x - 60.0).abs() <= 2.0, "card.x={}", card.x);
+        assert!((card.y - 50.0).abs() <= 2.0, "card.y={}", card.y);
+        assert!((card.w - 180.0).abs() <= 4.0, "card.w={}", card.w);
+        assert!((card.h - 130.0).abs() <= 4.0, "card.h={}", card.h);
+    }
+
+    #[test]
+    fn scrolling_stitcher_handles_sparse_dark_theme_text_and_sticky_footer() {
+        // Build a tall 90%-black document (400 x 900) with sparse thin white text rows.
+        let w = 400u32;
+        let doc_h = 900u32;
+        let view_h = 300u32;
+        let footer_h = 36u32;
+        let mut full = vec![0u8; (w * doc_h * 4) as usize];
+        for px in full.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        // Distinct pseudo-text lines every 22 px with unique horizontal bit patterns per line.
+        for line_idx in 0..(doc_h / 22) {
+            let y0 = line_idx * 22 + 6;
+            let pattern = (line_idx.wrapping_mul(2654435761)) ^ 0xA5A5_5A5A;
+            for seg in 0..24u32 {
+                if (pattern >> (seg % 32)) & 1 == 1 {
+                    let x0 = 32 + seg * 12;
+                    for dy in 0..6 {
+                        for dx in 0..7 {
+                            let y = y0 + dy;
+                            let x = x0 + dx;
+                            if y < doc_h && x < w - 32 {
+                                let idx = ((y * w + x) * 4) as usize;
+                                full[idx..idx + 4].copy_from_slice(&[225, 225, 230, 255]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let viewport_at = |scroll_y: u32, with_footer: bool| -> CaptureFrame {
+            let mut rgba = vec![0u8; (w * view_h * 4) as usize];
+            let content_h = if with_footer { view_h - footer_h } else { view_h };
+            let stride = (w as usize) * 4;
+            for row in 0..content_h as usize {
+                let src = (scroll_y as usize + row) * stride;
+                let dst = row * stride;
+                rgba[dst..dst + stride].copy_from_slice(&full[src..src + stride]);
+            }
+            if with_footer {
+                for row in (view_h - footer_h)..view_h {
+                    for x in 0..w {
+                        let idx = ((row * w + x) * 4) as usize;
+                        let is_border = row == view_h - footer_h || (x > 40 && x < 200 && row % 4 == 0);
+                        let c = if is_border { [90, 96, 110, 255] } else { [24, 24, 28, 255] };
+                        rgba[idx..idx + 4].copy_from_slice(&c);
+                    }
+                }
+            }
+            CaptureFrame::new(w, view_h, rgba).unwrap()
+        };
+
+        // 1. Standard sparse dark UI scroll (no sticky footer).
+        let mut st = ScrollingStitcher::new(viewport_at(0, false));
+        assert_eq!(st.push_frame(viewport_at(0, false)), None);
+        assert_eq!(st.push_frame(viewport_at(88, false)), Some(88));
+        assert_eq!(st.push_frame(viewport_at(196, false)), Some(108));
+        assert_eq!(st.frame_count(), 3);
+        let out = st.finish();
+        assert_eq!(out.height, view_h + 196);
+
+        // 2. Sparse dark UI WITH sticky bottom composer footer.
+        let mut st2 = ScrollingStitcher::new(viewport_at(0, true));
+        assert_eq!(st2.push_frame(viewport_at(72, true)), Some(72));
+        assert_eq!(st2.push_frame(viewport_at(160, true)), Some(88));
+        assert_eq!(st2.frame_count(), 3);
+        let out2 = st2.finish();
+        assert_eq!(out2.height, view_h + 160);
     }
 }

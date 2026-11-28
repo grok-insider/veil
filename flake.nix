@@ -134,7 +134,7 @@
             };
 
             wayland.windowManager.hyprland.settings.layerrule = lib.mkIf cfg.hyprland.noAnim [
-              "no_anim on, match:namespace ^veil-(overlay|pin|toast|hud)$"
+              "no_anim on, match:namespace ^veil-(overlay|pin|toast|hud|frame)$"
             ];
           };
         };

@@ -25,7 +25,7 @@ use rune::{
 };
 use veil_core::{
     AudioMode, CaptureFrame, Config, Document, LogicalRect, MonitorGeometry, MonitorTransform,
-    PhysicalRect, PinTarget, RecordKind, ScrollingStitcher, SessionAction,
+    PhysicalRect, PinTarget, RecordKind, RectF, ScrollingStitcher, SessionAction,
 };
 use veil_export::{crop_frame, encode_image, render_document_arc, save_atomic};
 use veil_ipc::{CaptureRequest, CaptureTarget, Request, Response};
@@ -37,7 +37,9 @@ use veil_platform::{MonitorCapture, clipboard, hyprland, syl};
 
 use crate::overlay::{self, OVERLAY_NAMESPACE, OverlayState};
 use crate::pin::{self, PIN_NAMESPACE, PinState};
-use crate::record_hud::{self, HUD_NAMESPACE, HUD_SIZE, HudMode, HudState};
+use crate::record_hud::{
+    self, FRAME_NAMESPACE, FrameKind, FrameState, HUD_NAMESPACE, HUD_SIZE, HudMode, HudState,
+};
 use crate::settings::{self, SETTINGS_SIZE, SettingsState};
 use crate::theme;
 use crate::toast::{self, TOAST_NAMESPACE, TOAST_SIZE, ToastState};
@@ -95,6 +97,7 @@ struct DaemonContext {
     pin_cursor: Arc<AtomicUsize>,
     toast: OverlayHandle<ToastState>,
     hud: OverlayHandle<HudState>,
+    frame: OverlayHandle<FrameState>,
     app: AppHandle<SettingsState>,
     config: Arc<Mutex<Config>>,
     busy: Arc<AtomicBool>,
@@ -250,12 +253,34 @@ impl DaemonContext {
         }
     }
 
+    fn show_capture_frame(&self, display: DisplayTarget, rect: RectF, kind: FrameKind) {
+        self.frame.set_display(display);
+        self.frame.set_placement(Some(OverlayPlacement::FullScreen));
+        self.frame.set_input(OverlayInput::None);
+        self.frame.update(move |st, tx| {
+            tx.instant();
+            st.show(rect, kind);
+        });
+        self.frame.show();
+    }
+
+    fn hide_capture_frame(&self) {
+        self.frame.hide();
+        self.frame.update(|st, tx| {
+            tx.instant();
+            st.clear();
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_recording(
         &self,
         rect: PhysicalRect,
+        logical_rect: RectF,
         monitor_name: String,
+        monitor_wayland_name: u32,
         monitor_logical: LogicalRect,
+        monitor_scale: f32,
         kind: RecordKind,
         audio: AudioMode,
         fps_override: Option<u32>,
@@ -272,6 +297,7 @@ impl DaemonContext {
         let spec = RecordSpec {
             rect,
             monitor_logical,
+            monitor_scale,
             monitor_name,
             kind,
             audio,
@@ -281,6 +307,13 @@ impl DaemonContext {
         };
         let active = ActiveRecording::start(spec).map_err(|e| e.to_string())?;
         *self.recording.lock().unwrap() = Some(active);
+
+        let display = if monitor_wayland_name > 0 {
+            DisplayTarget::Native(NativeDisplayId::Wayland(monitor_wayland_name))
+        } else {
+            DisplayTarget::Primary
+        };
+        self.show_capture_frame(display.clone(), logical_rect, FrameKind::Recording);
 
         let ctx_stop = self.clone();
         let on_stop: record_hud::HudCallback = Arc::new(move || {
@@ -295,6 +328,7 @@ impl DaemonContext {
                 elapsed_secs: r.elapsed().as_secs(),
             })
         });
+        self.hud.set_display(display);
         self.hud.update(move |st, tx| {
             tx.instant();
             st.show_recording(kind, audio, on_stop, on_tick);
@@ -306,6 +340,7 @@ impl DaemonContext {
 
     fn stop_recording(&self) {
         let active = self.recording.lock().unwrap().take();
+        self.hide_capture_frame();
         self.hud.hide();
         self.hud.update(|st, tx| {
             tx.instant();
@@ -335,7 +370,9 @@ impl DaemonContext {
     fn start_scrolling(
         &self,
         rect: PhysicalRect,
+        logical_rect: RectF,
         monitor_name: String,
+        monitor_wayland_name: u32,
         output_path: Option<PathBuf>,
     ) -> Result<(), String> {
         if self.scrolling.lock().unwrap().is_some() {
@@ -346,6 +383,11 @@ impl DaemonContext {
             veil_platform::capture_outputs(cfg.capture.include_cursor, Some(&monitor_name), None)
                 .map_err(|e| e.to_string())?;
         let first_mon = caps.first().ok_or_else(|| "monitor not found".to_string())?;
+        let wl_name = if monitor_wayland_name > 0 {
+            monitor_wayland_name
+        } else {
+            first_mon.monitor.wayland_name
+        };
         let first_crop = crop_frame(&first_mon.frame, rect).map_err(|e| e.to_string())?;
         let w = first_crop.width;
         let h = first_crop.height;
@@ -357,6 +399,13 @@ impl DaemonContext {
             output_path,
         });
         *self.scrolling.lock().unwrap() = Some(session.clone());
+
+        let display = if wl_name > 0 {
+            DisplayTarget::Native(NativeDisplayId::Wayland(wl_name))
+        } else {
+            DisplayTarget::Primary
+        };
+        self.show_capture_frame(display.clone(), logical_rect, FrameKind::Scrolling);
 
         let ctx_done = self.clone();
         let on_done: record_hud::HudCallback = Arc::new(move || {
@@ -378,18 +427,18 @@ impl DaemonContext {
                 frames: st.frame_count(),
             })
         });
+        self.hud.set_display(display);
         self.hud.update(move |st, tx| {
             tx.instant();
             st.show_scrolling(w, h, on_done, on_cancel, on_tick);
-            tx.wake_after(Duration::from_millis(250));
+            tx.wake_after(Duration::from_millis(200));
         });
         self.hud.show();
-        self.hud.request_keys();
 
         let include_cursor = cfg.capture.include_cursor;
         std::thread::spawn(move || {
             while !session.stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(120));
                 if session.stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -412,6 +461,7 @@ impl DaemonContext {
         };
         session.cancelled.store(cancelled, Ordering::SeqCst);
         session.stop.store(true, Ordering::SeqCst);
+        self.hide_capture_frame();
         self.hud.hide();
         self.hud.update(|st, tx| {
             tx.instant();
@@ -947,7 +997,7 @@ fn attach_hud_slot<S: 'static>(app: &mut App<S>) -> OverlayHandle<HudState> {
         }),
         display: DisplayTarget::Primary,
         level: OverlayLevel::AboveOverlays,
-        keys: KeyPolicy::OnDemand,
+        keys: KeyPolicy::None,
         input: OverlayInput::All,
         ..Default::default()
     };
@@ -957,6 +1007,21 @@ fn attach_hud_slot<S: 'static>(app: &mut App<S>) -> OverlayHandle<HudState> {
         .poll(record_hud::poll)
         .release_gpu_when_hidden();
     app.overlay(configured, HudState::default())
+}
+
+fn attach_frame_slot<S: 'static>(app: &mut App<S>) -> OverlayHandle<FrameState> {
+    let options = OverlayOptions {
+        placement: Some(OverlayPlacement::FullScreen),
+        display: DisplayTarget::Primary,
+        level: OverlayLevel::AboveOverlays,
+        keys: KeyPolicy::None,
+        input: OverlayInput::None,
+        ..Default::default()
+    };
+    let configured = OverlaySpec::new(FRAME_NAMESPACE, (1280.0, 720.0), record_hud::frame_view)
+        .options(options)
+        .release_gpu_when_hidden();
+    app.overlay(configured, FrameState::default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1066,16 +1131,22 @@ fn present_captures(
                 match action {
                     SessionAction::StartRecording {
                         rect,
+                        logical_rect,
                         monitor_name,
+                        monitor_wayland_name,
                         monitor_logical,
+                        monitor_scale,
                         kind,
                         audio,
                     } => {
                         if let Some(ctx) = &ctx_clone
                             && let Err(err) = ctx.start_recording(
                                 rect,
+                                logical_rect,
                                 monitor_name,
+                                monitor_wayland_name,
                                 monitor_logical,
+                                monitor_scale,
                                 kind,
                                 audio,
                                 None,
@@ -1085,10 +1156,20 @@ fn present_captures(
                             ctx.show_toast("Record failed", err, None, true);
                         }
                     }
-                    SessionAction::StartScrolling { rect, monitor_name } => {
+                    SessionAction::StartScrolling {
+                        rect,
+                        logical_rect,
+                        monitor_name,
+                        monitor_wayland_name,
+                    } => {
                         if let Some(ctx) = &ctx_clone
-                            && let Err(err) =
-                                ctx.start_scrolling(rect, monitor_name, req_clone.output_path.clone())
+                            && let Err(err) = ctx.start_scrolling(
+                                rect,
+                                logical_rect,
+                                monitor_name,
+                                monitor_wayland_name,
+                                req_clone.output_path.clone(),
+                            )
                         {
                             ctx.show_toast("Scrolling failed", err, None, true);
                         }
@@ -1185,6 +1266,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let pins = attach_pin_slots(&mut app, MAX_PIN_SLOTS);
     let toast = attach_toast_slot(&mut app);
     let hud = attach_hud_slot(&mut app);
+    let frame = attach_frame_slot(&mut app);
     let app_handle = app.handle();
     let busy = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1196,6 +1278,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         pin_cursor: Arc::new(AtomicUsize::new(0)),
         toast,
         hud,
+        frame,
         app: app_handle.clone(),
         config: config_arc.clone(),
         busy,
@@ -1430,16 +1513,26 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                         };
                                     };
                                     let rect = PhysicalRect::new(0, 0, mon.width, mon.height);
+                                    let scale = mon.scale.max(1.0) as f32;
+                                    let logical_rect = RectF::new(
+                                        0.0,
+                                        0.0,
+                                        mon.width as f32 / scale,
+                                        mon.height as f32 / scale,
+                                    );
                                     let logical = LogicalRect {
                                         x: mon.x,
                                         y: mon.y,
-                                        width: mon.width,
-                                        height: mon.height,
+                                        width: (mon.width as f32 / scale).round() as u32,
+                                        height: (mon.height as f32 / scale).round() as u32,
                                     };
                                     match ctx.start_recording(
                                         rect,
+                                        logical_rect,
                                         mon.name.clone(),
+                                        0,
                                         logical,
+                                        scale,
                                         kind,
                                         audio,
                                         rreq.fps,
@@ -1459,7 +1552,20 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                         };
                                     };
                                     let rect = PhysicalRect::new(0, 0, mon.width, mon.height);
-                                    match ctx.start_scrolling(rect, mon.name.clone(), output_path) {
+                                    let scale = mon.scale.max(1.0) as f32;
+                                    let logical_rect = RectF::new(
+                                        0.0,
+                                        0.0,
+                                        mon.width as f32 / scale,
+                                        mon.height as f32 / scale,
+                                    );
+                                    match ctx.start_scrolling(
+                                        rect,
+                                        logical_rect,
+                                        mon.name.clone(),
+                                        0,
+                                        output_path,
+                                    ) {
                                         Ok(()) => Response::Accepted,
                                         Err(message) => Response::Error { message },
                                     }

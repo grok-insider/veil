@@ -1288,4 +1288,48 @@ mod tests {
         let spatial_half = render_document(&mdoc).unwrap();
         assert_eq!((spatial_half.width, spatial_half.height), (65, 30));
     }
+
+    #[test]
+    fn multi_region_default_spatial_preserves_bounding_box_and_transparent_gaps() {
+        // Two equal-sized 100x100 rectangles:
+        // Left at (20, 20), Right separated horizontally and offset halfway down at (180, 70).
+        // Expected Spatial output: union bounding box [20..280, 20..170] = 260x150,
+        // with exact source pixels inside both boxes and transparent [0,0,0,0] in gaps & empty corners.
+        let mut rgba = vec![0u8; 320 * 220 * 4];
+        for y in 0..220u32 {
+            for x in 0..320u32 {
+                let idx = ((y * 320 + x) * 4) as usize;
+                rgba[idx..idx + 4].copy_from_slice(&[
+                    (x % 255) as u8,
+                    (y % 255) as u8,
+                    180,
+                    255,
+                ]);
+            }
+        }
+        let base = Arc::new(CaptureFrame::new(320, 220, rgba).unwrap());
+        let mut doc = Document::new(base.clone(), PhysicalRect::new(180, 70, 100, 100));
+        doc.extra_crops.push(PhysicalRect::new(20, 20, 100, 100));
+        assert_eq!(doc.multi_layout, MultiLayout::Spatial);
+
+        let out = render_document(&doc).unwrap();
+        assert_eq!((out.width, out.height), (260, 150));
+
+        // Inside left box (20,20) -> output (0,0) has opaque source pixel.
+        assert_eq!(out.sample(10, 10), base.sample(30, 30));
+        // Inside right box (180,70) -> output (160,50) has opaque source pixel.
+        assert_eq!(out.sample(170, 60), base.sample(190, 80));
+        // Center gap between them -> transparent [0, 0, 0, 0].
+        assert_eq!(out.sample(130, 75), Rgba8::new(0, 0, 0, 0));
+        // Empty bottom-left corner below left box -> transparent.
+        assert_eq!(out.sample(10, 130), Rgba8::new(0, 0, 0, 0));
+        // Empty top-right corner above right box -> transparent.
+        assert_eq!(out.sample(200, 10), Rgba8::new(0, 0, 0, 0));
+
+        // Encoded PNG preserves full RGBA alpha transparency in gaps.
+        let png_bytes = encode_image(&out, ImageFormat::Png, 92).unwrap();
+        let decoded = image::load_from_memory(&png_bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(130, 75).0, [0, 0, 0, 0]);
+        assert_eq!(decoded.get_pixel(10, 10).0[3], 255);
+    }
 }

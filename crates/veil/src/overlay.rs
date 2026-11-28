@@ -23,8 +23,8 @@ use veil_core::geometry::{
 };
 use veil_core::pixel::build_loupe_rgba_into;
 use veil_core::{
-    Annotation, AspectPreset, CaptureFrame, Config, ExportScale, MonitorGeometry, PALETTE_6,
-    PhysicalRect, PixelRuler, RecordKind, RedactMode, STROKE_PRESETS, SelectionPhase,
+    Annotation, AspectPreset, CaptureFrame, Config, ExportScale, MonitorGeometry, MultiLayout,
+    PALETTE_6, PhysicalRect, PixelRuler, RecordKind, RedactMode, STROKE_PRESETS, SelectionPhase,
     SelectionSession, SessionAction, Tool, WindowCandidate,
 };
 
@@ -512,9 +512,10 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     // Veil layer: exact Y-band exterior quads around 1..N selected regions.
     let all_crops = session.all_crops();
     if let Some(crop) = session.crop.filter(|c| !c.is_empty()) {
+        let union = session.union_crop().unwrap_or(crop);
         root = add_veil_cutout_multi(root, &all_crops, vw, vh, veil);
-        root = add_annotation_layer(root, crop, session, &state.text_edit, p);
-        root = add_crop_chrome(root, crop, &all_crops, session, p);
+        root = add_annotation_layer(root, union, session, &state.text_edit, p);
+        root = add_crop_chrome(root, crop, union, &all_crops, session, p);
         if matches!(
             session.phase,
             SelectionPhase::Selected
@@ -825,12 +826,24 @@ fn add_pixel_ruler(
 fn add_crop_chrome(
     mut root: El,
     crop: RectF,
+    union: RectF,
     all_crops: &[RectF],
     session: &SelectionSession,
     p: Palette,
 ) -> El {
     // Secondary regions (multi-region mode) get subtle frames + numbered pills.
     let multi = all_crops.len() > 1;
+    if multi && session.multi_layout == MultiLayout::Spatial {
+        // Visualize the exact Spatial bounding box (from top-leftmost corner to bottom-rightmost
+        // corner, showing the transparent empty gaps that will be preserved in the output PNG).
+        root = root.child(
+            el().key("multi-union-box")
+                .pin(Some(union.x), Some(union.y), None, None)
+                .size(union.w.max(1.0), union.h.max(1.0))
+                .border(1.0, p.ink_muted)
+                .border_dash(4.0, 5.0),
+        );
+    }
     for (idx, &r) in session.extra_crops.iter().enumerate() {
         if r.is_empty() {
             continue;
@@ -919,9 +932,14 @@ fn add_crop_chrome(
     }
 
     // Tabular mono physical `W x H` dimension badge (+ multi/aspect/scale/clean-frame hints).
-    let phys = session.monitor.logical_to_physical(crop);
+    let display_rect = if multi && session.multi_layout == MultiLayout::Spatial {
+        union
+    } else {
+        crop
+    };
+    let phys = session.monitor.logical_to_physical(display_rect);
     let (vw, vh) = session.view_size();
-    let badge_pos = place_dimension_badge(crop, BADGE_W + 40.0, BADGE_H, vw, vh);
+    let badge_pos = place_dimension_badge(crop, BADGE_W + 64.0, BADGE_H, vw, vh);
     let mut label = format!("{} × {}", phys.width.max(1), phys.height.max(1));
     if multi {
         label.push_str(&format!(

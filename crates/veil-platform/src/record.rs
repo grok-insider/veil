@@ -19,6 +19,8 @@ pub struct RecordSpec {
     pub rect: PhysicalRect,
     /// Global desktop logical rect of the target monitor (used to build `-g "X,Y WxH"`).
     pub monitor_logical: LogicalRect,
+    /// Monitor scale factor (`>= 1.0`) so `-g` converts physical crops to Wayland logical coords.
+    pub monitor_scale: f32,
     pub monitor_name: String,
     pub kind: RecordKind,
     pub audio: AudioMode,
@@ -31,11 +33,16 @@ impl RecordSpec {
     /// Compute the even-aligned global Wayland geometry string `"X,Y WxH"` required by
     /// H.264 (`yuv420p`) and `wf-recorder -g`.
     pub fn geometry_arg(&self) -> String {
-        let x = self.monitor_logical.x + self.rect.x as i32;
-        let y = self.monitor_logical.y + self.rect.y as i32;
+        let s = self.monitor_scale.max(1.0);
+        let lx = (self.rect.x as f32 / s).round() as i32;
+        let ly = (self.rect.y as f32 / s).round() as i32;
+        let lw = (self.rect.width as f32 / s).round().max(2.0) as u32;
+        let lh = (self.rect.height as f32 / s).round().max(2.0) as u32;
+        let x = self.monitor_logical.x + lx;
+        let y = self.monitor_logical.y + ly;
         // H.264 yuv420p requires even width and height >= 2.
-        let w = (self.rect.width & !1).max(2);
-        let h = (self.rect.height & !1).max(2);
+        let w = (lw & !1).max(2);
+        let h = (lh & !1).max(2);
         format!("{x},{y} {w}x{h}")
     }
 }
@@ -344,6 +351,7 @@ mod tests {
                 width: 2560,
                 height: 1440,
             },
+            monitor_scale: 1.0,
             monitor_name: "DP-2".into(),
             kind: RecordKind::Video,
             audio: AudioMode::System,

@@ -14,25 +14,25 @@ use crate::pixel::{CaptureFrame, Rgba8};
 #[serde(rename_all = "snake_case")]
 pub enum MultiLayout {
     #[default]
+    Spatial,
     StackHorizontal,
     StackVertical,
-    Spatial,
 }
 
 impl MultiLayout {
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Spatial => "Map",
             Self::StackHorizontal => "Row",
             Self::StackVertical => "Col",
-            Self::Spatial => "Map",
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
+            Self::Spatial => Self::StackHorizontal,
             Self::StackHorizontal => Self::StackVertical,
             Self::StackVertical => Self::Spatial,
-            Self::Spatial => Self::StackHorizontal,
         }
     }
 }
@@ -297,7 +297,7 @@ impl Document {
             source,
             crop: clamped,
             extra_crops: Vec::new(),
-            multi_layout: MultiLayout::StackHorizontal,
+            multi_layout: MultiLayout::Spatial,
             multi_gap: 12,
             annotations: Vec::new(),
             undo_stack: Vec::new(),
