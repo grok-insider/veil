@@ -4,7 +4,7 @@
 
 ## Decisions locked before Phase 0
 
-- **Name & repo:** `veil` in `~/dev/fabrials/opensource/veil` (MIT, `master`).
+- **Name & repo:** `veil` in `~/dev/fabrials/veil` (MIT, `master`).
 - **Initial platform scope:** Linux/Wayland (Hyprland) first; Windows backend deferred.
 - **Escape flow:** Multi-step by default (`escape_always_cancels = false`: clears inline text / selection / active tool / crop before closing; configurable).
 - **History:** No built-in SQLite history DB; clipboard history is delegated to `ditox`, and saved files land in `~/Pictures/Screenshots/`.

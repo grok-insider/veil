@@ -1,6 +1,6 @@
 # AGENTS.md — Veil
 
-Guidance for AI coding agents working in `opensource/veil`.
+Guidance for AI coding agents working in `veil`.
 
 > This file is the source of truth for the architecture. Keep it in sync with
 > the code. `docs/ROADMAP.md` tracks phase progress.
