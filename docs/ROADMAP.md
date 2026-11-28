@@ -35,3 +35,12 @@
 - [x] **OCR (`Ctrl+O`)** behind `OcrPort` (`CommandOcr`, default `tesseract stdin stdout --psm 6`, disabled by default, 0 mandatory build deps).
 - [x] **Optional Upload (`Ctrl+U`)** behind `UploadPort` (`CurlUpload`, PUT/POST via `curl`, auth header from env var only, disabled by default).
 - [x] **Clean Frame (`K`)**: toggleable architectural card wrapper (padding + subtle obsidian backdrop + soft shadow + 8 px corners) with live preview hint and 1:1 CPU export.
+
+## Phase 4 — Multi-Region, Pro Tools, Scrolling Capture & Video/GIF Recording
+- [x] **Multi-Region selection (`Shift+drag` / `M`)**: exact Y-band sweep veil cutout (`compute_veil_quads`), numbered region badges, `Tab` layout cycle (`Row` / `Col` / `Map`), and `Ctrl+P` `Multi-Pin` spawning independent pins at each region's screen position.
+- [x] **Repeat Last Region (`veil capture --last` / `L`)**: persists last `(monitor, PhysicalRect)` in `$XDG_CACHE_HOME/veil/last-region.json`.
+- [x] **Upgraded Floating Pins**: spawn on captured monitor & exact crop position, `R` rotate 90°, `H`/`V` flip, `Ctrl+T` native Wayland click-through ghost mode (`OverlayInput::None`), `veil pin --clipboard` / `--restore` / `--close-all`, and `veil edit` (re-annotate clipboard or disk images).
+- [x] **Auto Pixel Ruler (`Alt` / `U`)** & **Smart Hierarchy Wheel**: 4-ray color-edge pixel ruler + scroll-wheel stepping across Hyprland windows, visual UI boxes, and display bounds.
+- [x] **Spotlight (`8`)**, **Smart Erase (`9`)**, **Aspect Ratio Lock (`G`: 16:9 / 4:3 / 1:1)**, **Export Scale (`X`: Native / `@1x` / 50%)**, **Auto QR Code Detector (`rqrr`, `Q`)**, and **Ask Syl (`Ctrl+I`)**.
+- [x] **Vertical Scrolling Capture (`veil scroll` / toolbar Scroll)**: pure-Rust `ScrollingStitcher` with live `veil-hud` frame/height readout.
+- [x] **Video MP4 & Animated GIF Recording with PipeWire Audio (`veil record` / `Ctrl+R` MP4 / `Ctrl+G` GIF)**: `wf-recorder` + `ffmpeg` 2-pass palette GIF + `Mute`/`System`/`Mic`/`Sys+Mic` audio + live top-center `veil-hud` timer & Stop pill.

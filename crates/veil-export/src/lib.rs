@@ -17,7 +17,8 @@ use tiny_skia::{
 };
 use veil_core::geometry::{arrow_geometry, simplify_and_smooth};
 use veil_core::{
-    Annotation, CaptureFrame, Document, ImageFormat, PhysicalRect, Pt, RedactKind, RectF, Rgba8,
+    Annotation, CaptureFrame, Document, ExportScale, ImageFormat, MultiLayout, PhysicalRect, Pt,
+    RedactKind, RectF, Rgba8,
 };
 
 const FONT_SEMIBOLD: &[u8] = include_bytes!("../../veil/assets/fonts/IBMPlexSans-SemiBold.ttf");
@@ -61,15 +62,22 @@ pub fn crop_frame(frame: &CaptureFrame, crop: PhysicalRect) -> Result<CaptureFra
 }
 
 /// Zero-copy fast path of [`render_document`]: when the crop covers the full
-/// source frame and there are no annotations or Clean Frame wrapper, returns
-/// `Arc::clone(&doc.source)` without copying the pixel buffer.
+/// source frame and there are no extra regions, annotations, Clean Frame, or downscale,
+/// returns `Arc::clone(&doc.source)` without copying the pixel buffer.
 pub fn render_document_arc(doc: &Document) -> Result<Arc<CaptureFrame>, ExportError> {
     let crop = doc.crop.clamped_to(doc.source.width, doc.source.height);
-    if crop.is_empty() {
+    if crop.is_empty() && doc.extra_crops.is_empty() {
         return Err(ExportError::EmptyCrop);
     }
-    if doc.annotations.is_empty()
+    let needs_scale = match doc.export_scale {
+        ExportScale::Native => false,
+        ExportScale::Logical1x => doc.source_scale > 1.05,
+        ExportScale::Half => true,
+    };
+    if doc.extra_crops.is_empty()
+        && doc.annotations.is_empty()
         && !doc.clean_frame
+        && !needs_scale
         && crop.x == 0
         && crop.y == 0
         && crop.width == doc.source.width
@@ -80,39 +88,182 @@ pub fn render_document_arc(doc: &Document) -> Result<Arc<CaptureFrame>, ExportEr
     render_document(doc).map(Arc::new)
 }
 
-/// Render a `Document` into its final cropped RGBA8 image:
-/// 1. Crop source pixels 1:1.
-/// 2. Apply destructive `Redact` annotations strictly inside their rectangles.
+/// Render a `Document` (single or multi-region) into its final RGBA8 image:
+/// 1. Crop source pixels 1:1 (or composite multiple regions via `StackHorizontal`/`StackVertical`/`Spatial`).
+/// 2. Apply destructive `Redact`, `SmartErase`, and `Spotlight` annotations.
 /// 3. Rasterize vector annotations via `tiny-skia` using shared `veil-core` geometry.
 /// 4. Rasterize `Text` and `Step` labels with embedded IBM Plex Sans SemiBold.
-/// 5. Optionally wrap with Clean Frame (padding + subtle backdrop + soft shadow).
+/// 5. Optionally wrap with Clean Frame and apply `export_scale` downscaling.
 pub fn render_document(doc: &Document) -> Result<CaptureFrame, ExportError> {
-    let mut out = crop_frame(&doc.source, doc.crop)?;
+    let crops = doc.all_crops();
+    if crops.is_empty() {
+        return Err(ExportError::EmptyCrop);
+    }
 
-    // Step 1: Destructive redactions (operates directly on cropped RGBA pixels).
-    for ann in &doc.annotations {
-        if let Annotation::Redact { rect, kind } = ann {
-            let local = translate_rect(*rect, doc.crop);
-            apply_redact(&mut out, local, *kind);
+    let mut out = if crops.len() == 1 {
+        render_single_crop(&doc.source, crops[0], &doc.annotations)?
+    } else {
+        render_multi_crop(&doc.source, &crops, doc.multi_layout, doc.multi_gap, &doc.annotations)?
+    };
+
+    // Optional Clean Frame presentation wrapper.
+    if doc.clean_frame {
+        out = apply_clean_frame(&out, doc.clean_frame_padding);
+    }
+
+    // Optional export downscaling (`@1x` on HiDPI or `50%`).
+    let scale_div = match doc.export_scale {
+        ExportScale::Native => 1.0f32,
+        ExportScale::Logical1x => doc.source_scale.max(1.0),
+        ExportScale::Half => 2.0,
+    };
+    if scale_div > 1.05 {
+        let tw = ((out.width as f32) / scale_div).round().max(1.0) as u32;
+        let th = ((out.height as f32) / scale_div).round().max(1.0) as u32;
+        if tw < out.width || th < out.height {
+            out = scale_frame_bilinear(&out, tw, th);
         }
     }
 
+    Ok(out)
+}
+
+fn render_single_crop(
+    source: &CaptureFrame,
+    crop: PhysicalRect,
+    annotations: &[Annotation],
+) -> Result<CaptureFrame, ExportError> {
+    let mut out = crop_frame(source, crop)?;
+    apply_annotations_onto(&mut out, crop, annotations);
+    Ok(out)
+}
+
+fn render_multi_crop(
+    source: &CaptureFrame,
+    crops: &[PhysicalRect],
+    layout: MultiLayout,
+    gap: u32,
+    annotations: &[Annotation],
+) -> Result<CaptureFrame, ExportError> {
+    match layout {
+        MultiLayout::Spatial => {
+            let min_x = crops.iter().map(|r| r.x).min().unwrap_or(0);
+            let min_y = crops.iter().map(|r| r.y).min().unwrap_or(0);
+            let max_x = crops.iter().map(|r| r.x + r.width).max().unwrap_or(0);
+            let max_y = crops.iter().map(|r| r.y + r.height).max().unwrap_or(0);
+            let w = max_x.saturating_sub(min_x);
+            let h = max_y.saturating_sub(min_y);
+            if w == 0 || h == 0 {
+                return Err(ExportError::EmptyCrop);
+            }
+            let union_crop = PhysicalRect::new(min_x, min_y, w, h);
+            let mut canvas = CaptureFrame {
+                width: w,
+                height: h,
+                rgba: vec![0u8; (w as usize) * (h as usize) * 4],
+            };
+            let src_stride = (source.width as usize) * 4;
+            let dst_stride = (w as usize) * 4;
+            for &r in crops {
+                let row_bytes = (r.width as usize) * 4;
+                let dx = (r.x - min_x) as usize;
+                let dy = (r.y - min_y) as usize;
+                for row in 0..r.height as usize {
+                    let src_off = (r.y as usize + row) * src_stride + (r.x as usize) * 4;
+                    let dst_off = (dy + row) * dst_stride + dx * 4;
+                    canvas.rgba[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&source.rgba[src_off..src_off + row_bytes]);
+                }
+            }
+            apply_annotations_onto(&mut canvas, union_crop, annotations);
+            Ok(canvas)
+        }
+        MultiLayout::StackHorizontal | MultiLayout::StackVertical => {
+            let mut rendered = Vec::with_capacity(crops.len());
+            for &r in crops {
+                rendered.push(render_single_crop(source, r, annotations)?);
+            }
+            let g = gap.min(64);
+            let (out_w, out_h) = match layout {
+                MultiLayout::StackHorizontal => {
+                    let w: u32 = rendered.iter().map(|f| f.width).sum::<u32>()
+                        + g * (rendered.len().saturating_sub(1) as u32);
+                    let h = rendered.iter().map(|f| f.height).max().unwrap_or(1);
+                    (w, h)
+                }
+                MultiLayout::StackVertical => {
+                    let w = rendered.iter().map(|f| f.width).max().unwrap_or(1);
+                    let h: u32 = rendered.iter().map(|f| f.height).sum::<u32>()
+                        + g * (rendered.len().saturating_sub(1) as u32);
+                    (w, h)
+                }
+                MultiLayout::Spatial => unreachable!(),
+            };
+            let mut out = CaptureFrame {
+                width: out_w,
+                height: out_h,
+                rgba: vec![0u8; (out_w as usize) * (out_h as usize) * 4],
+            };
+            let out_stride = (out_w as usize) * 4;
+            let mut cursor = 0u32;
+            for snippet in &rendered {
+                let (ox, oy) = match layout {
+                    MultiLayout::StackHorizontal => (cursor, (out_h - snippet.height) / 2),
+                    MultiLayout::StackVertical => ((out_w - snippet.width) / 2, cursor),
+                    MultiLayout::Spatial => unreachable!(),
+                };
+                let row_bytes = (snippet.width as usize) * 4;
+                for row in 0..snippet.height as usize {
+                    let dst = (oy as usize + row) * out_stride + (ox as usize) * 4;
+                    let src = row * row_bytes;
+                    out.rgba[dst..dst + row_bytes]
+                        .copy_from_slice(&snippet.rgba[src..src + row_bytes]);
+                }
+                cursor += match layout {
+                    MultiLayout::StackHorizontal => snippet.width + g,
+                    MultiLayout::StackVertical => snippet.height + g,
+                    MultiLayout::Spatial => 0,
+                };
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn apply_annotations_onto(out: &mut CaptureFrame, crop: PhysicalRect, annotations: &[Annotation]) {
+    // Step 1: Destructive pixel annotations (Redact & SmartErase).
+    let mut spotlights: Vec<RectF> = Vec::new();
+    for ann in annotations {
+        match ann {
+            Annotation::Redact { rect, kind } => {
+                apply_redact(out, translate_rect(*rect, crop), *kind);
+            }
+            Annotation::SmartErase { rect } => {
+                apply_smart_erase(out, translate_rect(*rect, crop));
+            }
+            Annotation::Spotlight { rect } => {
+                spotlights.push(translate_rect(*rect, crop));
+            }
+            _ => {}
+        }
+    }
+    if !spotlights.is_empty() {
+        apply_spotlights(out, &spotlights);
+    }
+
     // Step 2: Vector annotations via tiny-skia.
-    let has_vectors = doc
-        .annotations
-        .iter()
-        .any(|a| !matches!(a, Annotation::Redact { .. }));
+    let has_vectors = annotations.iter().any(|a| !a.affects_pixels());
     if has_vectors
         && let Some(mut pixmap) = PixmapMut::from_bytes(&mut out.rgba, out.width, out.height)
     {
-        for ann in &doc.annotations {
-            draw_vector(&mut pixmap, ann, doc.crop);
+        for ann in annotations {
+            draw_vector(&mut pixmap, ann, crop);
         }
     }
 
     // Step 3: Text and Step numbers with embedded IBM Plex Sans SemiBold.
     if let Ok(font) = FontRef::try_from_slice(FONT_SEMIBOLD) {
-        for ann in &doc.annotations {
+        for ann in annotations {
             match ann {
                 Annotation::Text {
                     pos,
@@ -121,8 +272,8 @@ pub fn render_document(doc: &Document) -> Result<CaptureFrame, ExportError> {
                     size,
                     bg,
                 } => {
-                    let p = translate_pt(*pos, doc.crop);
-                    draw_text_annotation(&mut out, &font, p, text, *color, *size, *bg);
+                    let p = translate_pt(*pos, crop);
+                    draw_text_annotation(out, &font, p, text, *color, *size, *bg);
                 }
                 Annotation::Step {
                     pos,
@@ -130,22 +281,15 @@ pub fn render_document(doc: &Document) -> Result<CaptureFrame, ExportError> {
                     color,
                     radius,
                 } => {
-                    let p = translate_pt(*pos, doc.crop);
+                    let p = translate_pt(*pos, crop);
                     let fg = contrasting_ink(*color);
                     let label = number.to_string();
-                    draw_centered_text(&mut out, &font, p, &label, fg, *radius * 1.15);
+                    draw_centered_text(out, &font, p, &label, fg, *radius * 1.15);
                 }
                 _ => {}
             }
         }
     }
-
-    // Step 4: Optional Clean Frame presentation wrapper.
-    if doc.clean_frame {
-        out = apply_clean_frame(&out, doc.clean_frame_padding);
-    }
-
-    Ok(out)
 }
 
 fn translate_pt(p: Pt, crop: PhysicalRect) -> Pt {
@@ -325,6 +469,188 @@ pub fn apply_redact(frame: &mut CaptureFrame, rect: RectF, kind: RedactKind) {
     }
 }
 
+/// Seamless border-diffusion fill (`SmartErase`, Shottr-style): interpolates the
+/// 1 px outer perimeter into `rect` via inverse-distance bilinear blending so
+/// flat/gradient UI backgrounds heal cleanly without touching exterior pixels.
+pub fn apply_smart_erase(frame: &mut CaptureFrame, rect: RectF) {
+    let x0 = (rect.x.floor().max(0.0) as u32).min(frame.width);
+    let y0 = (rect.y.floor().max(0.0) as u32).min(frame.height);
+    let x1 = (rect.right().ceil().max(0.0) as u32).clamp(x0, frame.width);
+    let y1 = (rect.bottom().ceil().max(0.0) as u32).clamp(y0, frame.height);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rw = (x1 - x0) as usize;
+    let rh = (y1 - y0) as usize;
+    let top_y = y0.saturating_sub(1);
+    let bot_y = y1.min(frame.height.saturating_sub(1));
+    let left_x = x0.saturating_sub(1);
+    let right_x = x1.min(frame.width.saturating_sub(1));
+
+    let top: Vec<Rgba8> = (x0..x1).map(|x| frame.sample(x, top_y)).collect();
+    let bot: Vec<Rgba8> = (x0..x1).map(|x| frame.sample(x, bot_y)).collect();
+    let left: Vec<Rgba8> = (y0..y1).map(|y| frame.sample(left_x, y)).collect();
+    let right: Vec<Rgba8> = (y0..y1).map(|y| frame.sample(right_x, y)).collect();
+
+    let mut buf = vec![0u8; rw * rh * 4];
+    for ly in 0..rh {
+        let dy_t = (ly + 1) as f32;
+        let dy_b = (rh - ly) as f32;
+        let wt = 1.0 / (dy_t * dy_t);
+        let wb = 1.0 / (dy_b * dy_b);
+        let cl = left[ly];
+        let cr = right[ly];
+        for lx in 0..rw {
+            let dx_l = (lx + 1) as f32;
+            let dx_r = (rw - lx) as f32;
+            let wl = 1.0 / (dx_l * dx_l);
+            let wr = 1.0 / (dx_r * dx_r);
+            let ct = top[lx];
+            let cb = bot[lx];
+            let sum_w = wt + wb + wl + wr;
+            let r = (f32::from(ct.r) * wt
+                + f32::from(cb.r) * wb
+                + f32::from(cl.r) * wl
+                + f32::from(cr.r) * wr)
+                / sum_w;
+            let g = (f32::from(ct.g) * wt
+                + f32::from(cb.g) * wb
+                + f32::from(cl.g) * wl
+                + f32::from(cr.g) * wr)
+                / sum_w;
+            let b = (f32::from(ct.b) * wt
+                + f32::from(cb.b) * wb
+                + f32::from(cl.b) * wl
+                + f32::from(cr.b) * wr)
+                / sum_w;
+            let idx = (ly * rw + lx) * 4;
+            buf[idx] = r.round().clamp(0.0, 255.0) as u8;
+            buf[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+            buf[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
+            buf[idx + 3] = 255;
+        }
+    }
+
+    let fw = frame.width as usize;
+    for row in 0..rh {
+        let dst = ((y0 as usize + row) * fw + x0 as usize) * 4;
+        let src = row * rw * 4;
+        frame.rgba[dst..dst + rw * 4].copy_from_slice(&buf[src..src + rw * 4]);
+    }
+}
+
+/// Dim every pixel outside the union of `rects` inside `frame` (Spotlight annotation).
+pub fn apply_spotlights(frame: &mut CaptureFrame, rects: &[RectF]) {
+    if rects.is_empty() {
+        return;
+    }
+    let bounds: Vec<(u32, u32, u32, u32)> = rects
+        .iter()
+        .filter_map(|r| {
+            let x0 = (r.x.floor().max(0.0) as u32).min(frame.width);
+            let y0 = (r.y.floor().max(0.0) as u32).min(frame.height);
+            let x1 = (r.right().ceil().max(0.0) as u32).clamp(x0, frame.width);
+            let y1 = (r.bottom().ceil().max(0.0) as u32).clamp(y0, frame.height);
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+        })
+        .collect();
+    if bounds.is_empty() {
+        return;
+    }
+    let w = frame.width as usize;
+    for y in 0..frame.height {
+        let row = &mut frame.rgba[(y as usize) * w * 4..(y as usize + 1) * w * 4];
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let xu = x as u32;
+            let lit = bounds
+                .iter()
+                .any(|&(x0, y0, x1, y1)| xu >= x0 && xu < x1 && y >= y0 && y < y1);
+            if !lit && px[3] > 0 {
+                px[0] = ((u16::from(px[0]) * 108) / 255) as u8;
+                px[1] = ((u16::from(px[1]) * 108) / 255) as u8;
+                px[2] = ((u16::from(px[2]) * 108) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// Bilinear downscale of an RGBA8 frame (used for `@1x` HiDPI or `50%` export scale).
+pub fn scale_frame_bilinear(frame: &CaptureFrame, target_w: u32, target_h: u32) -> CaptureFrame {
+    let tw = target_w.max(1);
+    let th = target_h.max(1);
+    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    let sx = frame.width as f32 / tw as f32;
+    let sy = frame.height as f32 / th as f32;
+    let max_x = frame.width.saturating_sub(1);
+    let max_y = frame.height.saturating_sub(1);
+    for ty in 0..th {
+        let fy = ((ty as f32 + 0.5) * sy - 0.5).clamp(0.0, max_y as f32);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(max_y);
+        let wy = fy - y0 as f32;
+        for tx in 0..tw {
+            let fx = ((tx as f32 + 0.5) * sx - 0.5).clamp(0.0, max_x as f32);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(max_x);
+            let wx = fx - x0 as f32;
+
+            let p00 = frame.sample(x0, y0);
+            let p10 = frame.sample(x1, y0);
+            let p01 = frame.sample(x0, y1);
+            let p11 = frame.sample(x1, y1);
+            let blend = |a: u8, b: u8, c: u8, d: u8| -> u8 {
+                let top = f32::from(a) * (1.0 - wx) + f32::from(b) * wx;
+                let bot = f32::from(c) * (1.0 - wx) + f32::from(d) * wx;
+                (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8
+            };
+            let idx = (ty as usize * tw as usize + tx as usize) * 4;
+            out[idx] = blend(p00.r, p10.r, p01.r, p11.r);
+            out[idx + 1] = blend(p00.g, p10.g, p01.g, p11.g);
+            out[idx + 2] = blend(p00.b, p10.b, p01.b, p11.b);
+            out[idx + 3] = blend(p00.a, p10.a, p01.a, p11.a);
+        }
+    }
+    CaptureFrame {
+        width: tw,
+        height: th,
+        rgba: out,
+    }
+}
+
+/// Detect and decode the first QR code found inside `frame` (or `crop` region),
+/// downsampling oversized inputs automatically so detection stays `< 5 ms`.
+pub fn detect_qr_in_crop(frame: &CaptureFrame, crop: PhysicalRect) -> Option<String> {
+    let crop = crop.clamped_to(frame.width, frame.height);
+    if crop.width < 21 || crop.height < 21 {
+        return None;
+    }
+    let step = ((crop.width.max(crop.height)) / 900).max(1);
+    let gw = (crop.width / step).max(1);
+    let gh = (crop.height / step).max(1);
+    let mut luma = Vec::with_capacity((gw as usize) * (gh as usize));
+    for y in 0..gh {
+        let sy = crop.y + y * step;
+        for x in 0..gw {
+            let sx = crop.x + x * step;
+            let px = frame.sample(sx, sy);
+            let gray = ((u32::from(px.r) * 77 + u32::from(px.g) * 150 + u32::from(px.b) * 29) >> 8)
+                as u8;
+            luma.push(gray);
+        }
+    }
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(gw as usize, gh as usize, |x, y| {
+        luma[y * (gw as usize) + x]
+    });
+    for grid in prepared.detect_grids() {
+        if let Ok((_meta, content)) = grid.decode()
+            && !content.is_empty()
+        {
+            return Some(content);
+        }
+    }
+    None
+}
+
 fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect) {
     match ann {
         Annotation::Arrow {
@@ -426,7 +752,10 @@ fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect)
                 pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
-        Annotation::Redact { .. } | Annotation::Text { .. } => {}
+        Annotation::Redact { .. }
+        | Annotation::Text { .. }
+        | Annotation::Spotlight { .. }
+        | Annotation::SmartErase { .. } => {}
     }
 }
 
@@ -932,5 +1261,31 @@ mod tests {
         // Arrow midpoint inside clean frame (pad=24 + x=50, y=20) should be Garnet red.
         let arrow_px = out.sample(24 + 50, 24 + 20);
         assert!(arrow_px.r > 200 && arrow_px.g < 100, "{arrow_px:?}");
+    }
+
+    #[test]
+    fn multi_region_compositing_spotlight_smart_erase_and_scaling() {
+        let base = CaptureFrame::new(200, 160, vec![80u8; 200 * 160 * 4]).unwrap();
+        let mut mdoc = Document::new(Arc::new(base), PhysicalRect::new(10, 10, 50, 40));
+        mdoc.extra_crops.push(PhysicalRect::new(80, 30, 60, 40));
+        mdoc.multi_layout = MultiLayout::StackHorizontal;
+        mdoc.multi_gap = 10;
+        let stacked_h = render_document(&mdoc).unwrap();
+        assert_eq!((stacked_h.width, stacked_h.height), (120, 40));
+
+        mdoc.multi_layout = MultiLayout::StackVertical;
+        let stacked_v = render_document(&mdoc).unwrap();
+        assert_eq!((stacked_v.width, stacked_v.height), (60, 90));
+
+        mdoc.multi_layout = MultiLayout::Spatial;
+        mdoc.push(Annotation::Spotlight {
+            rect: RectF::new(15.0, 15.0, 30.0, 20.0),
+        });
+        mdoc.push(Annotation::SmartErase {
+            rect: RectF::new(90.0, 35.0, 20.0, 15.0),
+        });
+        mdoc.export_scale = ExportScale::Half;
+        let spatial_half = render_document(&mdoc).unwrap();
+        assert_eq!((spatial_half.width, spatial_half.height), (65, 30));
     }
 }

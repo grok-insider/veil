@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document::Annotation;
+use crate::document::{Annotation, AspectPreset};
 
 /// 2D point in logical display points (or physical pixels depending on space).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -459,6 +459,88 @@ pub fn constrain_square(anchor: Pt, to: Pt) -> RectF {
     RectF::from_points(anchor, Pt::new(x1, y1))
 }
 
+/// Constrain rectangle drag `(anchor -> to)` to a fixed aspect ratio when `aspect != Free`.
+pub fn constrain_aspect(anchor: Pt, to: Pt, aspect: AspectPreset) -> RectF {
+    let Some(ratio) = aspect.ratio() else {
+        return RectF::from_points(anchor, to);
+    };
+    let dx = to.x - anchor.x;
+    let dy = to.y - anchor.y;
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    let abs_dx = dx.abs();
+    let abs_dy = dy.abs();
+    let (w, h) = if abs_dx >= abs_dy * ratio {
+        (abs_dx, abs_dx / ratio)
+    } else {
+        (abs_dy * ratio, abs_dy)
+    };
+    RectF::from_points(anchor, Pt::new(anchor.x + w * sx, anchor.y + h * sy))
+}
+
+/// Exact axis-aligned Y-band sweep decomposition of the exterior veil around
+/// 1..N selected `regions` inside `[0..vw] x [0..vh]`.
+/// Produces non-overlapping quads with 100% uniform veil opacity (zero alpha double-blending).
+pub fn compute_veil_quads(regions: &[RectF], vw: f32, vh: f32) -> Vec<RectF> {
+    if vw <= 0.0 || vh <= 0.0 {
+        return Vec::new();
+    }
+    let clipped: Vec<RectF> = regions
+        .iter()
+        .map(|r| r.clamped(vw, vh))
+        .filter(|r| !r.is_empty())
+        .collect();
+    if clipped.is_empty() {
+        return vec![RectF::new(0.0, 0.0, vw, vh)];
+    }
+    // Collect sorted unique Y boundaries.
+    let mut ys = Vec::with_capacity(clipped.len() * 2 + 2);
+    ys.push(0.0f32);
+    ys.push(vh);
+    for r in &clipped {
+        ys.push(r.y);
+        ys.push(r.bottom());
+    }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+
+    let mut quads = Vec::with_capacity(clipped.len() * 4);
+    let mut intervals: Vec<(f32, f32)> = Vec::with_capacity(clipped.len());
+    for pair in ys.windows(2) {
+        let y0 = pair[0];
+        let y1 = pair[1];
+        let h = y1 - y0;
+        if h <= 0.25 {
+            continue;
+        }
+        let mid_y = (y0 + y1) * 0.5;
+        intervals.clear();
+        for r in &clipped {
+            if r.y <= mid_y && r.bottom() >= mid_y {
+                intervals.push((r.x, r.right()));
+            }
+        }
+        if intervals.is_empty() {
+            quads.push(RectF::new(0.0, y0, vw, h));
+            continue;
+        }
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cursor_x = 0.0f32;
+        for &(ix0, ix1) in &intervals {
+            if ix0 > cursor_x + 0.25 {
+                quads.push(RectF::new(cursor_x, y0, ix0 - cursor_x, h));
+            }
+            if ix1 > cursor_x {
+                cursor_x = ix1;
+            }
+        }
+        if vw > cursor_x + 0.25 {
+            quads.push(RectF::new(cursor_x, y0, vw - cursor_x, h));
+        }
+    }
+    quads
+}
+
 /// Exact arrow shaft end + triangular head `[tip, left_wing, right_wing]`,
 /// shared 1:1 between Rune GPU preview (`canvas(Shape)`) and `veil-export`.
 pub fn arrow_geometry(from: Pt, to: Pt, width: f32) -> Option<(Pt, [Pt; 3])> {
@@ -602,7 +684,9 @@ pub fn hit_test_annotation(ann: &Annotation, pt: Pt, tolerance: f32) -> bool {
                 .windows(2)
                 .any(|w| point_to_segment_dist(pt, w[0], w[1]) <= tol)
         }
-        Annotation::Redact { rect, .. } => rect.contains(pt),
+        Annotation::Redact { rect, .. }
+        | Annotation::Spotlight { rect }
+        | Annotation::SmartErase { rect } => rect.contains(pt),
         Annotation::Text {
             pos, text, size, ..
         } => {
@@ -625,7 +709,10 @@ pub fn translate_annotation(ann: &mut Annotation, dx: f32, dy: f32) {
             to.x += dx;
             to.y += dy;
         }
-        Annotation::Rect { rect, .. } | Annotation::Redact { rect, .. } => {
+        Annotation::Rect { rect, .. }
+        | Annotation::Redact { rect, .. }
+        | Annotation::Spotlight { rect }
+        | Annotation::SmartErase { rect } => {
             rect.x += dx;
             rect.y += dy;
         }
@@ -729,6 +816,12 @@ pub fn scale_annotation_to_physical(ann: &Annotation, monitor: &MonitorGeometry)
             number: *number,
             color: *color,
             radius: *radius * s,
+        },
+        Annotation::Spotlight { rect } => Annotation::Spotlight {
+            rect: monitor.logical_rect_to_physical_f32(*rect),
+        },
+        Annotation::SmartErase { rect } => Annotation::SmartErase {
+            rect: monitor.logical_rect_to_physical_f32(*rect),
         },
     }
 }

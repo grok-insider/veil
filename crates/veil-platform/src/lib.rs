@@ -2,7 +2,10 @@
 
 pub mod clipboard;
 pub mod hyprland;
+pub mod last_region;
 pub mod ocr;
+pub mod record;
+pub mod syl;
 pub mod upload;
 pub mod wayland;
 
@@ -33,6 +36,10 @@ pub enum PlatformError {
     Ocr(String),
     #[error("upload error: {0}")]
     Upload(String),
+    #[error("recording error: {0}")]
+    Record(String),
+    #[error("Syl integration error: {0}")]
+    Syl(String),
 }
 
 /// Captured RGBA frame paired with its monitor geometry.

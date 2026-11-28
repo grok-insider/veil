@@ -52,6 +52,34 @@ pub fn copy_text(text: &str) -> Result<(), PlatformError> {
     copy_bytes("text/plain;charset=utf-8", text.as_bytes())
 }
 
+/// Read PNG image bytes from the Wayland clipboard (`wl-paste --type image/png`).
+/// Respects `VEIL_CLIPBOARD_MOCK=<file>` for deterministic tests.
+pub fn read_png() -> Result<Vec<u8>, PlatformError> {
+    if let Some(mock_path) = std::env::var_os("VEIL_CLIPBOARD_MOCK").filter(|s| !s.is_empty()) {
+        return fs::read(&mock_path)
+            .map_err(|e| PlatformError::Clipboard(format!("mock read failed: {e}")));
+    }
+    let output = Command::new("wl-paste")
+        .arg("--no-newline")
+        .arg("--type")
+        .arg("image/png")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| PlatformError::Clipboard(format!("failed to spawn wl-paste: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(PlatformError::Clipboard(format!(
+            "clipboard has no PNG image ({})",
+            stderr.trim()
+        )));
+    }
+    if output.stdout.is_empty() {
+        return Err(PlatformError::Clipboard("clipboard PNG is empty".into()));
+    }
+    Ok(output.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

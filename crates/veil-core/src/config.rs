@@ -92,6 +92,66 @@ impl RedactMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportScale {
+    /// Export at native physical resolution (1:1 pixels).
+    #[default]
+    Native,
+    /// Downscale HiDPI captures (`scale > 1.0`) to 1x logical dimensions.
+    Logical1x,
+    /// Export at 50% width/height.
+    Half,
+}
+
+impl ExportScale {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Logical1x => "@1x",
+            Self::Half => "50%",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Native => Self::Logical1x,
+            Self::Logical1x => Self::Half,
+            Self::Half => Self::Native,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    None,
+    #[default]
+    System,
+    Mic,
+    Both,
+}
+
+impl AudioMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Mute",
+            Self::System => "System",
+            Self::Mic => "Mic",
+            Self::Both => "Sys+Mic",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::System,
+            Self::System => Self::Mic,
+            Self::Mic => Self::Both,
+            Self::Both => Self::None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -99,6 +159,7 @@ pub struct GeneralConfig {
     pub filename_template: String,
     pub format: ImageFormat,
     pub jpeg_quality: u8,
+    pub export_scale: ExportScale,
     pub copy_after_save: bool,
     pub show_toast: bool,
     /// `false` (default): 1st Esc clears active tool/selection, 2nd Esc closes.
@@ -113,6 +174,7 @@ impl Default for GeneralConfig {
             filename_template: "%Y-%m-%d_%H-%M-%S".into(),
             format: ImageFormat::Png,
             jpeg_quality: 92,
+            export_scale: ExportScale::Native,
             copy_after_save: true,
             show_toast: true,
             escape_always_cancels: false,
@@ -219,12 +281,52 @@ impl Default for UploadConfig {
     }
 }
 
+/// Video & GIF screen recording configuration (`wf-recorder` + `ffmpeg`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordConfig {
+    pub save_dir: String,
+    pub fps: u32,
+    pub gif_fps: u32,
+    pub audio: AudioMode,
+}
+
+impl Default for RecordConfig {
+    fn default() -> Self {
+        Self {
+            save_dir: "~/Videos/Recordings".into(),
+            fps: 60,
+            gif_fps: 15,
+            audio: AudioMode::System,
+        }
+    }
+}
+
+/// Optional quick integration with Syl (`syl ask` / `syl toggle-overlay`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SylConfig {
+    pub enabled: bool,
+    pub prompt: String,
+}
+
+impl Default for SylConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prompt: "Analyze this screenshot concisely:".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub general: GeneralConfig,
     pub capture: CaptureConfig,
     pub appearance: AppearanceConfig,
+    pub record: RecordConfig,
+    pub syl: SylConfig,
     pub ocr: OcrConfig,
     pub upload: UploadConfig,
 }
@@ -248,6 +350,8 @@ impl Config {
         self.appearance.pixelate_block_px = self.appearance.pixelate_block_px.clamp(4, 64);
         self.appearance.blur_radius = self.appearance.blur_radius.clamp(2, 48);
         self.appearance.clean_frame_padding = self.appearance.clean_frame_padding.clamp(8, 128);
+        self.record.fps = self.record.fps.clamp(10, 120);
+        self.record.gif_fps = self.record.gif_fps.clamp(5, 30);
     }
 
     /// Resolve the default output path for a screenshot saved at `now`.
@@ -255,6 +359,13 @@ impl Config {
         let dir = expand_tilde(&self.general.save_dir, home);
         let stem = now.format(&self.general.filename_template).to_string();
         let ext = self.general.format.extension();
+        dir.join(format!("{stem}.{ext}"))
+    }
+
+    /// Resolve the default output path for a video/GIF recording saved at `now`.
+    pub fn next_record_path(&self, home: Option<&Path>, now: DateTime<Local>, ext: &str) -> PathBuf {
+        let dir = expand_tilde(&self.record.save_dir, home);
+        let stem = now.format(&self.general.filename_template).to_string();
         dir.join(format!("{stem}.{ext}"))
     }
 }

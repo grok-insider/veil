@@ -30,6 +30,7 @@ pub enum CaptureTarget {
     Region,
     Screen,
     Window,
+    Last,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,12 +41,29 @@ pub struct CaptureRequest {
     pub stdout: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordRequest {
+    /// `"video"` or `"gif"`.
+    pub kind: String,
+    /// `"none"`, `"system"`, `"mic"`, or `"both"`.
+    pub audio: Option<String>,
+    pub fps: Option<u32>,
+    pub output_path: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
     Capture(CaptureRequest),
     Pin { path: PathBuf },
+    PinClipboard,
+    CloseAllPins,
+    RestorePins,
+    Edit { path: Option<PathBuf> },
+    Record(RecordRequest),
+    StopRecord,
+    ScrollCapture { output_path: Option<PathBuf> },
     Settings,
     Status,
     Shutdown,

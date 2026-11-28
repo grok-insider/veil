@@ -2,6 +2,7 @@ mod daemon;
 mod fixture;
 mod overlay;
 mod pin;
+mod record_hud;
 mod settings;
 mod startup;
 mod theme;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use rune::{App, AppSpec};
 use veil_core::Config;
-use veil_ipc::{CaptureRequest, CaptureTarget, Request, Response};
+use veil_ipc::{CaptureRequest, CaptureTarget, RecordRequest, Request, Response};
 
 pub const APP_ID: &str = "dev.fabrials.veil";
 
@@ -33,14 +34,17 @@ struct Cli {
 enum Command {
     /// Run resident daemon (tray + IPC socket + 0-VRAM hidden Rune overlays).
     Daemon,
-    /// Capture screen, window, or interactive region.
+    /// Capture screen, window, last region, or interactive region.
     Capture {
         /// Capture the focused monitor immediately.
-        #[arg(long, conflicts_with = "window")]
+        #[arg(long, conflicts_with_all = ["window", "last"])]
         screen: bool,
         /// Capture the active window immediately (Hyprland IPC).
-        #[arg(long, conflicts_with = "screen")]
+        #[arg(long, conflicts_with_all = ["screen", "last"])]
         window: bool,
+        /// Repeat the last captured region immediately without opening the overlay.
+        #[arg(long, conflicts_with_all = ["screen", "window"])]
+        last: bool,
         /// Delay in seconds before freezing the screen.
         #[arg(long, default_value_t = 0)]
         delay: u64,
@@ -51,10 +55,48 @@ enum Command {
         #[arg(long)]
         oneshot: bool,
     },
-    /// Open an image from disk or stdin (`-`) as a floating pin overlay.
+    /// Open an image from disk, stdin (`-`), or clipboard (`--clipboard`) as a floating pin.
     Pin {
         /// Path to PNG/WebP/JPEG file, or `-` for stdin.
-        path: PathBuf,
+        path: Option<PathBuf>,
+        /// Pin the current PNG image from the Wayland clipboard (Snipaste F3-style).
+        #[arg(long)]
+        clipboard: bool,
+        /// Close all active floating pins.
+        #[arg(long)]
+        close_all: bool,
+        /// Restore interaction on click-through (ghost) pins.
+        #[arg(long)]
+        restore: bool,
+    },
+    /// Open a clipboard image (or file) directly in Veil's in-place annotator.
+    Edit {
+        /// Optional image path; defaults to the current Wayland clipboard PNG.
+        path: Option<PathBuf>,
+    },
+    /// Start or stop MP4 video / animated GIF screen recording (with PipeWire audio).
+    Record {
+        /// Record animated GIF instead of MP4 video.
+        #[arg(long)]
+        gif: bool,
+        /// Audio source: none, system, mic, or both (defaults to config).
+        #[arg(long)]
+        audio: Option<String>,
+        /// Override capture framerate.
+        #[arg(long)]
+        fps: Option<u32>,
+        /// Output file path.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Stop an active recording.
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Start a live vertical scrolling screenshot capture on the focused monitor.
+    Scroll {
+        /// Optional output file path (defaults to copying stitched PNG to clipboard).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Open the Veil settings window.
     Settings,
@@ -158,6 +200,7 @@ fn main() {
     let result = match cli.command.unwrap_or(Command::Capture {
         screen: false,
         window: false,
+        last: false,
         delay: 0,
         output: None,
         oneshot: false,
@@ -185,22 +228,108 @@ fn main() {
                 Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
             }
         }
-        Command::Pin { path } => {
-            if path.as_os_str() != "-" {
-                let sock = veil_ipc::socket_path();
-                let abs = fs::canonicalize(&path).unwrap_or(path.clone());
-                match veil_ipc::send(&sock, &Request::Pin { path: abs }, Duration::from_secs(2)) {
+        Command::Pin {
+            path,
+            clipboard,
+            close_all,
+            restore,
+        } => {
+            let sock = veil_ipc::socket_path();
+            if close_all {
+                match veil_ipc::send(&sock, &Request::CloseAllPins, Duration::from_secs(1)) {
+                    Ok(Response::Accepted) => Ok(()),
+                    Ok(Response::Error { message }) => Err(message),
+                    Ok(_) => Ok(()),
+                    Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
+                }
+            } else if restore {
+                match veil_ipc::send(&sock, &Request::RestorePins, Duration::from_secs(1)) {
+                    Ok(Response::Accepted) => Ok(()),
+                    Ok(Response::Error { message }) => Err(message),
+                    Ok(_) => Ok(()),
+                    Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
+                }
+            } else if let Some(path) = path.filter(|_| !clipboard) {
+                if path.as_os_str() != "-" {
+                    let abs = fs::canonicalize(&path).unwrap_or(path.clone());
+                    match veil_ipc::send(&sock, &Request::Pin { path: abs }, Duration::from_secs(2))
+                    {
+                        Ok(Response::Accepted) => Ok(()),
+                        Ok(Response::Error { message }) => Err(message),
+                        Ok(_) => Ok(()),
+                        Err(_) => {
+                            prepare_ui();
+                            daemon::run_standalone_pin(&path)
+                        }
+                    }
+                } else {
+                    prepare_ui();
+                    daemon::run_standalone_pin(&path)
+                }
+            } else {
+                match veil_ipc::send(&sock, &Request::PinClipboard, Duration::from_secs(2)) {
                     Ok(Response::Accepted) => Ok(()),
                     Ok(Response::Error { message }) => Err(message),
                     Ok(_) => Ok(()),
                     Err(_) => {
                         prepare_ui();
-                        daemon::run_standalone_pin(&path)
+                        daemon::load_clipboard_frame().and_then(daemon::run_standalone_pin_frame)
                     }
                 }
+            }
+        }
+        Command::Edit { path } => {
+            let sock = veil_ipc::socket_path();
+            let abs = path.map(|p| fs::canonicalize(&p).unwrap_or(p));
+            match veil_ipc::send(&sock, &Request::Edit { path: abs }, Duration::from_secs(2)) {
+                Ok(Response::Accepted) => Ok(()),
+                Ok(Response::Error { message }) => Err(message),
+                Ok(_) => Ok(()),
+                Err(err) => Err(format!(
+                    "veil daemon required for `veil edit` (start `veil daemon`): {err}"
+                )),
+            }
+        }
+        Command::Record {
+            gif,
+            audio,
+            fps,
+            output,
+            stop,
+        } => {
+            let sock = veil_ipc::socket_path();
+            let req = if stop {
+                Request::StopRecord
             } else {
-                prepare_ui();
-                daemon::run_standalone_pin(&path)
+                Request::Record(RecordRequest {
+                    kind: if gif { "gif".into() } else { "video".into() },
+                    audio,
+                    fps,
+                    output_path: output,
+                })
+            };
+            match veil_ipc::send(&sock, &req, Duration::from_secs(2)) {
+                Ok(Response::Accepted) => Ok(()),
+                Ok(Response::Error { message }) => Err(message),
+                Ok(_) => Ok(()),
+                Err(err) => Err(format!(
+                    "veil daemon required for `veil record` (start `veil daemon`): {err}"
+                )),
+            }
+        }
+        Command::Scroll { output } => {
+            let sock = veil_ipc::socket_path();
+            match veil_ipc::send(
+                &sock,
+                &Request::ScrollCapture { output_path: output },
+                Duration::from_secs(2),
+            ) {
+                Ok(Response::Accepted) => Ok(()),
+                Ok(Response::Error { message }) => Err(message),
+                Ok(_) => Ok(()),
+                Err(err) => Err(format!(
+                    "veil daemon required for `veil scroll` (start `veil daemon`): {err}"
+                )),
             }
         }
         Command::Settings => {
@@ -218,6 +347,7 @@ fn main() {
         Command::Capture {
             screen,
             window,
+            last,
             delay,
             output,
             oneshot,
@@ -226,6 +356,8 @@ fn main() {
                 CaptureTarget::Screen
             } else if window {
                 CaptureTarget::Window
+            } else if last {
+                CaptureTarget::Last
             } else {
                 CaptureTarget::Region
             };

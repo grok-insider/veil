@@ -277,3 +277,53 @@ stroke_icon!(
     "veil-check",
     r#"<path d="M20 6 9 17l-5-5"/>"#
 );
+stroke_icon!(
+    ICON_SPOTLIGHT,
+    "veil-spotlight",
+    r#"<circle cx="12" cy="12" r="5"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="M4.93 4.93l1.41 1.41"/><path d="M17.66 17.66l1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/>"#
+);
+stroke_icon!(
+    ICON_ERASE,
+    "veil-erase",
+    r#"<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>"#
+);
+stroke_icon!(
+    ICON_MULTI,
+    "veil-multi",
+    r#"<rect x="3" y="3" width="11" height="11" rx="1.5"/><path d="M10 14v5a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-5"/>"#
+);
+stroke_icon!(
+    ICON_QR,
+    "veil-qr",
+    r#"<rect x="3" y="3" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/><path d="M15 15h2v2h-2z"/><path d="M19 19h2v2h-2z"/><path d="M19 15h2"/><path d="M15 21h2"/>"#
+);
+stroke_icon!(
+    ICON_VIDEO,
+    "veil-video",
+    r#"<rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3"/>"#
+);
+stroke_icon!(
+    ICON_SCROLL,
+    "veil-scroll",
+    r#"<path d="M12 3v18"/><path d="m8 7 4-4 4 4"/><path d="m8 17 4 4 4-4"/>"#
+);
+stroke_icon!(
+    ICON_SYL,
+    "veil-syl",
+    r#"<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8Z"/>"#
+);
+stroke_icon!(
+    ICON_ROTATE,
+    "veil-rotate",
+    r#"<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>"#
+);
+stroke_icon!(
+    ICON_GHOST,
+    "veil-ghost",
+    r#"<path d="M9 10h.01"/><path d="M15 10h.01"/><path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z"/>"#
+);
+stroke_icon!(
+    ICON_STOP,
+    "veil-stop",
+    r#"<rect x="6" y="6" width="12" height="12" rx="2"/>"#
+);

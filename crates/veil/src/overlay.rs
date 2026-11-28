@@ -18,13 +18,14 @@ use rune::{
     Tx, WheelEvent, canvas, col, el, icon, row, spacer, text, text_input,
 };
 use veil_core::geometry::{
-    Handle, Pt, RectF, arrow_geometry, place_dimension_badge, place_loupe, place_toolbar,
-    scale_annotation_to_physical, simplify_and_smooth,
+    Handle, Pt, RectF, arrow_geometry, compute_veil_quads, place_dimension_badge, place_loupe,
+    place_toolbar, scale_annotation_to_physical, simplify_and_smooth,
 };
 use veil_core::pixel::build_loupe_rgba_into;
 use veil_core::{
-    Annotation, CaptureFrame, Config, MonitorGeometry, PALETTE_6, RedactMode, STROKE_PRESETS,
-    SelectionPhase, SelectionSession, SessionAction, Tool, WindowCandidate,
+    Annotation, AspectPreset, CaptureFrame, Config, ExportScale, MonitorGeometry, PALETTE_6,
+    PhysicalRect, PixelRuler, RecordKind, RedactMode, STROKE_PRESETS, SelectionPhase,
+    SelectionSession, SessionAction, Tool, WindowCandidate,
 };
 
 use crate::theme::{self, Palette};
@@ -39,7 +40,7 @@ const LOUPE_W: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0;
 const LOUPE_H: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0 + 44.0;
 
 /// Two-row contextual annotation + action toolbar dimensions for edge-flip placement.
-const BAR_W: f32 = 528.0;
+const BAR_W: f32 = 640.0;
 const BAR_H: f32 = 76.0;
 const BADGE_W: f32 = 112.0;
 const BADGE_H: f32 = 24.0;
@@ -54,11 +55,13 @@ pub struct OverlayState {
     loupe_spare: Vec<u8>,
     last_loupe_px: Option<(u32, u32)>,
     rendered_redact_rev: u64,
+    pub last_region_hint: Option<PhysicalRect>,
     pub text_edit: TextEdit,
     pub veil_opacity: f32,
     pub loupe_enabled: bool,
     pub ocr_enabled: bool,
     pub upload_enabled: bool,
+    pub syl_enabled: bool,
     pub dark: Option<bool>,
     pub on_action: Option<ActionCallback>,
     /// Last action emitted (observed by headless `Runtime` tests).
@@ -74,11 +77,13 @@ impl Default for OverlayState {
             loupe_spare: Vec::new(),
             last_loupe_px: None,
             rendered_redact_rev: 0,
+            last_region_hint: None,
             text_edit: TextEdit::new(""),
             veil_opacity: 0.48,
             loupe_enabled: true,
             ocr_enabled: false,
             upload_enabled: false,
+            syl_enabled: true,
             dark: None,
             on_action: None,
             last_action: None,
@@ -115,6 +120,7 @@ impl OverlayState {
         self.loupe_enabled = config.capture.loupe_enabled;
         self.ocr_enabled = config.ocr.enabled;
         self.upload_enabled = config.upload.enabled;
+        self.syl_enabled = config.syl.enabled;
         self.dark = match config.appearance.theme {
             veil_core::ThemeMode::System => None,
             veil_core::ThemeMode::Dark => Some(true),
@@ -134,12 +140,23 @@ impl OverlayState {
         self.session = None;
         self.last_loupe_px = None;
         self.rendered_redact_rev = 0;
+        self.last_region_hint = None;
         self.text_edit = TextEdit::new("");
         self.on_action = None;
         self.screen_pixels = Pixels::new();
         self.loupe_pixels = Pixels::new();
         self.loupe_spare.clear();
         self.loupe_spare.shrink_to_fit();
+    }
+
+    /// Scan the active crop for a QR code (`< 3 ms`) so a quick-copy `QR` pill appears when present.
+    pub fn scan_qr_in_crop(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.detected_qr = session
+            .physical_crop()
+            .and_then(|phys| veil_export::detect_qr_in_crop(&session.frame, phys));
     }
 
     pub fn refresh_loupe(&mut self) {
@@ -174,8 +191,8 @@ impl OverlayState {
         self.last_loupe_px = Some((px, py));
     }
 
-    /// Synchronize live `screen_pixels` with committed `Redact` annotations using
-    /// the exact same CPU redaction routine as `veil-export` (1:1 parity).
+    /// Synchronize live `screen_pixels` with committed pixel-modifying annotations
+    /// (`Redact`, `SmartErase`, `Spotlight`) using the exact same CPU routines as `veil-export`.
     pub fn sync_redacts(&mut self) {
         let Some(session) = &self.session else {
             return;
@@ -183,11 +200,8 @@ impl OverlayState {
         if self.rendered_redact_rev == session.redact_revision {
             return;
         }
-        let has_redact = session
-            .annotations
-            .iter()
-            .any(|a| matches!(a, Annotation::Redact { .. }));
-        if !has_redact {
+        let has_px_ann = session.annotations.iter().any(Annotation::affects_pixels);
+        if !has_px_ann {
             self.screen_pixels.set(
                 session.frame.width,
                 session.frame.height,
@@ -195,13 +209,26 @@ impl OverlayState {
             );
         } else {
             let mut working = (*session.frame).clone();
+            let mut spotlights: Vec<RectF> = Vec::new();
             for ann in &session.annotations {
-                if let Annotation::Redact { .. } = ann
-                    && let Annotation::Redact { rect, kind } =
-                        scale_annotation_to_physical(ann, &session.monitor)
-                {
-                    veil_export::apply_redact(&mut working, rect, kind);
+                if !ann.affects_pixels() {
+                    continue;
                 }
+                match scale_annotation_to_physical(ann, &session.monitor) {
+                    Annotation::Redact { rect, kind } => {
+                        veil_export::apply_redact(&mut working, rect, kind);
+                    }
+                    Annotation::SmartErase { rect } => {
+                        veil_export::apply_smart_erase(&mut working, rect);
+                    }
+                    Annotation::Spotlight { rect } => {
+                        spotlights.push(rect);
+                    }
+                    _ => {}
+                }
+            }
+            if !spotlights.is_empty() {
+                veil_export::apply_spotlights(&mut working, &spotlights);
             }
             self.screen_pixels
                 .set(working.width, working.height, working.rgba);
@@ -378,7 +405,10 @@ fn push_annotation_shape(mut shape: Shape, ann: &Annotation, crop: RectF) -> Sha
             }
             shape = shape.fill(pts, c);
         }
-        Annotation::Redact { .. } | Annotation::Text { .. } => {}
+        Annotation::Redact { .. }
+        | Annotation::Text { .. }
+        | Annotation::Spotlight { .. }
+        | Annotation::SmartErase { .. } => {}
     }
     shape
 }
@@ -427,7 +457,16 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                         }
                     }
                     Phase::Move => session.on_drag_move(pt),
-                    Phase::Up => session.on_drag_up(pt, d.cancelled()),
+                    Phase::Up => {
+                        let was_selecting = matches!(
+                            session.phase,
+                            SelectionPhase::DraggingNew { .. } | SelectionPhase::Adjusting { .. }
+                        );
+                        session.on_drag_up(pt, d.cancelled());
+                        if was_selecting && !d.cancelled() {
+                            s.scan_qr_in_crop();
+                        }
+                    }
                 }
             }
             s.sync_redacts();
@@ -437,10 +476,13 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             let Some(session) = &mut s.session else {
                 return false;
             };
-            if session.crop.is_none() {
-                return false;
-            }
             tx.instant();
+            if session.crop.is_none() {
+                // Idle hierarchy wheel: step between window -> visual boxes -> display.
+                let delta = if ev.dy < 0.0 { 1 } else { -1 };
+                session.step_snap_level(delta);
+                return true;
+            }
             let delta = if ev.dy < 0.0 { 0.5 } else { -0.5 };
             session.adjust_stroke_width(delta);
             true
@@ -467,11 +509,12 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 .pixels_fit(&state.screen_pixels, SurfaceFit::Fill),
         );
 
-    // Veil layer: 4 exterior quads around `crop` so pixels inside crop are 100% untouched.
+    // Veil layer: exact Y-band exterior quads around 1..N selected regions.
+    let all_crops = session.all_crops();
     if let Some(crop) = session.crop.filter(|c| !c.is_empty()) {
-        root = add_veil_cutout(root, crop, vw, vh, veil);
+        root = add_veil_cutout_multi(root, &all_crops, vw, vh, veil);
         root = add_annotation_layer(root, crop, session, &state.text_edit, p);
-        root = add_crop_chrome(root, crop, session, p);
+        root = add_crop_chrome(root, crop, &all_crops, session, p);
         if matches!(
             session.phase,
             SelectionPhase::Selected
@@ -485,6 +528,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 session,
                 state.ocr_enabled,
                 state.upload_enabled,
+                state.syl_enabled,
                 p,
             ));
         }
@@ -494,40 +538,37 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .fill(veil),
         );
-        // Hover window snap highlight (Phase 2).
-        if let Some(win) = session.hovered_window() {
-            let wr = win.rect.clamped(vw, vh);
-            if !wr.is_empty() {
-                root = root.child(
-                    el().key("window-snap-box")
-                        .pin(Some(wr.x), Some(wr.y), None, None)
-                        .size(wr.w, wr.h)
-                        .border(1.5, p.stormlight)
-                        .border_dash(6.0, 4.0),
-                );
-                let label = if win.title.is_empty() {
-                    win.class.clone()
-                } else {
-                    let short_title: String = win.title.chars().take(34).collect();
-                    format!("{} · {}", win.class, short_title)
-                };
-                let badge_pos = place_dimension_badge(wr, 220.0, BADGE_H, vw, vh);
-                root = root.child(floating_shadow(
-                    row()
-                        .key("window-snap-pill")
-                        .pin(Some(badge_pos.x), Some(badge_pos.y), None, None)
-                        .h(BADGE_H)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(theme::RADIUS_CONTROL)
-                        .fill(p.surface)
-                        .border(1.0, p.stormlight)
-                        .child(text(label).font(theme::MONO_READOUT).color(p.ink))
-                        .child(keycap("Click", p)),
-                    p,
-                ));
-            }
+        // Hover window / visual-box snap highlight (wheel steps hierarchy).
+        if let Some((wr, label)) = session.hovered_snap()
+            && !wr.is_empty()
+        {
+            root = root.child(
+                el().key("window-snap-box")
+                    .pin(Some(wr.x), Some(wr.y), None, None)
+                    .size(wr.w, wr.h)
+                    .border(1.5, p.stormlight)
+                    .border_dash(6.0, 4.0),
+            );
+            let badge_pos = place_dimension_badge(wr, 240.0, BADGE_H, vw, vh);
+            root = root.child(floating_shadow(
+                row()
+                    .key("window-snap-pill")
+                    .pin(Some(badge_pos.x), Some(badge_pos.y), None, None)
+                    .h(BADGE_H)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(theme::RADIUS_CONTROL)
+                    .fill(p.surface)
+                    .border(1.0, p.stormlight)
+                    .child(text(label).font(theme::MONO_READOUT).color(p.ink))
+                    .child(keycap("Click", p)),
+                p,
+            ));
+        }
+        // Auto 4-way pixel ruler (hold Alt or press U in Idle).
+        if let Some(ruler) = session.active_pixel_ruler() {
+            root = add_pixel_ruler(root, ruler, &session.monitor, p);
         }
     }
 
@@ -574,8 +615,12 @@ fn add_annotation_layer(
         );
     }
 
-    // Live redact draft dashed box while dragging a Redact rectangle.
-    if let Some(Annotation::Redact { rect, .. }) = &session.draft
+    // Live draft dashed box while dragging Redact, Spotlight, or SmartErase.
+    if let Some(
+        Annotation::Redact { rect, .. }
+        | Annotation::Spotlight { rect }
+        | Annotation::SmartErase { rect },
+    ) = &session.draft
         && !rect.is_empty()
     {
         root = root.child(
@@ -657,7 +702,11 @@ fn add_annotation_layer(
                 }
                 root = root.child(label);
             }
-            Annotation::Redact { rect, .. } if selected => {
+            Annotation::Redact { rect, .. }
+            | Annotation::Spotlight { rect }
+            | Annotation::SmartErase { rect }
+                if selected =>
+            {
                 root = root.child(
                     el().key(format!("sel-redact-{idx}"))
                         .pin(Some(rect.x), Some(rect.y), None, None)
@@ -704,50 +753,112 @@ fn add_annotation_layer(
     root
 }
 
-fn add_veil_cutout(mut root: El, crop: RectF, vw: f32, vh: f32, veil: Color) -> El {
-    let top_h = crop.y.max(0.0);
-    let bot_y = crop.bottom().clamp(0.0, vh);
-    let bot_h = (vh - bot_y).max(0.0);
-    let left_w = crop.x.max(0.0);
-    let right_x = crop.right().clamp(0.0, vw);
-    let right_w = (vw - right_x).max(0.0);
-
-    if top_h > 0.0 {
+fn add_veil_cutout_multi(
+    mut root: El,
+    regions: &[RectF],
+    vw: f32,
+    vh: f32,
+    veil: Color,
+) -> El {
+    let quads = compute_veil_quads(regions, vw, vh);
+    for (i, q) in quads.into_iter().enumerate() {
         root = root.child(
-            el().key("veil-top")
-                .pin(Some(0.0), Some(0.0), None, None)
-                .size(vw, top_h)
-                .fill(veil),
-        );
-    }
-    if bot_h > 0.0 {
-        root = root.child(
-            el().key("veil-bottom")
-                .pin(Some(0.0), Some(bot_y), None, None)
-                .size(vw, bot_h)
-                .fill(veil),
-        );
-    }
-    if left_w > 0.0 && crop.h > 0.0 {
-        root = root.child(
-            el().key("veil-left")
-                .pin(Some(0.0), Some(crop.y), None, None)
-                .size(left_w, crop.h)
-                .fill(veil),
-        );
-    }
-    if right_w > 0.0 && crop.h > 0.0 {
-        root = root.child(
-            el().key("veil-right")
-                .pin(Some(right_x), Some(crop.y), None, None)
-                .size(right_w, crop.h)
+            el().key(format!("veil-q-{i}"))
+                .pin(Some(q.x), Some(q.y), None, None)
+                .size(q.w, q.h)
                 .fill(veil),
         );
     }
     root
 }
 
-fn add_crop_chrome(mut root: El, crop: RectF, session: &SelectionSession, p: Palette) -> El {
+fn add_pixel_ruler(
+    mut root: El,
+    ruler: PixelRuler,
+    monitor: &MonitorGeometry,
+    p: Palette,
+) -> El {
+    let (sx, sy) = monitor.scale_xy();
+    let ox = ruler.origin_x as f32 / sx;
+    let oy = ruler.origin_y as f32 / sy;
+    let x0 = ruler.origin_x.saturating_sub(ruler.left) as f32 / sx;
+    let x1 = (ruler.origin_x + ruler.right) as f32 / sx;
+    let y0 = ruler.origin_y.saturating_sub(ruler.up) as f32 / sy;
+    let y1 = (ruler.origin_y + ruler.down) as f32 / sy;
+
+    if x1 > x0 {
+        root = root.child(
+            el().key("ruler-h")
+                .pin(Some(x0), Some(oy), None, None)
+                .size((x1 - x0).max(1.0), 1.5)
+                .fill(p.stormlight),
+        );
+    }
+    if y1 > y0 {
+        root = root.child(
+            el().key("ruler-v")
+                .pin(Some(ox), Some(y0), None, None)
+                .size(1.5, (y1 - y0).max(1.0))
+                .fill(p.stormlight),
+        );
+    }
+    let readout = format!("↔ {}px · ↕ {}px", ruler.span_x(), ruler.span_y());
+    let (vw, vh) = monitor.logical_size();
+    let px = (ox + 14.0).min((vw - 150.0).max(8.0));
+    let py = (oy - 32.0).clamp(8.0, (vh - 30.0).max(8.0));
+    root = root.child(floating_shadow(
+        row()
+            .key("ruler-badge")
+            .pin(Some(px), Some(py), None, None)
+            .h(22.0)
+            .px(8.0)
+            .center()
+            .radius(theme::RADIUS_CONTROL)
+            .fill(p.surface)
+            .border(1.0, p.stormlight)
+            .child(text(readout).font(theme::MONO_READOUT).color(p.stormlight)),
+        p,
+    ));
+    root
+}
+
+fn add_crop_chrome(
+    mut root: El,
+    crop: RectF,
+    all_crops: &[RectF],
+    session: &SelectionSession,
+    p: Palette,
+) -> El {
+    // Secondary regions (multi-region mode) get subtle frames + numbered pills.
+    let multi = all_crops.len() > 1;
+    for (idx, &r) in session.extra_crops.iter().enumerate() {
+        if r.is_empty() {
+            continue;
+        }
+        root = root.child(
+            el().key(format!("extra-crop-{idx}"))
+                .pin(Some(r.x), Some(r.y), None, None)
+                .size(r.w.max(1.0), r.h.max(1.0))
+                .border(1.0, p.stormlight)
+                .border_dash(5.0, 3.0),
+        );
+        root = root.child(
+            row()
+                .key(format!("extra-badge-{idx}"))
+                .pin(Some(r.x + 4.0), Some(r.y + 4.0), None, None)
+                .size(18.0, 18.0)
+                .center()
+                .radius(theme::RADIUS_KEYCAP)
+                .fill(p.surface)
+                .border(1.0, p.stormlight)
+                .child(
+                    text(format!("{}", idx + 1))
+                        .font(theme::KEYCAP)
+                        .color(p.stormlight),
+                ),
+        );
+    }
+
     // Optional Clean Frame outer halo preview indicator when toggled (`K`).
     if session.clean_frame {
         let pad = (session.clean_frame_padding as f32).min(24.0);
@@ -761,13 +872,30 @@ fn add_crop_chrome(mut root: El, crop: RectF, session: &SelectionSession, p: Pal
         );
     }
 
-    // Crisp 1 px Stormlight selection frame.
+    // Crisp 1 px Stormlight selection frame on the active crop.
     root = root.child(
         el().key("crop-frame")
             .pin(Some(crop.x), Some(crop.y), None, None)
             .size(crop.w.max(1.0), crop.h.max(1.0))
             .border(1.0, p.stormlight),
     );
+    if multi {
+        let active_num = session.extra_crops.len() + 1;
+        root = root.child(
+            row()
+                .key("active-region-badge")
+                .pin(Some(crop.x + 4.0), Some(crop.y + 4.0), None, None)
+                .size(18.0, 18.0)
+                .center()
+                .radius(theme::RADIUS_KEYCAP)
+                .fill(p.stormlight)
+                .child(
+                    text(format!("{active_num}"))
+                        .font(theme::KEYCAP)
+                        .color(p.on_stormlight),
+                ),
+        );
+    }
 
     // 8 architectural handles when in Select mode.
     if session.active_tool == Tool::Select
@@ -790,11 +918,24 @@ fn add_crop_chrome(mut root: El, crop: RectF, session: &SelectionSession, p: Pal
         }
     }
 
-    // Tabular mono physical `W x H` dimension badge (+ Clean Frame pill if active).
+    // Tabular mono physical `W x H` dimension badge (+ multi/aspect/scale/clean-frame hints).
     let phys = session.monitor.logical_to_physical(crop);
     let (vw, vh) = session.view_size();
-    let badge_pos = place_dimension_badge(crop, BADGE_W, BADGE_H, vw, vh);
+    let badge_pos = place_dimension_badge(crop, BADGE_W + 40.0, BADGE_H, vw, vh);
     let mut label = format!("{} × {}", phys.width.max(1), phys.height.max(1));
+    if multi {
+        label.push_str(&format!(
+            " · {} regions ({})",
+            all_crops.len(),
+            session.multi_layout.label()
+        ));
+    }
+    if session.aspect_preset != AspectPreset::Free {
+        label.push_str(&format!(" · {}", session.aspect_preset.label()));
+    }
+    if session.export_scale != ExportScale::Native {
+        label.push_str(&format!(" · {}", session.export_scale.label()));
+    }
     if session.clean_frame {
         label.push_str(" · FRAME");
     }
@@ -836,6 +977,8 @@ fn tool_icon(tool: Tool) -> &'static Icon {
         Tool::Redact => &theme::ICON_REDACT,
         Tool::Text => &theme::ICON_TEXT,
         Tool::Step => &theme::ICON_STEP,
+        Tool::Spotlight => &theme::ICON_SPOTLIGHT,
+        Tool::SmartErase => &theme::ICON_ERASE,
     }
 }
 
@@ -952,6 +1095,7 @@ fn action_button(
     btn
 }
 
+#[allow(clippy::too_many_arguments)]
 fn floating_toolbar(
     crop: RectF,
     vw: f32,
@@ -959,13 +1103,16 @@ fn floating_toolbar(
     session: &SelectionSession,
     ocr_enabled: bool,
     upload_enabled: bool,
+    syl_enabled: bool,
     p: Palette,
 ) -> El {
     let extra_w = (if ocr_enabled { 66.0 } else { 0.0 })
-        + (if upload_enabled { 66.0 } else { 0.0 });
+        + (if upload_enabled { 66.0 } else { 0.0 })
+        + (if syl_enabled { 66.0 } else { 0.0 })
+        + (if session.detected_qr.is_some() { 58.0 } else { 0.0 });
     let anchor = place_toolbar(crop, BAR_W + extra_w, BAR_H, vw, vh);
 
-    // Row 1: Select + 7 tools + Redact mode pill + Undo/Redo + Clean Frame
+    // Row 1: Select + 9 tools + Redact/Multi pills + Undo/Redo + Multi + Clean Frame + Scroll + Record
     let mut tools_row = row()
         .key("toolbar-tools")
         .w_full()
@@ -1013,6 +1160,47 @@ fn floating_toolbar(
     tools_row = tools_row
         .child(el().w(1.0).h(18.0).fill(p.separator))
         .child(small_icon_btn(
+            "btn-multi",
+            "Multi-region (M or Shift+drag)",
+            &theme::ICON_MULTI,
+            session.multi_region_mode || session.region_count() > 1,
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                if let Some(sess) = &mut s.session {
+                    sess.toggle_multi_region();
+                }
+            },
+        ));
+
+    if session.region_count() > 1 {
+        let layout_label = session.multi_layout.label();
+        tools_row = tools_row.child(
+            row()
+                .key("btn-multi-layout")
+                .role("button")
+                .h(22.0)
+                .px(6.0)
+                .gap(4.0)
+                .center()
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.well)
+                .border(1.0, p.stormlight)
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|s: &mut OverlayState, tx| {
+                    tx.instant();
+                    if let Some(sess) = &mut s.session {
+                        sess.cycle_multi_layout();
+                    }
+                })
+                .child(text(layout_label).font(theme::MONO_READOUT).color(p.stormlight))
+                .child(keycap("Tab", p)),
+        );
+    }
+
+    tools_row = tools_row
+        .child(small_icon_btn(
             "btn-undo",
             "Undo",
             &theme::ICON_UNDO,
@@ -1044,7 +1232,7 @@ fn floating_toolbar(
         ))
         .child(small_icon_btn(
             "btn-clean-frame",
-            "Clean Frame",
+            "Clean Frame (K)",
             &theme::ICON_FRAME,
             session.clean_frame,
             false,
@@ -1055,9 +1243,66 @@ fn floating_toolbar(
                     sess.toggle_clean_frame();
                 }
             },
-        ));
+        ))
+        .child(small_icon_btn(
+            "btn-scroll",
+            "Scrolling Capture",
+            &theme::ICON_SCROLL,
+            false,
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_scrolling) {
+                    s.emit(action);
+                }
+            },
+        ))
+        .child(small_icon_btn(
+            "btn-rec-video",
+            "Record Video MP4 (Ctrl+R)",
+            &theme::ICON_VIDEO,
+            false,
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                if let Some(action) = s
+                    .session
+                    .as_ref()
+                    .map(|sess| sess.confirm_record(RecordKind::Video))
+                {
+                    s.emit(action);
+                }
+            },
+        ))
+        .child(
+            row()
+                .key("btn-rec-gif")
+                .role("button")
+                .label("Record GIF (Ctrl+G)")
+                .h(22.0)
+                .px(6.0)
+                .center()
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.well)
+                .hover(p.raised)
+                .border(1.0, p.border)
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|s: &mut OverlayState, tx| {
+                    tx.instant();
+                    if let Some(action) = s
+                        .session
+                        .as_ref()
+                        .map(|sess| sess.confirm_record(RecordKind::Gif))
+                    {
+                        s.emit(action);
+                    }
+                })
+                .child(text("GIF").font(theme::KEYCAP).color(p.ink)),
+        );
 
-    // Row 2: 6-color palette + S/M/L stroke presets + final actions
+    // Row 2: 6-color palette + S/M/L stroke presets + QR/Syl/OCR/Upload + Copy/Save/Pin/Cancel
     let mut style_row = row()
         .key("toolbar-actions")
         .w_full()
@@ -1115,8 +1360,26 @@ fn floating_toolbar(
         );
     }
 
+    style_row = style_row.child(spacer());
+
+    if session.detected_qr.is_some() {
+        style_row = style_row.child(action_button(
+            "btn-qr",
+            &theme::ICON_QR,
+            "QR",
+            "Q",
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                if let Some(action) = s.session.as_ref().and_then(SelectionSession::confirm_qr) {
+                    s.emit(action);
+                }
+            },
+        ));
+    }
+
     style_row = style_row
-        .child(spacer())
         .child(action_button(
             "btn-copy",
             &theme::ICON_COPY,
@@ -1162,6 +1425,24 @@ fn floating_toolbar(
                 }
             },
         ));
+
+    if syl_enabled {
+        style_row = style_row.child(action_button(
+            "btn-syl",
+            &theme::ICON_SYL,
+            "Syl",
+            "^I",
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.commit_inline_text();
+                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_ask_syl) {
+                    s.emit(action);
+                }
+            },
+        ));
+    }
 
     if ocr_enabled {
         style_row = style_row.child(action_button(
@@ -1289,6 +1570,7 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     };
     session.shift_held = ev.mods.shift;
+    session.alt_held = ev.mods.alt;
     tx.instant();
 
     // While inline text input is active, only Esc and Enter intercept; typing goes to TextEdit.
@@ -1347,6 +1629,11 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             state.emit(action);
             true
         }
+        Key::Command('i') => {
+            let action = session.confirm_ask_syl();
+            state.emit(action);
+            true
+        }
         Key::Command('z') if ev.mods.shift => {
             let changed = session.redo();
             state.sync_redacts();
@@ -1362,6 +1649,16 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             state.sync_redacts();
             changed
         }
+        Key::Command('r') => {
+            let action = session.confirm_record(RecordKind::Video);
+            state.emit(action);
+            true
+        }
+        Key::Command('g') => {
+            let action = session.confirm_record(RecordKind::Gif);
+            state.emit(action);
+            true
+        }
         Key::Tab => {
             if session.active_tool == Tool::Redact {
                 session.toggle_redact_mode();
@@ -1371,6 +1668,9 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             } else if session.active_tool == Tool::Text {
                 session.toggle_text_bg();
+                true
+            } else if session.region_count() > 1 {
+                session.cycle_multi_layout();
                 true
             } else {
                 false
@@ -1393,6 +1693,39 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "f" | "F" => {
                 session.select_fullscreen();
                 true
+            }
+            "m" | "M" => {
+                session.toggle_multi_region();
+                true
+            }
+            "g" | "G" => {
+                session.cycle_aspect_preset();
+                true
+            }
+            "x" | "X" => {
+                session.cycle_export_scale();
+                true
+            }
+            "u" | "U" => {
+                session.toggle_ruler();
+                true
+            }
+            "l" | "L" => {
+                if let Some(rect) = state.last_region_hint {
+                    session.select_physical_region(rect);
+                    state.scan_qr_in_crop();
+                    true
+                } else {
+                    false
+                }
+            }
+            "q" | "Q" => {
+                if let Some(action) = session.confirm_qr() {
+                    state.emit(action);
+                    true
+                } else {
+                    false
+                }
             }
             "c" | "C" => {
                 if let Some(action) = session.pick_hex_under_cursor() {
@@ -1432,6 +1765,14 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "7" | "n" | "N" => {
                 session.select_tool(Tool::Step);
+                true
+            }
+            "8" | "s" | "S" => {
+                session.select_tool(Tool::Spotlight);
+                true
+            }
+            "9" | "e" | "E" => {
+                session.select_tool(Tool::SmartErase);
                 true
             }
             "k" | "K" => {

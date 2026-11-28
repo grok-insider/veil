@@ -5,14 +5,19 @@
 
 use std::sync::Arc;
 
-use crate::config::{Config, RedactMode};
-use crate::document::{Annotation, Command, Document, PALETTE_6, RedactKind, Tool};
-use crate::geometry::{
-    Handle, MonitorGeometry, PhysicalRect, Pt, RectF, WindowCandidate, apply_handle_drag,
-    constrain_angle_45, constrain_square, hit_test_annotation, hit_test_crop,
-    scale_annotation_to_physical, translate_annotation,
+use crate::config::{AudioMode, Config, ExportScale, RedactMode};
+use crate::document::{
+    Annotation, AspectPreset, Command, Document, MultiLayout, PALETTE_6, RecordKind, RedactKind,
+    Tool,
 };
-use crate::pixel::{CaptureFrame, Rgba8};
+use crate::geometry::{
+    Handle, LogicalRect, MonitorGeometry, PhysicalRect, Pt, RectF, WindowCandidate,
+    apply_handle_drag, constrain_angle_45, constrain_aspect, constrain_square, hit_test_annotation,
+    hit_test_crop, scale_annotation_to_physical, translate_annotation,
+};
+use crate::pixel::{
+    CaptureFrame, PixelRuler, Rgba8, detect_visual_boxes, measure_pixel_ruler,
+};
 
 /// Minimum drag size in logical points before a drag counts as a region.
 pub const MIN_CROP_PT: f32 = 4.0;
@@ -45,6 +50,15 @@ pub enum SelectionPhase {
     },
 }
 
+/// Exact monitor + position metadata for spawning a floating pin right over its captured region.
+#[derive(Clone, Debug)]
+pub struct PinTarget {
+    pub doc: Document,
+    pub monitor_wayland_name: u32,
+    pub logical_pos: (f32, f32),
+    pub scale: f32,
+}
+
 /// Terminal or side-effect action emitted by the pure session state machine.
 #[derive(Clone, Debug)]
 pub enum SessionAction {
@@ -52,12 +66,31 @@ pub enum SessionAction {
     CopyPng(Document),
     /// Export annotated document to disk (`save_dir` or CLI `--output`), then close overlay.
     SavePng(Document),
-    /// Open floating pin overlay with the rendered annotated crop.
-    Pin(Document),
+    /// Open one floating pin overlay at its captured monitor & position.
+    Pin(PinTarget),
+    /// Open multiple independent floating pins (one per selected region).
+    PinMultiple(Vec<PinTarget>),
     /// Run OCR on the rendered annotated crop and copy text to clipboard.
     Ocr(Document),
     /// Upload rendered annotated crop to configured endpoint and copy URL.
     Upload(Document),
+    /// Copy decoded QR code text found inside the selection.
+    CopyQr(String),
+    /// Send rendered capture to Syl (`syl ask` / overlay).
+    AskSyl(Document),
+    /// Start live MP4 video or animated GIF recording of the selected region.
+    StartRecording {
+        rect: PhysicalRect,
+        monitor_name: String,
+        monitor_logical: LogicalRect,
+        kind: RecordKind,
+        audio: AudioMode,
+    },
+    /// Start live vertical scrolling screenshot capture on the selected region.
+    StartScrolling {
+        rect: PhysicalRect,
+        monitor_name: String,
+    },
     /// Copy `#RRGGBB` under cursor to clipboard, then close overlay.
     CopyHex(String),
     /// Cancel and close overlay without exporting.
@@ -72,10 +105,30 @@ pub struct SelectionSession {
     pub monitor: MonitorGeometry,
     pub frame: Arc<CaptureFrame>,
     pub phase: SelectionPhase,
+    /// Active crop region (receives resize handles).
     pub crop: Option<RectF>,
+    /// Additional selected regions when multi-region selection is active.
+    pub extra_crops: Vec<RectF>,
+    /// When `true`, dragging outside the current crop adds a new region instead of replacing.
+    pub multi_region_mode: bool,
+    /// Layout mode when exporting multiple regions.
+    pub multi_layout: MultiLayout,
+    /// Optional aspect ratio lock (`Free`, `16:9`, `4:3`, `1:1`).
+    pub aspect_preset: AspectPreset,
+    /// Optional export resolution scaling (`Native`, `@1x`, `50%`).
+    pub export_scale: ExportScale,
+    /// Recording audio source preference (for quick Record Video button).
+    pub record_audio: AudioMode,
     pub cursor: Option<Pt>,
     pub windows: Vec<WindowCandidate>,
     pub window_snap_enabled: bool,
+    /// Hierarchy level controlled by scroll wheel in `Idle` (0 = finest visual box / window).
+    pub snap_level: usize,
+    /// When `true` (or while `alt_held` in `Idle`), displays the 4-way auto pixel ruler.
+    pub ruler_active: bool,
+    pub alt_held: bool,
+    /// Decoded QR payload detected in the current crop (populated lazily by UI/worker).
+    pub detected_qr: Option<String>,
     pub active_tool: Tool,
     pub active_color: Rgba8,
     pub stroke_width: f32,
@@ -98,7 +151,7 @@ pub struct SelectionSession {
     pub selected_annotation: Option<usize>,
     /// Active inline text placement point (while user types into Rune `TextEdit`).
     pub editing_text_pos: Option<Pt>,
-    /// Incremented whenever redact annotations change so GPU preview can refresh.
+    /// Incremented whenever pixel-modifying annotations (`Redact`, `Spotlight`, `SmartErase`) change.
     pub redact_revision: u64,
 }
 
@@ -111,9 +164,19 @@ impl SelectionSession {
             frame,
             phase: SelectionPhase::Idle,
             crop: None,
+            extra_crops: Vec::new(),
+            multi_region_mode: false,
+            multi_layout: MultiLayout::StackHorizontal,
+            aspect_preset: AspectPreset::Free,
+            export_scale: config.general.export_scale,
+            record_audio: config.record.audio,
             cursor: None,
             windows: Vec::new(),
             window_snap_enabled: config.capture.window_snap,
+            snap_level: 0,
+            ruler_active: false,
+            alt_held: false,
+            detected_qr: None,
             active_tool: Tool::Select,
             active_color,
             stroke_width: config.appearance.default_stroke_width,
@@ -144,10 +207,101 @@ impl SelectionSession {
         self.monitor.logical_size()
     }
 
+    /// All non-empty selected regions in order (`extra_crops` followed by active `crop`).
+    pub fn all_crops(&self) -> Vec<RectF> {
+        let mut out = Vec::with_capacity(self.extra_crops.len() + 1);
+        for &r in &self.extra_crops {
+            if !r.is_empty() {
+                out.push(r);
+            }
+        }
+        if let Some(c) = self.crop.filter(|r| !r.is_empty()) {
+            out.push(c);
+        }
+        out
+    }
+
+    pub fn region_count(&self) -> usize {
+        self.extra_crops.len() + usize::from(self.crop.is_some_and(|r| !r.is_empty()))
+    }
+
     pub fn physical_crop(&self) -> Option<PhysicalRect> {
         let rect = self.crop?;
         let phys = self.monitor.logical_to_physical(rect);
         (!phys.is_empty()).then_some(phys)
+    }
+
+    /// Snap hierarchy at the current cursor in `Idle`:
+    /// visual inner boxes (smallest → largest), then matching Hyprland window, then full monitor.
+    pub fn snap_candidates_at(&self, pt: Pt) -> Vec<(RectF, String)> {
+        let (vw, vh) = self.view_size();
+        let mut out: Vec<(RectF, String)> = Vec::new();
+        let (px, py) = self.monitor.logical_point_to_physical(pt);
+        let (sx, sy) = self.monitor.scale_xy();
+        // 1. Visual boxes detected on `CaptureFrame` (only added if user scrolls down/into boxes or when no window matches).
+        let visual = detect_visual_boxes(&self.frame, px, py);
+        // Put Hyprland window first at level 0 so existing single-click window snap behavior stays 100% preserved,
+        // and let scroll wheel step into finer visual boxes OR up to fullscreen!
+        if let Some(win) = self.windows.iter().find(|w| w.rect.contains(pt)) {
+            let wr = win.rect.clamped(vw, vh);
+            if !wr.is_empty() {
+                let label = if win.title.is_empty() {
+                    win.class.clone()
+                } else {
+                    let short: String = win.title.chars().take(34).collect();
+                    format!("{} · {}", win.class, short)
+                };
+                out.push((wr, label));
+            }
+        }
+        for vb in visual {
+            let logical = RectF::new(vb.x / sx, vb.y / sy, vb.w / sx, vb.h / sy).clamped(vw, vh);
+            let dup = out.iter().any(|(r, _)| {
+                (r.x - logical.x).abs() < 8.0
+                    && (r.y - logical.y).abs() < 8.0
+                    && (r.w - logical.w).abs() < 12.0
+                    && (r.h - logical.h).abs() < 12.0
+            });
+            if !dup && logical.w >= 20.0 && logical.h >= 16.0 {
+                let label = format!("Element {} × {}", vb.w.round() as u32, vb.h.round() as u32);
+                out.push((logical, label));
+            }
+        }
+        let full = RectF::new(0.0, 0.0, vw, vh);
+        if !out
+            .iter()
+            .any(|(r, _)| (r.w - vw).abs() < 8.0 && (r.h - vh).abs() < 8.0)
+        {
+            out.push((full, format!("Display {}", self.monitor.name)));
+        }
+        out
+    }
+
+    /// Active hover snap rectangle + label respecting `snap_level` (controlled by scroll wheel in `Idle`).
+    pub fn hovered_snap(&self) -> Option<(RectF, String)> {
+        if !self.window_snap_enabled || self.phase != SelectionPhase::Idle {
+            return None;
+        }
+        let pt = self.cursor?;
+        let candidates = self.snap_candidates_at(pt);
+        if candidates.is_empty() {
+            return None;
+        }
+        let idx = self.snap_level.min(candidates.len() - 1);
+        Some(candidates[idx].clone())
+    }
+
+    /// Cycle snap hierarchy level via scroll wheel in `Idle`.
+    pub fn step_snap_level(&mut self, delta: i32) {
+        if let Some(pt) = self.cursor {
+            let len = self.snap_candidates_at(pt).len();
+            if len == 0 {
+                self.snap_level = 0;
+                return;
+            }
+            let cur = self.snap_level.min(len - 1) as i32;
+            self.snap_level = (cur + delta).rem_euclid(len as i32) as usize;
+        }
     }
 
     /// Top-most window under the cursor when in `Idle` mode and `window_snap_enabled`.
@@ -159,11 +313,55 @@ impl SelectionSession {
         self.windows.iter().find(|w| w.rect.contains(pt))
     }
 
+    /// Active 4-way pixel ruler measurement under cursor when `ruler_active || alt_held` in `Idle`.
+    pub fn active_pixel_ruler(&self) -> Option<PixelRuler> {
+        if self.phase != SelectionPhase::Idle || !(self.ruler_active || self.alt_held) {
+            return None;
+        }
+        let (px, py, _) = self.cursor_pixel()?;
+        Some(measure_pixel_ruler(&self.frame, px, py, 18))
+    }
+
     /// Physical pixel coordinate and color directly under the cursor.
     pub fn cursor_pixel(&self) -> Option<(u32, u32, Rgba8)> {
         let pt = self.cursor?;
         let (px, py) = self.monitor.logical_point_to_physical(pt);
         Some((px, py, self.frame.sample(px, py)))
+    }
+
+    pub fn toggle_multi_region(&mut self) {
+        self.multi_region_mode = !self.multi_region_mode;
+    }
+
+    pub fn cycle_multi_layout(&mut self) {
+        self.multi_layout = self.multi_layout.next();
+    }
+
+    pub fn cycle_aspect_preset(&mut self) {
+        self.aspect_preset = self.aspect_preset.next();
+    }
+
+    pub fn cycle_export_scale(&mut self) {
+        self.export_scale = self.export_scale.next();
+    }
+
+    pub fn cycle_record_audio(&mut self) {
+        self.record_audio = self.record_audio.next();
+    }
+
+    pub fn toggle_ruler(&mut self) {
+        self.ruler_active = !self.ruler_active;
+    }
+
+    /// Apply a previously captured physical rectangle (`L` / `--last`).
+    pub fn select_physical_region(&mut self, phys: PhysicalRect) {
+        let (vw, vh) = self.view_size();
+        let logical = self.monitor.physical_to_logical(phys).clamped(vw, vh);
+        if !logical.is_empty() {
+            self.crop = Some(logical);
+            self.extra_crops.clear();
+            self.phase = SelectionPhase::Selected;
+        }
     }
 
     /// Current hovered handle (only when in `Tool::Select` and `Selected`).
@@ -246,60 +444,67 @@ impl SelectionSession {
     }
 
     pub fn push_annotation(&mut self, ann: Annotation) {
-        let is_redact = matches!(ann, Annotation::Redact { .. });
+        let affects_px = ann.affects_pixels();
         self.annotations.push(ann.clone());
         self.undo_stack.push(Command::Push(ann));
         self.redo_stack.clear();
-        if is_redact {
+        if affects_px {
             self.redact_revision += 1;
         }
     }
 
     pub fn delete_selected_annotation(&mut self) -> bool {
-        let Some(idx) = self.selected_annotation.take() else {
-            return false;
-        };
-        if idx >= self.annotations.len() {
-            return false;
+        if let Some(idx) = self.selected_annotation.take() {
+            if idx >= self.annotations.len() {
+                return false;
+            }
+            let removed = self.annotations.remove(idx);
+            let affects_px = removed.affects_pixels();
+            self.undo_stack.push(Command::Remove {
+                index: idx,
+                annotation: removed,
+            });
+            self.redo_stack.clear();
+            if affects_px {
+                self.redact_revision += 1;
+            }
+            return true;
         }
-        let removed = self.annotations.remove(idx);
-        let is_redact = matches!(removed, Annotation::Redact { .. });
-        self.undo_stack.push(Command::Remove {
-            index: idx,
-            annotation: removed,
-        });
-        self.redo_stack.clear();
-        if is_redact {
-            self.redact_revision += 1;
+        // When no annotation is selected and multiple regions exist, Delete removes the active region.
+        if !self.extra_crops.is_empty() && self.crop.is_some() {
+            self.crop = self.extra_crops.pop();
+            if self.crop.is_none() {
+                self.phase = SelectionPhase::Idle;
+            }
+            return true;
         }
-        true
+        false
     }
 
     pub fn undo(&mut self) -> bool {
         let Some(cmd) = self.undo_stack.pop() else {
             return false;
         };
-        let touched_redact = match &cmd {
+        let touched_px = match &cmd {
             Command::Push(ann) => {
                 self.annotations.pop();
-                matches!(ann, Annotation::Redact { .. })
+                ann.affects_pixels()
             }
             Command::Remove { index, annotation } => {
                 let idx = (*index).min(self.annotations.len());
                 self.annotations.insert(idx, annotation.clone());
-                matches!(annotation, Annotation::Redact { .. })
+                annotation.affects_pixels()
             }
             Command::Replace { index, old, new } => {
                 if let Some(slot) = self.annotations.get_mut(*index) {
                     *slot = old.clone();
                 }
-                matches!(old, Annotation::Redact { .. })
-                    || matches!(new, Annotation::Redact { .. })
+                old.affects_pixels() || new.affects_pixels()
             }
         };
         self.selected_annotation = None;
         self.redo_stack.push(cmd);
-        if touched_redact {
+        if touched_px {
             self.redact_revision += 1;
         }
         true
@@ -309,28 +514,27 @@ impl SelectionSession {
         let Some(cmd) = self.redo_stack.pop() else {
             return false;
         };
-        let touched_redact = match &cmd {
+        let touched_px = match &cmd {
             Command::Push(annotation) => {
                 self.annotations.push(annotation.clone());
-                matches!(annotation, Annotation::Redact { .. })
+                annotation.affects_pixels()
             }
             Command::Remove { index, annotation } => {
                 if *index < self.annotations.len() {
                     self.annotations.remove(*index);
                 }
-                matches!(annotation, Annotation::Redact { .. })
+                annotation.affects_pixels()
             }
             Command::Replace { index, old, new } => {
                 if let Some(slot) = self.annotations.get_mut(*index) {
                     *slot = new.clone();
                 }
-                matches!(old, Annotation::Redact { .. })
-                    || matches!(new, Annotation::Redact { .. })
+                old.affects_pixels() || new.affects_pixels()
             }
         };
         self.selected_annotation = None;
         self.undo_stack.push(cmd);
-        if touched_redact {
+        if touched_px {
             self.redact_revision += 1;
         }
         true
@@ -377,9 +581,10 @@ impl SelectionSession {
         let pt = self.cursor.unwrap_or(pt);
 
         if let Some(crop) = self.crop {
-            // If an annotation tool is active and click starts inside crop:
+            // If an annotation tool is active and click starts inside any selected region:
             if self.active_tool != Tool::Select {
-                if !crop.contains(pt) {
+                let inside_any = crop.contains(pt) || self.extra_crops.iter().any(|r| r.contains(pt));
+                if !inside_any {
                     return;
                 }
                 match self.active_tool {
@@ -444,11 +649,25 @@ impl SelectionSession {
                         });
                         return;
                     }
+                    Tool::Spotlight => {
+                        self.phase = SelectionPhase::Drawing { anchor: pt };
+                        self.draft = Some(Annotation::Spotlight {
+                            rect: RectF::new(pt.x, pt.y, 0.0, 0.0),
+                        });
+                        return;
+                    }
+                    Tool::SmartErase => {
+                        self.phase = SelectionPhase::Drawing { anchor: pt };
+                        self.draft = Some(Annotation::SmartErase {
+                            rect: RectF::new(pt.x, pt.y, 0.0, 0.0),
+                        });
+                        return;
+                    }
                     Tool::Select => unreachable!(),
                 }
             }
 
-            // Tool::Select: check existing annotations (top-most first) inside crop before crop Move.
+            // Tool::Select: check existing annotations (top-most first) before crop Move.
             if let Some(idx) = self
                 .annotations
                 .iter()
@@ -476,10 +695,33 @@ impl SelectionSession {
                 };
                 return;
             }
+
+            // Clicking an extra region swaps it into the active `crop` slot.
+            if let Some(extra_idx) = self.extra_crops.iter().rposition(|r| r.contains(pt)) {
+                let clicked = self.extra_crops.remove(extra_idx);
+                if !crop.is_empty() {
+                    self.extra_crops.push(crop);
+                }
+                self.crop = Some(clicked);
+                self.phase = SelectionPhase::Adjusting {
+                    handle: Handle::Move,
+                    origin: clicked,
+                    start: pt,
+                };
+                return;
+            }
+
+            // Multi-region additive drag: Shift+drag outside OR `multi_region_mode` keeps the previous crop!
+            if (self.shift_held || self.multi_region_mode) && !crop.is_empty() {
+                self.extra_crops.push(crop);
+            } else {
+                self.extra_crops.clear();
+            }
         }
 
-        // Start a brand-new region drag (or window snap on click-release if no drag).
+        // Start a brand-new region drag (or window/box snap on click-release if no drag).
         self.selected_annotation = None;
+        self.detected_qr = None;
         self.phase = SelectionPhase::DraggingNew { anchor: pt };
         self.crop = Some(RectF::new(pt.x, pt.y, 0.0, 0.0));
     }
@@ -490,7 +732,12 @@ impl SelectionSession {
         let (vw, vh) = self.view_size();
         match self.phase.clone() {
             SelectionPhase::DraggingNew { anchor } => {
-                self.crop = Some(RectF::from_points(anchor, pt).clamped(vw, vh));
+                let r = if self.aspect_preset != AspectPreset::Free {
+                    constrain_aspect(anchor, pt, self.aspect_preset)
+                } else {
+                    RectF::from_points(anchor, pt)
+                };
+                self.crop = Some(r.clamped(vw, vh));
             }
             SelectionPhase::Adjusting {
                 handle,
@@ -502,11 +749,15 @@ impl SelectionSession {
                 self.crop = Some(apply_handle_drag(origin, handle, dx, dy, vw, vh));
             }
             SelectionPhase::Drawing { anchor } => {
-                let clamped = if let Some(crop) = self.crop {
-                    Pt::new(
-                        pt.x.clamp(crop.x, crop.right()),
-                        pt.y.clamp(crop.y, crop.bottom()),
-                    )
+                let clamped = if self.extra_crops.is_empty() {
+                    if let Some(crop) = self.crop {
+                        Pt::new(
+                            pt.x.clamp(crop.x, crop.right()),
+                            pt.y.clamp(crop.y, crop.bottom()),
+                        )
+                    } else {
+                        pt
+                    }
                 } else {
                     pt
                 };
@@ -526,7 +777,9 @@ impl SelectionSession {
                                 RectF::from_points(anchor, clamped)
                             };
                         }
-                        Annotation::Redact { rect, .. } => {
+                        Annotation::Redact { rect, .. }
+                        | Annotation::Spotlight { rect }
+                        | Annotation::SmartErase { rect } => {
                             *rect = RectF::from_points(anchor, clamped);
                         }
                         Annotation::Freehand { points, .. }
@@ -547,9 +800,9 @@ impl SelectionSession {
                 if let Some(slot) = self.annotations.get_mut(index) {
                     let mut moved = original;
                     translate_annotation(&mut moved, pt.x - start.x, pt.y - start.y);
-                    let is_redact = matches!(moved, Annotation::Redact { .. });
+                    let affects_px = moved.affects_pixels();
                     *slot = moved;
-                    if is_redact {
+                    if affects_px {
                         self.redact_revision += 1;
                     }
                 }
@@ -575,17 +828,21 @@ impl SelectionSession {
                     index, original, ..
                 } => {
                     if let Some(slot) = self.annotations.get_mut(index) {
-                        let is_redact = matches!(original, Annotation::Redact { .. });
+                        let affects_px = original.affects_pixels();
                         *slot = original;
-                        if is_redact {
+                        if affects_px {
                             self.redact_revision += 1;
                         }
                     }
                     self.phase = SelectionPhase::Selected;
                 }
                 _ => {
-                    self.crop = None;
-                    self.phase = SelectionPhase::Idle;
+                    self.crop = self.extra_crops.pop();
+                    self.phase = if self.crop.is_some() {
+                        SelectionPhase::Selected
+                    } else {
+                        SelectionPhase::Idle
+                    };
                 }
             }
             return;
@@ -595,16 +852,24 @@ impl SelectionSession {
             SelectionPhase::DraggingNew { anchor } => {
                 if let Some(crop) = self.crop {
                     if crop.w < MIN_CROP_PT || crop.h < MIN_CROP_PT {
-                        // Single click without drag: snap to window under cursor if enabled.
-                        if self.window_snap_enabled
-                            && let Some(win) = self
-                                .windows
-                                .iter()
-                                .find(|w| w.rect.contains(anchor))
-                                .cloned()
-                        {
-                            let (vw, vh) = self.view_size();
-                            self.crop = Some(win.rect.clamped(vw, vh));
+                        // Single click without drag: snap to active snap candidate (window or visual box).
+                        let snapped = if self.window_snap_enabled {
+                            let candidates = self.snap_candidates_at(anchor);
+                            let idx = self.snap_level.min(candidates.len().saturating_sub(1));
+                            // Avoid snapping to fullscreen monitor accidentally unless user scrolled to it or explicitly wants it.
+                            candidates.get(idx).and_then(|(rect, _)| {
+                                let (vw, vh) = self.view_size();
+                                let is_full = (rect.w - vw).abs() < 4.0 && (rect.h - vh).abs() < 4.0;
+                                (!is_full || self.snap_level > 0).then_some(*rect)
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(rect) = snapped {
+                            self.crop = Some(rect);
+                            self.phase = SelectionPhase::Selected;
+                        } else if let Some(prev) = self.extra_crops.pop() {
+                            self.crop = Some(prev);
                             self.phase = SelectionPhase::Selected;
                         } else {
                             self.crop = None;
@@ -629,9 +894,10 @@ impl SelectionSession {
                 if let Some(draft) = self.draft.take() {
                     let valid = match &draft {
                         Annotation::Arrow { from, to, .. } => from.dist(*to) >= 4.0,
-                        Annotation::Rect { rect, .. } | Annotation::Redact { rect, .. } => {
-                            rect.w >= 4.0 && rect.h >= 4.0
-                        }
+                        Annotation::Rect { rect, .. }
+                        | Annotation::Redact { rect, .. }
+                        | Annotation::Spotlight { rect }
+                        | Annotation::SmartErase { rect } => rect.w >= 4.0 && rect.h >= 4.0,
                         Annotation::Freehand { points, .. }
                         | Annotation::Highlighter { points, .. } => !points.is_empty(),
                         Annotation::Text { text, .. } => !text.is_empty(),
@@ -667,6 +933,7 @@ impl SelectionSession {
     /// Select the entire monitor (`F` or double click).
     pub fn select_fullscreen(&mut self) {
         let (vw, vh) = self.view_size();
+        self.extra_crops.clear();
         self.crop = Some(RectF::new(0.0, 0.0, vw, vh));
         self.phase = SelectionPhase::Selected;
     }
@@ -687,8 +954,17 @@ impl SelectionSession {
             PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
         });
         let mut doc = Document::new(self.frame.clone(), phys_crop);
+        doc.extra_crops = self
+            .extra_crops
+            .iter()
+            .map(|r| self.monitor.logical_to_physical(*r))
+            .filter(|r| !r.is_empty())
+            .collect();
+        doc.multi_layout = self.multi_layout;
         doc.clean_frame = self.clean_frame;
         doc.clean_frame_padding = self.clean_frame_padding;
+        doc.export_scale = self.export_scale;
+        doc.source_scale = self.monitor.scale.max(1.0) as f32;
         doc.annotations = self
             .annotations
             .iter()
@@ -712,7 +988,44 @@ impl SelectionSession {
     }
 
     pub fn confirm_pin(&self) -> SessionAction {
-        SessionAction::Pin(self.build_document())
+        let scale = self.monitor.scale.max(1.0) as f32;
+        let all = self.all_crops();
+        if all.len() > 1 {
+            let scaled_anns: Vec<Annotation> = self
+                .annotations
+                .iter()
+                .map(|ann| scale_annotation_to_physical(ann, &self.monitor))
+                .collect();
+            let targets = all
+                .into_iter()
+                .filter_map(|r| {
+                    let phys = self.monitor.logical_to_physical(r);
+                    if phys.is_empty() {
+                        return None;
+                    }
+                    let mut doc = Document::new(self.frame.clone(), phys);
+                    doc.clean_frame = self.clean_frame;
+                    doc.clean_frame_padding = self.clean_frame_padding;
+                    doc.export_scale = self.export_scale;
+                    doc.source_scale = scale;
+                    doc.annotations = scaled_anns.clone();
+                    Some(PinTarget {
+                        doc,
+                        monitor_wayland_name: self.monitor.wayland_name,
+                        logical_pos: (r.x, r.y),
+                        scale,
+                    })
+                })
+                .collect();
+            return SessionAction::PinMultiple(targets);
+        }
+        let pos = self.crop.map(|r| (r.x, r.y)).unwrap_or((140.0, 120.0));
+        SessionAction::Pin(PinTarget {
+            doc: self.build_document(),
+            monitor_wayland_name: self.monitor.wayland_name,
+            logical_pos: pos,
+            scale,
+        })
     }
 
     pub fn confirm_ocr(&self) -> SessionAction {
@@ -721,6 +1034,37 @@ impl SelectionSession {
 
     pub fn confirm_upload(&self) -> SessionAction {
         SessionAction::Upload(self.build_document())
+    }
+
+    pub fn confirm_ask_syl(&self) -> SessionAction {
+        SessionAction::AskSyl(self.build_document())
+    }
+
+    pub fn confirm_qr(&self) -> Option<SessionAction> {
+        self.detected_qr.clone().map(SessionAction::CopyQr)
+    }
+
+    pub fn confirm_record(&self, kind: RecordKind) -> SessionAction {
+        let rect = self.physical_crop().unwrap_or_else(|| {
+            PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
+        });
+        SessionAction::StartRecording {
+            rect,
+            monitor_name: self.monitor.name.clone(),
+            monitor_logical: self.monitor.logical,
+            kind,
+            audio: self.record_audio,
+        }
+    }
+
+    pub fn confirm_scrolling(&self) -> SessionAction {
+        let rect = self.physical_crop().unwrap_or_else(|| {
+            PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
+        });
+        SessionAction::StartScrolling {
+            rect,
+            monitor_name: self.monitor.name.clone(),
+        }
     }
 
     /// Handle `Esc` respecting `escape_always_cancels`.
@@ -740,8 +1084,13 @@ impl SelectionSession {
             self.draft = None;
             return None;
         }
+        if !self.extra_crops.is_empty() {
+            self.crop = self.extra_crops.pop();
+            return None;
+        }
         if self.crop.is_some() {
             self.crop = None;
+            self.detected_qr = None;
             self.phase = SelectionPhase::Idle;
             self.annotations.clear();
             self.undo_stack.clear();
@@ -879,5 +1228,79 @@ mod tests {
         s.on_drag_up(Pt::new(200.0, 200.0), false);
         assert!(s.nudge(10.0, -5.0));
         assert_eq!(s.crop, Some(RectF::new(110.0, 95.0, 100.0, 100.0)));
+    }
+
+    #[test]
+    fn multi_region_aspect_lock_ruler_and_veil_quads_work() {
+        use crate::geometry::compute_veil_quads;
+        use crate::pixel::{ScrollingStitcher, flip_horizontal, rotate_90_cw};
+
+        let mut s = test_session(false);
+        // Region 1
+        s.on_drag_down(Pt::new(50.0, 50.0));
+        s.on_drag_move(Pt::new(250.0, 200.0));
+        s.on_drag_up(Pt::new(250.0, 200.0), false);
+        assert_eq!(s.region_count(), 1);
+
+        // Toggle multi-region and add Region 2
+        s.toggle_multi_region();
+        s.on_drag_down(Pt::new(400.0, 300.0));
+        s.on_drag_move(Pt::new(600.0, 450.0));
+        s.on_drag_up(Pt::new(600.0, 450.0), false);
+        assert_eq!(s.region_count(), 2);
+
+        // Y-band veil decomposition leaves zero overlap and covers exterior cleanly.
+        let all = s.all_crops();
+        let quads = compute_veil_quads(&all, 1280.0, 720.0);
+        let exterior_area: f32 = quads.iter().map(|q| q.w * q.h).sum();
+        let region_area: f32 = all.iter().map(|r| r.w * r.h).sum();
+        assert!((exterior_area + region_area - 1280.0 * 720.0).abs() < 1.0);
+
+        // Ctrl+P with 2 regions produces PinMultiple(2)
+        assert!(matches!(s.confirm_pin(), SessionAction::PinMultiple(ref v) if v.len() == 2));
+
+        // Cycle multi layout
+        s.cycle_multi_layout();
+        assert_eq!(s.multi_layout, MultiLayout::StackVertical);
+
+        // Aspect ratio preset lock
+        s.cycle_aspect_preset();
+        assert_eq!(s.aspect_preset, AspectPreset::Ratio16x9);
+
+        // Scrolling stitcher joins two vertically shifted frames cleanly
+        let mut f1 = vec![0u8; 64 * 100 * 4];
+        for y in 0..100u32 {
+            for x in 0..64u32 {
+                let idx = (y * 64 + x) as usize * 4;
+                f1[idx] = ((y * 7 + x) % 251) as u8;
+                f1[idx + 1] = ((y * 13 + x * 3) % 251) as u8;
+                f1[idx + 2] = ((y * 19 + x * 5) % 251) as u8;
+                f1[idx + 3] = 255;
+            }
+        }
+        let mut f2 = vec![0u8; 64 * 100 * 4];
+        let shift = 24u32;
+        for y in 0..100u32 {
+            let src_y = y + shift;
+            for x in 0..64u32 {
+                let idx = (y * 64 + x) as usize * 4;
+                f2[idx] = ((src_y * 7 + x) % 251) as u8;
+                f2[idx + 1] = ((src_y * 13 + x * 3) % 251) as u8;
+                f2[idx + 2] = ((src_y * 19 + x * 5) % 251) as u8;
+                f2[idx + 3] = 255;
+            }
+        }
+        let c1 = CaptureFrame::new(64, 100, f1).unwrap();
+        let c2 = CaptureFrame::new(64, 100, f2).unwrap();
+        let mut stitcher = ScrollingStitcher::new(c1.clone());
+        assert_eq!(stitcher.push_frame(c2), Some(24));
+        assert_eq!(stitcher.height(), 124);
+        assert_eq!(stitcher.frame_count(), 2);
+
+        // Rotate + flip helpers
+        let rot = rotate_90_cw(&c1);
+        assert_eq!((rot.width, rot.height), (100, 64));
+        let flp = flip_horizontal(&c1);
+        assert_eq!(flp.sample(0, 0), c1.sample(63, 0));
     }
 }

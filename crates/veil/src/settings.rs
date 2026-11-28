@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rune::{
     Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
 };
-use veil_core::{Config, ImageFormat, RedactMode, ThemeMode};
+use veil_core::{AudioMode, Config, ExportScale, ImageFormat, RedactMode, ThemeMode};
 
 use crate::theme::{self, Palette};
 
@@ -442,7 +442,81 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             )),
         SettingsTab::Extras => col()
             .w_full()
-            .gap(10.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text("Recording audio").font(theme::LABEL).color(p.ink_muted))
+                    .child(spacer())
+                    .child(choice_pill(
+                        "rec-aud-none",
+                        AudioMode::None.label(),
+                        state.config.record.audio == AudioMode::None,
+                        p,
+                        |s| s.config.record.audio = AudioMode::None,
+                    ))
+                    .child(choice_pill(
+                        "rec-aud-sys",
+                        AudioMode::System.label(),
+                        state.config.record.audio == AudioMode::System,
+                        p,
+                        |s| s.config.record.audio = AudioMode::System,
+                    ))
+                    .child(choice_pill(
+                        "rec-aud-mic",
+                        AudioMode::Mic.label(),
+                        state.config.record.audio == AudioMode::Mic,
+                        p,
+                        |s| s.config.record.audio = AudioMode::Mic,
+                    ))
+                    .child(choice_pill(
+                        "rec-aud-both",
+                        AudioMode::Both.label(),
+                        state.config.record.audio == AudioMode::Both,
+                        p,
+                        |s| s.config.record.audio = AudioMode::Both,
+                    )),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text("Export scale").font(theme::LABEL).color(p.ink_muted))
+                    .child(spacer())
+                    .child(choice_pill(
+                        "scale-native",
+                        ExportScale::Native.label(),
+                        state.config.general.export_scale == ExportScale::Native,
+                        p,
+                        |s| s.config.general.export_scale = ExportScale::Native,
+                    ))
+                    .child(choice_pill(
+                        "scale-1x",
+                        ExportScale::Logical1x.label(),
+                        state.config.general.export_scale == ExportScale::Logical1x,
+                        p,
+                        |s| s.config.general.export_scale = ExportScale::Logical1x,
+                    ))
+                    .child(choice_pill(
+                        "scale-half",
+                        ExportScale::Half.label(),
+                        state.config.general.export_scale == ExportScale::Half,
+                        p,
+                        |s| s.config.general.export_scale = ExportScale::Half,
+                    )),
+            )
+            .child(checkbox_row(
+                "chk-syl",
+                "Enable Ask Syl shortcut (Ctrl+I)",
+                "Send rendered screenshot directly to `syl ask`",
+                state.config.syl.enabled,
+                p,
+                |s| s.config.syl.enabled = !s.config.syl.enabled,
+            ))
+            .child(el().w_full().h(1.0).fill(p.separator))
             .child(checkbox_row(
                 "chk-ocr",
                 "Enable OCR shortcut (Ctrl+O)",
@@ -473,13 +547,6 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                 &state.upload_endpoint,
                 p,
                 |s| &mut s.upload_endpoint,
-            ))
-            .child(text_field_row(
-                "field-upload-public",
-                "Public base URL",
-                &state.upload_public_base,
-                p,
-                |s| &mut s.upload_public_base,
             )),
     };
 

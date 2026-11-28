@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rune::{
     Cursor, Cx, El, Key, KeyEvent, Phase, Pixels, SurfaceFit, Tx, WheelEvent, el, icon, row, text,
 };
-use veil_core::CaptureFrame;
+use veil_core::{CaptureFrame, flip_horizontal, flip_vertical, rotate_90_cw};
 
 use crate::theme;
 
@@ -24,6 +24,7 @@ pub type PinPlaceCallback = Arc<dyn Fn(f32, f32, f32, f32) + Send + Sync>;
 pub type PinCopyCallback = Arc<dyn Fn(Arc<CaptureFrame>) + Send + Sync>;
 pub type PinCloseCallback = Arc<dyn Fn() + Send + Sync>;
 pub type PinCursorCallback = Arc<dyn Fn() -> Option<(f32, f32)> + Send + Sync>;
+pub type PinClickThroughCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug)]
 struct DragSession {
@@ -46,6 +47,7 @@ pub struct PinState {
     pub y: f32,
     pub zoom: f32,
     pub opacity: f32,
+    pub click_through: bool,
     pub hovered: bool,
     pub dark: Option<bool>,
     drag: Option<DragSession>,
@@ -54,6 +56,7 @@ pub struct PinState {
     pub on_copy: Option<PinCopyCallback>,
     pub on_close: Option<PinCloseCallback>,
     pub on_cursor: Option<PinCursorCallback>,
+    pub on_click_through: Option<PinClickThroughCallback>,
     /// Observed by headless `Runtime` tests.
     pub copied_count: u32,
     pub closed: bool,
@@ -70,6 +73,7 @@ impl Default for PinState {
             y: 120.0,
             zoom: 1.0,
             opacity: 1.0,
+            click_through: false,
             hovered: false,
             dark: None,
             drag: None,
@@ -78,6 +82,7 @@ impl Default for PinState {
             on_copy: None,
             on_close: None,
             on_cursor: None,
+            on_click_through: None,
             copied_count: 0,
             closed: false,
         }
@@ -103,6 +108,7 @@ impl PinState {
         self.y = pos.1;
         self.zoom = 1.0;
         self.opacity = 1.0;
+        self.click_through = false;
         self.hovered = false;
         self.drag = None;
         self.last_sent_placement = None;
@@ -115,17 +121,68 @@ impl PinState {
         self.on_copy = on_copy;
         self.on_close = on_close;
         self.on_cursor = on_cursor;
+        self.on_click_through = None;
+    }
+
+    pub fn set_click_through_callback(&mut self, cb: PinClickThroughCallback) {
+        self.on_click_through = Some(cb);
     }
 
     pub fn clear(&mut self) {
         self.frame = None;
         self.pixels = Pixels::new();
+        self.click_through = false;
         self.drag = None;
         self.last_sent_placement = None;
         self.on_place = None;
         self.on_copy = None;
         self.on_close = None;
         self.on_cursor = None;
+        self.on_click_through = None;
+    }
+
+    pub fn rotate_cw(&mut self) {
+        let Some(frame) = &self.frame else {
+            return;
+        };
+        let rotated = Arc::new(rotate_90_cw(frame));
+        std::mem::swap(&mut self.base_w, &mut self.base_h);
+        let _ = self
+            .pixels
+            .replace(rotated.width, rotated.height, rotated.rgba.clone());
+        self.frame = Some(rotated);
+        self.apply_placement();
+    }
+
+    pub fn flip_h(&mut self) {
+        let Some(frame) = &self.frame else {
+            return;
+        };
+        let flipped = Arc::new(flip_horizontal(frame));
+        let _ = self
+            .pixels
+            .replace(flipped.width, flipped.height, flipped.rgba.clone());
+        self.frame = Some(flipped);
+    }
+
+    pub fn flip_v(&mut self) {
+        let Some(frame) = &self.frame else {
+            return;
+        };
+        let flipped = Arc::new(flip_vertical(frame));
+        let _ = self
+            .pixels
+            .replace(flipped.width, flipped.height, flipped.rgba.clone());
+        self.frame = Some(flipped);
+    }
+
+    pub fn set_click_through(&mut self, enabled: bool) {
+        self.click_through = enabled;
+        self.opacity = if enabled { 0.45 } else { 1.0 };
+        self.hovered = false;
+        if let Some(cb) = &self.on_click_through {
+            cb(enabled);
+        }
     }
 
     pub fn current_size(&self) -> (f32, f32) {
@@ -296,6 +353,38 @@ pub fn view(state: &PinState, cx: &mut Cx<PinState>) -> El {
                 .child(text(hud).font(theme::MONO_READOUT).color(p.ink))
                 .child(
                     row()
+                        .key("pin-rotate")
+                        .role("button")
+                        .label("Rotate 90°")
+                        .size(16.0, 16.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .on_press_tx(|s: &mut PinState, tx| {
+                            tx.instant();
+                            s.rotate_cw();
+                        })
+                        .child(icon(&theme::ICON_ROTATE, 11.0).color(p.ink_muted)),
+                )
+                .child(
+                    row()
+                        .key("pin-ghost")
+                        .role("button")
+                        .label("Click-through ghost mode")
+                        .size(16.0, 16.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .on_press_tx(|s: &mut PinState, tx| {
+                            tx.instant();
+                            s.set_click_through(!s.click_through);
+                        })
+                        .child(icon(&theme::ICON_GHOST, 11.0).color(if state.click_through {
+                            p.stormlight
+                        } else {
+                            p.ink_muted
+                        })),
+                )
+                .child(
+                    row()
                         .key("pin-copy")
                         .role("button")
                         .size(16.0, 16.0)
@@ -329,6 +418,22 @@ pub fn on_key(state: &mut PinState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Command('c') => {
             state.trigger_copy();
+            true
+        }
+        Key::Command('t') => {
+            state.set_click_through(!state.click_through);
+            true
+        }
+        Key::Text(ch) if ch == "r" || ch == "R" => {
+            state.rotate_cw();
+            true
+        }
+        Key::Text(ch) if ch == "h" || ch == "H" => {
+            state.flip_h();
+            true
+        }
+        Key::Text(ch) if ch == "v" || ch == "V" => {
+            state.flip_v();
             true
         }
         Key::Text(ch) if ch == "+" || ch == "=" => {

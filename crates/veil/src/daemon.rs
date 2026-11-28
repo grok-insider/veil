@@ -24,22 +24,37 @@ use rune::{
     OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge,
 };
 use veil_core::{
-    CaptureFrame, Config, Document, PhysicalRect, SessionAction,
+    AudioMode, CaptureFrame, Config, Document, LogicalRect, MonitorGeometry, MonitorTransform,
+    PhysicalRect, PinTarget, RecordKind, ScrollingStitcher, SessionAction,
 };
-use veil_export::{encode_image, render_document_arc, save_atomic};
+use veil_export::{crop_frame, encode_image, render_document_arc, save_atomic};
 use veil_ipc::{CaptureRequest, CaptureTarget, Request, Response};
+use veil_platform::last_region::{self, LastRegion};
 use veil_platform::ocr::{CommandOcr, OcrPort};
+use veil_platform::record::{ActiveRecording, RecordSpec};
 use veil_platform::upload::{CurlUpload, UploadPort};
-use veil_platform::{MonitorCapture, clipboard, hyprland};
+use veil_platform::{MonitorCapture, clipboard, hyprland, syl};
 
 use crate::overlay::{self, OVERLAY_NAMESPACE, OverlayState};
 use crate::pin::{self, PIN_NAMESPACE, PinState};
+use crate::record_hud::{self, HUD_NAMESPACE, HUD_SIZE, HudMode, HudState};
 use crate::settings::{self, SETTINGS_SIZE, SettingsState};
 use crate::theme;
 use crate::toast::{self, TOAST_NAMESPACE, TOAST_SIZE, ToastState};
 
 const MAX_OVERLAY_SLOTS: usize = 4;
-const MAX_PIN_SLOTS: usize = 4;
+const MAX_PIN_SLOTS: usize = 8;
+
+/// Decode raw PNG/JPEG/WebP bytes into a `CaptureFrame`.
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<Arc<CaptureFrame>, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("failed decoding image: {e}"))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    CaptureFrame::new(w, h, img.into_raw())
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
+}
 
 /// Load an image file (or stdin when `path == "-"`) into a `CaptureFrame`.
 pub fn load_image_frame(path: &Path) -> Result<Arc<CaptureFrame>, String> {
@@ -52,13 +67,12 @@ pub fn load_image_frame(path: &Path) -> Result<Arc<CaptureFrame>, String> {
     } else {
         std::fs::read(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?
     };
-    let img = image::load_from_memory(&bytes)
-        .map_err(|e| format!("failed decoding image: {e}"))?
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    CaptureFrame::new(w, h, img.into_raw())
-        .map(Arc::new)
-        .map_err(|e| e.to_string())
+    decode_image_bytes(&bytes)
+}
+
+pub fn load_clipboard_frame() -> Result<Arc<CaptureFrame>, String> {
+    let bytes = clipboard::read_png().map_err(|e| e.to_string())?;
+    decode_image_bytes(&bytes)
 }
 
 pub fn save_config_file(cfg: &Config) -> Result<(), String> {
@@ -67,15 +81,25 @@ pub fn save_config_file(cfg: &Config) -> Result<(), String> {
     save_atomic(&path, rendered.as_bytes()).map_err(|e| e.to_string())
 }
 
+struct ScrollingSession {
+    stitcher: Mutex<ScrollingStitcher>,
+    stop: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    output_path: Option<PathBuf>,
+}
+
 #[derive(Clone)]
 struct DaemonContext {
     overlays: Vec<OverlayHandle<OverlayState>>,
     pins: Vec<OverlayHandle<PinState>>,
     pin_cursor: Arc<AtomicUsize>,
     toast: OverlayHandle<ToastState>,
+    hud: OverlayHandle<HudState>,
     app: AppHandle<SettingsState>,
     config: Arc<Mutex<Config>>,
     busy: Arc<AtomicBool>,
+    recording: Arc<Mutex<Option<ActiveRecording>>>,
+    scrolling: Arc<Mutex<Option<Arc<ScrollingSession>>>>,
 }
 
 impl DaemonContext {
@@ -110,15 +134,29 @@ impl DaemonContext {
     }
 
     fn spawn_pin(&self, frame: Arc<CaptureFrame>) {
+        let slot = self.pin_cursor.load(Ordering::Relaxed) % self.pins.len().max(1);
+        let x = 140.0 + (slot as f32) * 36.0;
+        let y = 120.0 + (slot as f32) * 36.0;
+        self.spawn_pin_at(frame, DisplayTarget::Primary, (x, y), 1.0);
+    }
+
+    fn spawn_pin_at(
+        &self,
+        frame: Arc<CaptureFrame>,
+        display: DisplayTarget,
+        pos: (f32, f32),
+        scale: f32,
+    ) {
         if self.pins.is_empty() {
             return;
         }
         let slot = self.pin_cursor.fetch_add(1, Ordering::Relaxed) % self.pins.len();
         let handle = self.pins[slot].clone();
-        let x = 140.0 + (slot as f32) * 36.0;
-        let y = 120.0 + (slot as f32) * 36.0;
-        let w = (frame.width as f32).clamp(64.0, 1100.0);
-        let h = (frame.height as f32).clamp(64.0, 760.0);
+        let s = scale.max(1.0);
+        let x = pos.0.max(0.0);
+        let y = pos.1.max(0.0);
+        let w = (frame.width as f32 / s).clamp(48.0, 1400.0);
+        let h = (frame.height as f32 / s).clamp(48.0, 900.0);
 
         let h_place = handle.clone();
         let on_place: pin::PinPlaceCallback = Arc::new(move |px, py, pw, ph| {
@@ -128,6 +166,14 @@ impl DaemonContext {
                 width: pw,
                 height: ph,
             }));
+        });
+        let h_input = handle.clone();
+        let on_click_through: pin::PinClickThroughCallback = Arc::new(move |ghost| {
+            h_input.set_input(if ghost {
+                OverlayInput::None
+            } else {
+                OverlayInput::All
+            });
         });
         let ctx_copy = self.clone();
         let on_copy: pin::PinCopyCallback = Arc::new(move |f| {
@@ -150,13 +196,14 @@ impl DaemonContext {
         });
         let h_close = handle.clone();
         let on_close: pin::PinCloseCallback = Arc::new(move || {
+            h_close.set_input(OverlayInput::All);
             h_close.hide();
             h_close.update(|st, _| st.clear());
         });
-
         let on_cursor: pin::PinCursorCallback = Arc::new(hyprland::cursor_pos);
 
-        handle.set_display(DisplayTarget::Primary);
+        handle.set_input(OverlayInput::All);
+        handle.set_display(display);
         handle.set_placement(Some(OverlayPlacement::Rect {
             x,
             y,
@@ -168,15 +215,284 @@ impl DaemonContext {
             st.load(
                 frame,
                 (x, y),
-                1.0,
+                s,
                 Some(on_place),
                 Some(on_copy),
                 Some(on_close),
                 Some(on_cursor),
             );
+            st.set_click_through_callback(on_click_through);
         });
         handle.show();
         handle.request_keys();
+    }
+
+    fn close_all_pins(&self) {
+        for h in &self.pins {
+            h.set_input(OverlayInput::All);
+            h.hide();
+            h.update(|st, tx| {
+                tx.instant();
+                st.clear();
+            });
+        }
+    }
+
+    fn restore_all_pins(&self) {
+        for h in &self.pins {
+            h.set_input(OverlayInput::All);
+            h.update(|st, tx| {
+                if st.click_through {
+                    tx.instant();
+                    st.set_click_through(false);
+                }
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_recording(
+        &self,
+        rect: PhysicalRect,
+        monitor_name: String,
+        monitor_logical: LogicalRect,
+        kind: RecordKind,
+        audio: AudioMode,
+        fps_override: Option<u32>,
+        output_override: Option<PathBuf>,
+    ) -> Result<(), String> {
+        if self.recording.lock().unwrap().is_some() {
+            return Err("recording already active".into());
+        }
+        let cfg = self.config.lock().unwrap().clone();
+        let output_path = output_override.unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            cfg.next_record_path(home.as_deref(), Local::now(), kind.extension())
+        });
+        let spec = RecordSpec {
+            rect,
+            monitor_logical,
+            monitor_name,
+            kind,
+            audio,
+            fps: fps_override.unwrap_or(cfg.record.fps),
+            gif_fps: fps_override.unwrap_or(cfg.record.gif_fps),
+            output_path,
+        };
+        let active = ActiveRecording::start(spec).map_err(|e| e.to_string())?;
+        *self.recording.lock().unwrap() = Some(active);
+
+        let ctx_stop = self.clone();
+        let on_stop: record_hud::HudCallback = Arc::new(move || {
+            ctx_stop.stop_recording();
+        });
+        let rec_arc = self.recording.clone();
+        let on_tick = Arc::new(move || {
+            let guard = rec_arc.lock().unwrap();
+            guard.as_ref().map(|r| HudMode::Recording {
+                kind: r.kind(),
+                audio: r.audio(),
+                elapsed_secs: r.elapsed().as_secs(),
+            })
+        });
+        self.hud.update(move |st, tx| {
+            tx.instant();
+            st.show_recording(kind, audio, on_stop, on_tick);
+            tx.wake_after(Duration::from_millis(250));
+        });
+        self.hud.show();
+        Ok(())
+    }
+
+    fn stop_recording(&self) {
+        let active = self.recording.lock().unwrap().take();
+        self.hud.hide();
+        self.hud.update(|st, tx| {
+            tx.instant();
+            st.clear();
+        });
+        let Some(rec) = active else {
+            return;
+        };
+        let kind = rec.kind();
+        let ctx = self.clone();
+        std::thread::spawn(move || match rec.stop() {
+            Ok(path) => {
+                let uri = format!("file://{}\n", path.display());
+                let _ = clipboard::copy_bytes("text/uri-list", uri.as_bytes());
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                ctx.show_toast(format!("Saved {}", kind.label()), name, None, false);
+            }
+            Err(err) => {
+                ctx.show_toast("Recording failed", err.to_string(), None, true);
+            }
+        });
+    }
+
+    fn start_scrolling(
+        &self,
+        rect: PhysicalRect,
+        monitor_name: String,
+        output_path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        if self.scrolling.lock().unwrap().is_some() {
+            return Err("scrolling capture already active".into());
+        }
+        let cfg = self.config.lock().unwrap().clone();
+        let caps =
+            veil_platform::capture_outputs(cfg.capture.include_cursor, Some(&monitor_name), None)
+                .map_err(|e| e.to_string())?;
+        let first_mon = caps.first().ok_or_else(|| "monitor not found".to_string())?;
+        let first_crop = crop_frame(&first_mon.frame, rect).map_err(|e| e.to_string())?;
+        let w = first_crop.width;
+        let h = first_crop.height;
+
+        let session = Arc::new(ScrollingSession {
+            stitcher: Mutex::new(ScrollingStitcher::new(first_crop)),
+            stop: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            output_path,
+        });
+        *self.scrolling.lock().unwrap() = Some(session.clone());
+
+        let ctx_done = self.clone();
+        let on_done: record_hud::HudCallback = Arc::new(move || {
+            ctx_done.finish_scrolling(false);
+        });
+        let ctx_cancel = self.clone();
+        let on_cancel: record_hud::HudCallback = Arc::new(move || {
+            ctx_cancel.finish_scrolling(true);
+        });
+        let sess_tick = session.clone();
+        let on_tick = Arc::new(move || {
+            if sess_tick.stop.load(Ordering::Relaxed) {
+                return Some(HudMode::Hidden);
+            }
+            let st = sess_tick.stitcher.lock().unwrap();
+            Some(HudMode::Scrolling {
+                width: st.width(),
+                height: st.height(),
+                frames: st.frame_count(),
+            })
+        });
+        self.hud.update(move |st, tx| {
+            tx.instant();
+            st.show_scrolling(w, h, on_done, on_cancel, on_tick);
+            tx.wake_after(Duration::from_millis(250));
+        });
+        self.hud.show();
+        self.hud.request_keys();
+
+        let include_cursor = cfg.capture.include_cursor;
+        std::thread::spawn(move || {
+            while !session.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(350));
+                if session.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(caps) =
+                    veil_platform::capture_outputs(include_cursor, Some(&monitor_name), None)
+                    && let Some(cap) = caps.first()
+                    && let Ok(cropped) = crop_frame(&cap.frame, rect)
+                {
+                    let mut st = session.stitcher.lock().unwrap();
+                    let _ = st.push_frame(cropped);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn finish_scrolling(&self, cancelled: bool) {
+        let Some(session) = self.scrolling.lock().unwrap().take() else {
+            return;
+        };
+        session.cancelled.store(cancelled, Ordering::SeqCst);
+        session.stop.store(true, Ordering::SeqCst);
+        self.hud.hide();
+        self.hud.update(|st, tx| {
+            tx.instant();
+            st.clear();
+        });
+        if cancelled {
+            return;
+        }
+        let ctx = self.clone();
+        std::thread::spawn(move || {
+            let final_frame = {
+                let st = session.stitcher.lock().unwrap();
+                st.clone().finish()
+            };
+            let cfg = ctx.config.lock().unwrap().clone();
+            let doc = Document::new(
+                Arc::new(final_frame),
+                PhysicalRect::new(0, 0, u32::MAX, u32::MAX),
+            );
+            let req = CaptureRequest {
+                output_path: session.output_path.clone(),
+                ..Default::default()
+            };
+            let action = if req.output_path.is_some() {
+                SessionAction::SavePng(doc)
+            } else {
+                SessionAction::CopyPng(doc)
+            };
+            match execute_action(action, &cfg, &req) {
+                Ok(Some(rep)) => ctx.show_toast(rep.title, rep.subtitle, rep.frame, false),
+                Ok(None) => {}
+                Err(err) => ctx.show_toast("Scrolling export failed", err, None, true),
+            }
+        });
+    }
+
+    fn trigger_edit_frame(&self, frame: Arc<CaptureFrame>) -> Result<(), String> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("capture already active".into());
+        }
+        let cfg = self.config.lock().unwrap().clone();
+        let mons = hyprland::monitors().unwrap_or_default();
+        let focused = mons.iter().find(|m| m.focused).or_else(|| mons.first());
+        let (name, lw, lh, lx, ly, scale) = focused
+            .map(|m| (m.name.clone(), m.width, m.height, m.x, m.y, m.scale))
+            .unwrap_or_else(|| ("edit".into(), frame.width, frame.height, 0, 0, 1.0));
+        let mon = MonitorGeometry {
+            wayland_name: 0,
+            name,
+            logical: LogicalRect {
+                x: lx,
+                y: ly,
+                width: lw.max(frame.width),
+                height: lh.max(frame.height),
+            },
+            physical_width: frame.width,
+            physical_height: frame.height,
+            scale: scale.max(1.0),
+            transform: MonitorTransform::Normal,
+            focused: true,
+        };
+        let cap = MonitorCapture { monitor: mon, frame };
+        present_captures(
+            &self.overlays,
+            vec![cap],
+            Default::default(),
+            cfg,
+            CaptureRequest::default(),
+            self.busy.clone(),
+            Some(self.clone()),
+            None,
+        );
+        if let Some(h) = self.overlays.first() {
+            h.update(|st, tx| {
+                tx.instant();
+                if let Some(sess) = &mut st.session {
+                    sess.select_fullscreen();
+                }
+            });
+        }
+        Ok(())
     }
 
     fn trigger_region_capture(&self, cap_req: CaptureRequest) -> Result<(), String> {
@@ -232,12 +548,20 @@ impl DaemonContext {
     }
 }
 
+/// Rendered pin ready to spawn on a target monitor and position.
+pub struct RenderedPin {
+    pub frame: Arc<CaptureFrame>,
+    pub monitor_wayland_name: Option<u32>,
+    pub logical_pos: (f32, f32),
+    pub scale: f32,
+}
+
 /// Summary returned after executing a terminal capture action.
 pub struct ActionReport {
     pub title: String,
     pub subtitle: String,
     pub frame: Option<Arc<CaptureFrame>>,
-    pub pin_frame: Option<Arc<CaptureFrame>>,
+    pub pins: Vec<RenderedPin>,
 }
 
 /// Export a captured `Document` according to `action` and optional CLI `CaptureRequest`.
@@ -247,14 +571,25 @@ pub fn execute_action(
     req: &CaptureRequest,
 ) -> Result<Option<ActionReport>, String> {
     match action {
-        SessionAction::Cancel => Ok(None),
+        SessionAction::Cancel
+        | SessionAction::StartRecording { .. }
+        | SessionAction::StartScrolling { .. } => Ok(None),
         SessionAction::CopyHex(hex) => {
             clipboard::copy_text(&hex).map_err(|e| e.to_string())?;
             Ok(Some(ActionReport {
                 title: format!("Copied {hex}"),
                 subtitle: "Color copied to clipboard".into(),
                 frame: None,
-                pin_frame: None,
+                pins: Vec::new(),
+            }))
+        }
+        SessionAction::CopyQr(qr) => {
+            clipboard::copy_text(&qr).map_err(|e| e.to_string())?;
+            Ok(Some(ActionReport {
+                title: "Copied QR code".into(),
+                subtitle: qr.chars().take(48).collect(),
+                frame: None,
+                pins: Vec::new(),
             }))
         }
         SessionAction::CopyPng(doc) => {
@@ -288,7 +623,7 @@ pub fn execute_action(
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string()),
                     frame: Some(rendered),
-                    pin_frame: None,
+                    pins: Vec::new(),
                 }));
             }
             let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
@@ -298,7 +633,7 @@ pub fn execute_action(
                 title: format!("Copied {dims}"),
                 subtitle: "PNG ready on clipboard".into(),
                 frame: Some(rendered),
-                pin_frame: None,
+                pins: Vec::new(),
             }))
         }
         SessionAction::SavePng(doc) => {
@@ -327,16 +662,49 @@ pub fn execute_action(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string()),
                 frame: Some(rendered),
-                pin_frame: None,
+                pins: Vec::new(),
             }))
         }
-        SessionAction::Pin(doc) => {
+        SessionAction::Pin(PinTarget {
+            doc,
+            monitor_wayland_name,
+            logical_pos,
+            scale,
+        }) => {
             let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
+            let w = rendered.width;
+            let h = rendered.height;
+            let mon = (monitor_wayland_name > 0).then_some(monitor_wayland_name);
             Ok(Some(ActionReport {
-                title: format!("Pinned {} × {}", rendered.width, rendered.height),
-                subtitle: "Scroll zooms · Alt+Scroll opacity · Esc closes".into(),
+                title: format!("Pinned {w} × {h}"),
+                subtitle: "Scroll zooms · R rotates · Ctrl+T ghost · Esc closes".into(),
                 frame: None,
-                pin_frame: Some(rendered),
+                pins: vec![RenderedPin {
+                    frame: rendered,
+                    monitor_wayland_name: mon,
+                    logical_pos,
+                    scale,
+                }],
+            }))
+        }
+        SessionAction::PinMultiple(targets) => {
+            let mut pins = Vec::with_capacity(targets.len());
+            for t in targets {
+                let rendered = render_document_arc(&t.doc).map_err(|e| e.to_string())?;
+                let mon = (t.monitor_wayland_name > 0).then_some(t.monitor_wayland_name);
+                pins.push(RenderedPin {
+                    frame: rendered,
+                    monitor_wayland_name: mon,
+                    logical_pos: t.logical_pos,
+                    scale: t.scale,
+                });
+            }
+            let count = pins.len();
+            Ok(Some(ActionReport {
+                title: format!("Pinned {count} regions"),
+                subtitle: "Right-click or Esc closes each pin".into(),
+                frame: None,
+                pins,
             }))
         }
         SessionAction::Ocr(doc) => {
@@ -351,7 +719,7 @@ pub fn execute_action(
                 title: format!("OCR copied ({chars} chars)"),
                 subtitle: text.lines().next().unwrap_or("").chars().take(42).collect(),
                 frame: Some(rendered),
-                pin_frame: None,
+                pins: Vec::new(),
             }))
         }
         SessionAction::Upload(doc) => {
@@ -372,19 +740,44 @@ pub fn execute_action(
                 title: "Uploaded & copied URL".into(),
                 subtitle: url,
                 frame: Some(rendered),
-                pin_frame: None,
+                pins: Vec::new(),
+            }))
+        }
+        SessionAction::AskSyl(doc) => {
+            let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
+            let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
+                .map_err(|e| e.to_string())?;
+            let _ = clipboard::copy_bytes("image/png", &png_bytes);
+            let path = syl::send_to_syl(&png_bytes, &config.syl.prompt).map_err(|e| e.to_string())?;
+            Ok(Some(ActionReport {
+                title: "Sent to Syl".into(),
+                subtitle: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string()),
+                frame: Some(rendered),
+                pins: Vec::new(),
             }))
         }
     }
 }
 
-/// Immediate non-interactive capture (`--screen` or `--window`).
+/// Immediate non-interactive capture (`--screen`, `--window`, or `--last`).
 /// Captures only the single target Wayland output when Hyprland reports it,
 /// avoiding redundant multi-monitor reads.
 pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option<ActionReport>, String> {
     if req.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(req.delay_ms));
     }
+    let last_saved = if req.target == CaptureTarget::Last {
+        Some(
+            last_region::load()
+                .ok_or_else(|| "no previous region recorded yet (capture a region first)".to_string())?,
+        )
+    } else {
+        None
+    };
+
     let hypr_mons = hyprland::monitors();
     let active_win = if req.target == CaptureTarget::Window {
         Some(
@@ -395,13 +788,14 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
         None
     };
 
-    let only_output: Option<&str> = match (&req.target, &active_win, hypr_mons.as_deref()) {
-        (CaptureTarget::Window, Some(win), Some(mons)) => mons
+    let only_output: Option<&str> = match (&req.target, &last_saved, &active_win, hypr_mons.as_deref()) {
+        (CaptureTarget::Last, Some(last), _, _) => Some(last.monitor_name.as_str()),
+        (CaptureTarget::Window, _, Some(win), Some(mons)) => mons
             .iter()
             .find(|m| m.id == win.monitor)
             .or_else(|| mons.iter().find(|m| m.focused))
             .map(|m| m.name.as_str()),
-        (CaptureTarget::Screen | CaptureTarget::Region, _, Some(mons)) => mons
+        (CaptureTarget::Screen | CaptureTarget::Region, _, _, Some(mons)) => mons
             .iter()
             .find(|m| m.focused)
             .or_else(|| mons.first())
@@ -417,6 +811,15 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
     .map_err(|e| e.to_string())?;
 
     let (cap, rect) = match req.target {
+        CaptureTarget::Last => {
+            let last = last_saved.as_ref().expect("last checked above");
+            let cap = captures
+                .iter()
+                .find(|c| c.monitor.name == last.monitor_name)
+                .or_else(|| captures.first())
+                .ok_or_else(|| "no active monitor found".to_string())?;
+            (cap, last.rect.clamped_to(cap.frame.width, cap.frame.height))
+        }
         CaptureTarget::Screen | CaptureTarget::Region => {
             let cap = captures
                 .iter()
@@ -454,6 +857,8 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
     let mut doc = Document::new(cap.frame.clone(), rect);
     doc.clean_frame = config.appearance.clean_frame;
     doc.clean_frame_padding = config.appearance.clean_frame_padding;
+    doc.export_scale = config.general.export_scale;
+    doc.source_scale = cap.monitor.scale.max(1.0) as f32;
     let action = if req.output_path.is_some() && !req.stdout {
         SessionAction::SavePng(doc)
     } else {
@@ -532,6 +937,28 @@ fn attach_toast_slot<S: 'static>(app: &mut App<S>) -> OverlayHandle<ToastState> 
     app.overlay(configured, ToastState::default())
 }
 
+fn attach_hud_slot<S: 'static>(app: &mut App<S>) -> OverlayHandle<HudState> {
+    let options = OverlayOptions {
+        placement: Some(OverlayPlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: 14.0,
+            align: Align::Center,
+            inset: 0.0,
+        }),
+        display: DisplayTarget::Primary,
+        level: OverlayLevel::AboveOverlays,
+        keys: KeyPolicy::OnDemand,
+        input: OverlayInput::All,
+        ..Default::default()
+    };
+    let configured = OverlaySpec::new(HUD_NAMESPACE, HUD_SIZE, record_hud::view)
+        .options(options)
+        .on_key(record_hud::on_key)
+        .poll(record_hud::poll)
+        .release_gpu_when_hidden();
+    app.overlay(configured, HudState::default())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_captures(
     handles: &[OverlayHandle<OverlayState>],
@@ -544,52 +971,9 @@ fn present_captures(
     quit_on_done: Option<AppHandle<SettingsState>>,
 ) {
     let config_for_overlay = config.clone();
+    let last_saved = last_region::load();
     let handles_for_close = handles.to_vec();
     let done_once = Arc::new(AtomicBool::new(false));
-    let on_action: overlay::ActionCallback = Arc::new(move |action| {
-        if done_once.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        for h in &handles_for_close {
-            h.hide();
-            h.update(|st, _| st.clear());
-        }
-        let cfg = config.clone();
-        let req_clone = req.clone();
-        let busy_flag = busy.clone();
-        let ctx_clone = daemon_ctx.clone();
-        let quit_handle = quit_on_done.clone();
-        std::thread::spawn(move || {
-            match execute_action(action, &cfg, &req_clone) {
-                Ok(Some(report)) => {
-                    if let Some(ctx) = &ctx_clone {
-                        if let Some(pin_frame) = report.pin_frame {
-                            ctx.spawn_pin(pin_frame);
-                        } else {
-                            ctx.show_toast(report.title, report.subtitle, report.frame, false);
-                        }
-                    } else if let Some(pin_frame) = report.pin_frame {
-                        // Oneshot pin fallback: copy PNG if no daemon is hosting pins.
-                        if let Ok(png) = encode_image(&pin_frame, veil_core::ImageFormat::Png, 92) {
-                            let _ = clipboard::copy_bytes("image/png", &png);
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("veil: export failed: {err}");
-                    if let Some(ctx) = &ctx_clone {
-                        ctx.show_toast("Export failed", err, None, true);
-                    }
-                }
-            }
-            busy_flag.store(false, Ordering::SeqCst);
-            if let Some(app_handle) = quit_handle {
-                app_handle.quit();
-            }
-        });
-    });
-
     let active_count = captures.len().min(handles.len());
     // Prepare GPU RGBA upload buffers in parallel off the UI thread so `handle.update`
     // never blocks the Rune event loop copying multi-megabyte frames.
@@ -619,18 +1003,146 @@ fn present_captures(
         .zip(gpu_buffers)
         .zip(handles.iter())
     {
-        let display = DisplayTarget::Native(NativeDisplayId::Wayland(cap.monitor.wayland_name));
+        let display = if cap.monitor.wayland_name > 0 {
+            DisplayTarget::Native(NativeDisplayId::Wayland(cap.monitor.wayland_name))
+        } else {
+            DisplayTarget::Primary
+        };
         let focused = cap.monitor.focused;
+        let mon_name = cap.monitor.name.clone();
+        let last_hint = last_saved
+            .as_ref()
+            .filter(|l| l.monitor_name == mon_name)
+            .map(|l| l.rect);
         let wins = windows_by_monitor.remove(&cap.monitor.name).unwrap_or_default();
         let mon = cap.monitor;
         let frame = cap.frame;
-        let cfg = config_for_overlay.clone();
-        let cb = on_action.clone();
+        let cfg_overlay = config_for_overlay.clone();
+
+        let done_flag = done_once.clone();
+        let close_handles = handles_for_close.clone();
+        let cfg_act = config.clone();
+        let req_act = req.clone();
+        let busy_act = busy.clone();
+        let ctx_act = daemon_ctx.clone();
+        let quit_act = quit_on_done.clone();
+        let mon_name_act = mon_name.clone();
+
+        let on_action: overlay::ActionCallback = Arc::new(move |action| {
+            if done_flag.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            for h in &close_handles {
+                h.hide();
+                h.update(|st, _| st.clear());
+            }
+            // Persist last captured region for `veil capture --last` / `L` shortcut.
+            let save_rect = match &action {
+                SessionAction::CopyPng(d)
+                | SessionAction::SavePng(d)
+                | SessionAction::Ocr(d)
+                | SessionAction::Upload(d)
+                | SessionAction::AskSyl(d) => Some(d.crop),
+                SessionAction::Pin(t) => Some(t.doc.crop),
+                SessionAction::StartRecording { rect, .. }
+                | SessionAction::StartScrolling { rect, .. } => Some(*rect),
+                _ => None,
+            };
+            if let Some(rect) = save_rect
+                && mon_name_act != "edit"
+            {
+                last_region::save(&LastRegion {
+                    monitor_name: mon_name_act.clone(),
+                    rect,
+                });
+            }
+
+            let cfg = cfg_act.clone();
+            let req_clone = req_act.clone();
+            let busy_flag = busy_act.clone();
+            let ctx_clone = ctx_act.clone();
+            let quit_handle = quit_act.clone();
+            std::thread::spawn(move || {
+                match action {
+                    SessionAction::StartRecording {
+                        rect,
+                        monitor_name,
+                        monitor_logical,
+                        kind,
+                        audio,
+                    } => {
+                        if let Some(ctx) = &ctx_clone
+                            && let Err(err) = ctx.start_recording(
+                                rect,
+                                monitor_name,
+                                monitor_logical,
+                                kind,
+                                audio,
+                                None,
+                                req_clone.output_path.clone(),
+                            )
+                        {
+                            ctx.show_toast("Record failed", err, None, true);
+                        }
+                    }
+                    SessionAction::StartScrolling { rect, monitor_name } => {
+                        if let Some(ctx) = &ctx_clone
+                            && let Err(err) =
+                                ctx.start_scrolling(rect, monitor_name, req_clone.output_path.clone())
+                        {
+                            ctx.show_toast("Scrolling failed", err, None, true);
+                        }
+                    }
+                    other => match execute_action(other, &cfg, &req_clone) {
+                        Ok(Some(report)) => {
+                            if let Some(ctx) = &ctx_clone {
+                                if !report.pins.is_empty() {
+                                    for p in report.pins {
+                                        let dt = p
+                                            .monitor_wayland_name
+                                            .map(|id| {
+                                                DisplayTarget::Native(NativeDisplayId::Wayland(id))
+                                            })
+                                            .unwrap_or(DisplayTarget::Primary);
+                                        ctx.spawn_pin_at(p.frame, dt, p.logical_pos, p.scale);
+                                    }
+                                } else {
+                                    ctx.show_toast(
+                                        report.title,
+                                        report.subtitle,
+                                        report.frame,
+                                        false,
+                                    );
+                                }
+                            } else if let Some(p) = report.pins.first()
+                                && let Ok(png) =
+                                    encode_image(&p.frame, veil_core::ImageFormat::Png, 92)
+                            {
+                                let _ = clipboard::copy_bytes("image/png", &png);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            eprintln!("veil: export failed: {err}");
+                            if let Some(ctx) = &ctx_clone {
+                                ctx.show_toast("Export failed", err, None, true);
+                            }
+                        }
+                    },
+                }
+                busy_flag.store(false, Ordering::SeqCst);
+                if let Some(app_handle) = quit_handle {
+                    app_handle.quit();
+                }
+            });
+        });
+
         handle.set_display(display);
         handle.set_placement(Some(OverlayPlacement::FullScreen));
         handle.update(move |st, tx| {
             tx.instant();
-            st.load_capture_with_buffer(mon, frame, gpu_rgba, wins, &cfg, Some(cb));
+            st.load_capture_with_buffer(mon, frame, gpu_rgba, wins, &cfg_overlay, Some(on_action));
+            st.last_region_hint = last_hint;
         });
         handle.show();
         if focused {
@@ -672,6 +1184,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let overlays = attach_overlay_slots(&mut app, MAX_OVERLAY_SLOTS);
     let pins = attach_pin_slots(&mut app, MAX_PIN_SLOTS);
     let toast = attach_toast_slot(&mut app);
+    let hud = attach_hud_slot(&mut app);
     let app_handle = app.handle();
     let busy = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -682,9 +1195,12 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         pins,
         pin_cursor: Arc::new(AtomicUsize::new(0)),
         toast,
+        hud,
         app: app_handle.clone(),
         config: config_arc.clone(),
         busy,
+        recording: Arc::new(Mutex::new(None)),
+        scrolling: Arc::new(Mutex::new(None)),
     };
 
     // System tray (StatusNotifierItem over D-Bus on Linux). Kept alive for daemon lifetime.
@@ -692,12 +1208,19 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let tray_shutdown = shutdown.clone();
     let tray_wake_fd = wake_fd;
     let tray_spec = TraySpec::new("dev.fabrials.veil", "Veil", theme::tray_icon())
-        .tooltip("Veil — Freeze-first screenshots")
+        .tooltip("Veil — Freeze-first screenshots & recording")
         .menu(vec![
             TrayItem::action("capture-region", "Capture Region"),
+            TrayItem::action("capture-last", "Capture Last Region"),
             TrayItem::action("capture-screen", "Capture Screen"),
             TrayItem::action("capture-window", "Capture Window"),
             TrayItem::Separator,
+            TrayItem::action("pin-clipboard", "Pin Clipboard"),
+            TrayItem::action("edit-clipboard", "Edit Clipboard…"),
+            TrayItem::action("restore-pins", "Restore Click-Through Pins"),
+            TrayItem::action("close-pins", "Close All Pins"),
+            TrayItem::Separator,
+            TrayItem::action("stop-record", "Stop Recording"),
             TrayItem::action("settings", "Settings…"),
             TrayItem::Separator,
             TrayItem::action("quit", "Quit Veil"),
@@ -709,6 +1232,23 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         TrayEvent::Menu(id) => match id.as_str() {
             "capture-region" => {
                 let _ = tray_ctx.trigger_region_capture(CaptureRequest::default());
+            }
+            "capture-last" => {
+                let ctx_l = tray_ctx.clone();
+                std::thread::spawn(move || {
+                    let cfg = ctx_l.config.lock().unwrap().clone();
+                    let req = CaptureRequest {
+                        target: CaptureTarget::Last,
+                        ..Default::default()
+                    };
+                    match capture_immediate(&cfg, &req) {
+                        Ok(Some(rep)) => {
+                            ctx_l.show_toast(rep.title, rep.subtitle, rep.frame, false);
+                        }
+                        Ok(None) => {}
+                        Err(err) => ctx_l.show_toast("Capture failed", err, None, true),
+                    }
+                });
             }
             "capture-screen" => {
                 let ctx_s = tray_ctx.clone();
@@ -744,6 +1284,27 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                     }
                 });
             }
+            "pin-clipboard" => {
+                let ctx_p = tray_ctx.clone();
+                std::thread::spawn(move || match load_clipboard_frame() {
+                    Ok(frame) => ctx_p.spawn_pin(frame),
+                    Err(err) => ctx_p.show_toast("Pin clipboard failed", err, None, true),
+                });
+            }
+            "edit-clipboard" => {
+                let ctx_e = tray_ctx.clone();
+                std::thread::spawn(move || match load_clipboard_frame() {
+                    Ok(frame) => {
+                        if let Err(err) = ctx_e.trigger_edit_frame(frame) {
+                            ctx_e.show_toast("Edit failed", err, None, true);
+                        }
+                    }
+                    Err(err) => ctx_e.show_toast("Edit clipboard failed", err, None, true),
+                });
+            }
+            "restore-pins" => tray_ctx.restore_all_pins(),
+            "close-pins" => tray_ctx.close_all_pins(),
+            "stop-record" => tray_ctx.stop_recording(),
             "settings" => {
                 let cfg = tray_ctx.config.lock().unwrap().clone();
                 let save_cb = on_save.clone();
@@ -818,6 +1379,91 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                     }
                                     Err(message) => Response::Error { message },
                                 },
+                                Request::PinClipboard => match load_clipboard_frame() {
+                                    Ok(frame) => {
+                                        ctx.spawn_pin(frame);
+                                        Response::Accepted
+                                    }
+                                    Err(message) => Response::Error { message },
+                                },
+                                Request::CloseAllPins => {
+                                    ctx.close_all_pins();
+                                    Response::Accepted
+                                }
+                                Request::RestorePins => {
+                                    ctx.restore_all_pins();
+                                    Response::Accepted
+                                }
+                                Request::Edit { path } => {
+                                    let loaded = match path {
+                                        Some(p) => load_image_frame(&p),
+                                        None => load_clipboard_frame(),
+                                    };
+                                    match loaded.and_then(|f| ctx.trigger_edit_frame(f)) {
+                                        Ok(()) => Response::Accepted,
+                                        Err(message) => Response::Error { message },
+                                    }
+                                }
+                                Request::StopRecord => {
+                                    ctx.stop_recording();
+                                    Response::Accepted
+                                }
+                                Request::Record(rreq) => {
+                                    if ctx.recording.lock().unwrap().is_some() {
+                                        ctx.stop_recording();
+                                        return Response::Accepted;
+                                    }
+                                    let kind = if rreq.kind.eq_ignore_ascii_case("gif") {
+                                        RecordKind::Gif
+                                    } else {
+                                        RecordKind::Video
+                                    };
+                                    let cfg = ctx.config.lock().unwrap().clone();
+                                    let audio = parse_audio_mode(rreq.audio.as_deref())
+                                        .unwrap_or(cfg.record.audio);
+                                    let mons = hyprland::monitors().unwrap_or_default();
+                                    let Some(mon) =
+                                        mons.iter().find(|m| m.focused).or_else(|| mons.first())
+                                    else {
+                                        return Response::Error {
+                                            message: "no active monitor found".into(),
+                                        };
+                                    };
+                                    let rect = PhysicalRect::new(0, 0, mon.width, mon.height);
+                                    let logical = LogicalRect {
+                                        x: mon.x,
+                                        y: mon.y,
+                                        width: mon.width,
+                                        height: mon.height,
+                                    };
+                                    match ctx.start_recording(
+                                        rect,
+                                        mon.name.clone(),
+                                        logical,
+                                        kind,
+                                        audio,
+                                        rreq.fps,
+                                        rreq.output_path,
+                                    ) {
+                                        Ok(()) => Response::Accepted,
+                                        Err(message) => Response::Error { message },
+                                    }
+                                }
+                                Request::ScrollCapture { output_path } => {
+                                    let mons = hyprland::monitors().unwrap_or_default();
+                                    let Some(mon) =
+                                        mons.iter().find(|m| m.focused).or_else(|| mons.first())
+                                    else {
+                                        return Response::Error {
+                                            message: "no active monitor found".into(),
+                                        };
+                                    };
+                                    let rect = PhysicalRect::new(0, 0, mon.width, mon.height);
+                                    match ctx.start_scrolling(rect, mon.name.clone(), output_path) {
+                                        Ok(()) => Response::Accepted,
+                                        Err(message) => Response::Error { message },
+                                    }
+                                }
                                 Request::Capture(cap_req) => {
                                     if cap_req.target != CaptureTarget::Region {
                                         let ctx_imm = ctx.clone();
@@ -976,9 +1622,23 @@ pub fn run_oneshot_region(config: Config, req: CaptureRequest) -> Result<(), Str
     app.try_run()
 }
 
+fn parse_audio_mode(raw: Option<&str>) -> Option<AudioMode> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "none" | "mute" | "off" => Some(AudioMode::None),
+        "system" | "sys" | "desktop" => Some(AudioMode::System),
+        "mic" | "input" => Some(AudioMode::Mic),
+        "both" | "all" => Some(AudioMode::Both),
+        _ => None,
+    }
+}
+
 /// Run a standalone floating pin overlay (`veil pin <file>` when no daemon is active).
 pub fn run_standalone_pin(path: &Path) -> Result<(), String> {
     let frame = load_image_frame(path)?;
+    run_standalone_pin_frame(frame)
+}
+
+pub fn run_standalone_pin_frame(frame: Arc<CaptureFrame>) -> Result<(), String> {
     let w = (frame.width as f32).clamp(64.0, 1100.0);
     let h = (frame.height as f32).clamp(64.0, 760.0);
 

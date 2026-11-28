@@ -13,7 +13,7 @@
       lib = nixpkgs.lib;
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = lib.genAttrs systems;
-      runtimePath = pkgs: lib.makeBinPath [ pkgs.wl-clipboard ];
+      runtimePath = pkgs: lib.makeBinPath [ pkgs.wl-clipboard pkgs.wf-recorder pkgs.ffmpeg ];
     in
     {
       packages = forAllSystems (system:
@@ -134,7 +134,7 @@
             };
 
             wayland.windowManager.hyprland.settings.layerrule = lib.mkIf cfg.hyprland.noAnim [
-              "no_anim on, match:namespace ^veil-(overlay|pin|toast)$"
+              "no_anim on, match:namespace ^veil-(overlay|pin|toast|hud)$"
             ];
           };
         };

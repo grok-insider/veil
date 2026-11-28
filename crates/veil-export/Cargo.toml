@@ -15,6 +15,7 @@ workspace = true
 ab_glyph.workspace = true
 image.workspace = true
 png.workspace = true
+rqrr.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true
 veil-core.workspace = true

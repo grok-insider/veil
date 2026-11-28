@@ -5,8 +5,102 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::ExportScale;
 use crate::geometry::{PhysicalRect, Pt, RectF};
 use crate::pixel::{CaptureFrame, Rgba8};
+
+/// How multiple selected regions are composited into one output image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiLayout {
+    #[default]
+    StackHorizontal,
+    StackVertical,
+    Spatial,
+}
+
+impl MultiLayout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StackHorizontal => "Row",
+            Self::StackVertical => "Col",
+            Self::Spatial => "Map",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::StackHorizontal => Self::StackVertical,
+            Self::StackVertical => Self::Spatial,
+            Self::Spatial => Self::StackHorizontal,
+        }
+    }
+}
+
+/// Optional locked aspect ratio preset while dragging or resizing a region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectPreset {
+    #[default]
+    Free,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio1x1,
+}
+
+impl AspectPreset {
+    pub const fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Free => None,
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio1x1 => Some(1.0),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio1x1 => "1:1",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Free => Self::Ratio16x9,
+            Self::Ratio16x9 => Self::Ratio4x3,
+            Self::Ratio4x3 => Self::Ratio1x1,
+            Self::Ratio1x1 => Self::Free,
+        }
+    }
+}
+
+/// Recording output kind (MP4 video or animated GIF).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordKind {
+    #[default]
+    Video,
+    Gif,
+}
+
+impl RecordKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Video => "MP4",
+            Self::Gif => "GIF",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Video => "mp4",
+            Self::Gif => "gif",
+        }
+    }
+}
 
 /// Compact high-contrast 6-color annotation palette (Fabrials UI 0.12).
 pub const PALETTE_6: [Rgba8; 6] = [
@@ -21,7 +115,7 @@ pub const PALETTE_6: [Rgba8; 6] = [
 /// Quick stroke width presets (S / M / L).
 pub const STROKE_PRESETS: [f32; 3] = [2.0, 3.5, 6.5];
 
-/// The 7 annotation tools + `Select` mode.
+/// The 9 annotation tools + `Select` mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     #[default]
@@ -33,10 +127,12 @@ pub enum Tool {
     Redact,
     Text,
     Step,
+    Spotlight,
+    SmartErase,
 }
 
 impl Tool {
-    pub const ALL_DRAW: [Tool; 7] = [
+    pub const ALL_DRAW: [Tool; 9] = [
         Tool::Arrow,
         Tool::Rect,
         Tool::Freehand,
@@ -44,6 +140,8 @@ impl Tool {
         Tool::Redact,
         Tool::Text,
         Tool::Step,
+        Tool::Spotlight,
+        Tool::SmartErase,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -56,6 +154,8 @@ impl Tool {
             Self::Redact => "Redact",
             Self::Text => "Text",
             Self::Step => "Step",
+            Self::Spotlight => "Spot",
+            Self::SmartErase => "Erase",
         }
     }
 
@@ -69,6 +169,8 @@ impl Tool {
             Self::Redact => "5",
             Self::Text => "6",
             Self::Step => "7",
+            Self::Spotlight => "8",
+            Self::SmartErase => "9",
         }
     }
 }
@@ -120,6 +222,14 @@ pub enum Annotation {
         color: Rgba8,
         radius: f32,
     },
+    /// Highlights `rect` by dimming everything outside all Spotlight rects in the crop.
+    Spotlight {
+        rect: RectF,
+    },
+    /// Content-aware border-diffusion fill that seamlessly erases UI text/clutter.
+    SmartErase {
+        rect: RectF,
+    },
 }
 
 impl Annotation {
@@ -134,8 +244,16 @@ impl Annotation {
                 *color = new_color;
                 true
             }
-            Self::Redact { .. } => false,
+            Self::Redact { .. } | Self::Spotlight { .. } | Self::SmartErase { .. } => false,
         }
+    }
+
+    /// Whether this annotation modifies the underlying frozen pixels directly in CPU preview.
+    pub const fn affects_pixels(&self) -> bool {
+        matches!(
+            self,
+            Self::Redact { .. } | Self::Spotlight { .. } | Self::SmartErase { .. }
+        )
     }
 }
 
@@ -151,8 +269,14 @@ pub enum Command {
 pub struct Document {
     /// Original full-monitor RGBA pixels (never mutated).
     pub source: Arc<CaptureFrame>,
-    /// Selected crop rectangle in physical pixels of `source`.
+    /// Primary selected crop rectangle in physical pixels of `source`.
     pub crop: PhysicalRect,
+    /// Additional selected regions (when multi-region capture is used).
+    pub extra_crops: Vec<PhysicalRect>,
+    /// Compositing layout used when `extra_crops` is non-empty.
+    pub multi_layout: MultiLayout,
+    /// Pixel gap between stacked multi-region snippets.
+    pub multi_gap: u32,
     /// Ordered annotation stack (z-order) in physical coordinates of `source`.
     pub annotations: Vec<Annotation>,
     pub undo_stack: Vec<Command>,
@@ -160,6 +284,10 @@ pub struct Document {
     /// Optional Clean Frame wrapper (padding + subtle backdrop + soft shadow).
     pub clean_frame: bool,
     pub clean_frame_padding: u32,
+    /// Optional output scale reduction (`Native`, `@1x` for HiDPI, or `50%`).
+    pub export_scale: ExportScale,
+    /// Capture monitor scale factor (`>= 1.0`), used by `ExportScale::Logical1x`.
+    pub source_scale: f32,
 }
 
 impl Document {
@@ -168,12 +296,34 @@ impl Document {
         Self {
             source,
             crop: clamped,
+            extra_crops: Vec::new(),
+            multi_layout: MultiLayout::StackHorizontal,
+            multi_gap: 12,
             annotations: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clean_frame: false,
             clean_frame_padding: 32,
+            export_scale: ExportScale::Native,
+            source_scale: 1.0,
         }
+    }
+
+    /// Return all non-empty regions in selection order (`extra_crops` followed by primary `crop`,
+    /// or just `[crop]` for standard single-region captures).
+    pub fn all_crops(&self) -> Vec<PhysicalRect> {
+        let mut out = Vec::with_capacity(self.extra_crops.len() + 1);
+        for &r in &self.extra_crops {
+            let c = r.clamped_to(self.source.width, self.source.height);
+            if !c.is_empty() {
+                out.push(c);
+            }
+        }
+        let primary = self.crop.clamped_to(self.source.width, self.source.height);
+        if !primary.is_empty() {
+            out.push(primary);
+        }
+        out
     }
 
     pub fn push(&mut self, annotation: Annotation) {

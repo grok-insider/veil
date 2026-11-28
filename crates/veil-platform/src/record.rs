@@ -1,0 +1,356 @@
+//! Hexagonal Wayland video & GIF screen recording adapter with PipeWire audio.
+//!
+//! Uses `wf-recorder` (zero root/polkit, native `zwlr-screencopy-v1` + FFmpeg) with
+//! optional `wl-screenrec` fallback, PipeWire/PulseAudio system/mic/both audio, and
+//! high-quality 2-pass `ffmpeg` palettegen/paletteuse GIF conversion.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use veil_core::{AudioMode, LogicalRect, PhysicalRect, RecordKind};
+
+use crate::PlatformError;
+
+#[derive(Clone, Debug)]
+pub struct RecordSpec {
+    /// Physical crop inside the monitor.
+    pub rect: PhysicalRect,
+    /// Global desktop logical rect of the target monitor (used to build `-g "X,Y WxH"`).
+    pub monitor_logical: LogicalRect,
+    pub monitor_name: String,
+    pub kind: RecordKind,
+    pub audio: AudioMode,
+    pub fps: u32,
+    pub gif_fps: u32,
+    pub output_path: PathBuf,
+}
+
+impl RecordSpec {
+    /// Compute the even-aligned global Wayland geometry string `"X,Y WxH"` required by
+    /// H.264 (`yuv420p`) and `wf-recorder -g`.
+    pub fn geometry_arg(&self) -> String {
+        let x = self.monitor_logical.x + self.rect.x as i32;
+        let y = self.monitor_logical.y + self.rect.y as i32;
+        // H.264 yuv420p requires even width and height >= 2.
+        let w = (self.rect.width & !1).max(2);
+        let h = (self.rect.height & !1).max(2);
+        format!("{x},{y} {w}x{h}")
+    }
+}
+
+/// Live screen recording handle. Call [`ActiveRecording::stop`] to send `SIGINT`,
+/// finalize MP4/audio muxing or 2-pass GIF conversion, and obtain the saved path.
+pub struct ActiveRecording {
+    spec: RecordSpec,
+    video_child: Child,
+    mic_child: Option<Child>,
+    raw_video_path: PathBuf,
+    raw_mic_path: Option<PathBuf>,
+    started_at: Instant,
+}
+
+impl ActiveRecording {
+    pub fn start(spec: RecordSpec) -> Result<Self, PlatformError> {
+        if let Some(parent) = spec.output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| PlatformError::Record(format!("failed creating dir: {e}")))?;
+        }
+
+        let effective_audio = if spec.kind == RecordKind::Gif {
+            AudioMode::None
+        } else {
+            spec.audio
+        };
+
+        let needs_postprocess =
+            spec.kind == RecordKind::Gif || effective_audio == AudioMode::Both;
+        let raw_video_path = if needs_postprocess {
+            std::env::temp_dir().join(format!("veil-rec-{}.mp4", std::process::id()))
+        } else {
+            spec.output_path.clone()
+        };
+        let _ = fs::remove_file(&raw_video_path);
+
+        let geo = spec.geometry_arg();
+        let fps = if spec.kind == RecordKind::Gif {
+            spec.gif_fps.clamp(5, 30)
+        } else {
+            spec.fps.clamp(10, 120)
+        };
+
+        let mut cmd = Command::new("wf-recorder");
+        cmd.arg("-g")
+            .arg(&geo)
+            .arg("-r")
+            .arg(fps.to_string())
+            .arg("-c")
+            .arg("libx264")
+            .arg("-p")
+            .arg("preset=veryfast")
+            .arg("-p")
+            .arg("crf=20")
+            .arg("-x")
+            .arg("yuv420p")
+            .arg("-f")
+            .arg(&raw_video_path)
+            .arg("-y")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        match effective_audio {
+            AudioMode::None => {}
+            AudioMode::System | AudioMode::Both => {
+                cmd.arg("-a@DEFAULT_MONITOR@");
+            }
+            AudioMode::Mic => {
+                cmd.arg("-a@DEFAULT_SOURCE@");
+            }
+        }
+
+        let video_child = cmd.spawn().map_err(|e| {
+            PlatformError::Record(format!(
+                "failed to start wf-recorder (ensure wf-recorder is installed): {e}"
+            ))
+        })?;
+
+        // When recording System + Mic simultaneously, capture mic track alongside via ffmpeg
+        // and mix losslessly on stop without re-encoding video.
+        let (mic_child, raw_mic_path) = if effective_audio == AudioMode::Both {
+            let mic_path =
+                std::env::temp_dir().join(format!("veil-rec-mic-{}.m4a", std::process::id()));
+            let _ = fs::remove_file(&mic_path);
+            let child = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "pulse",
+                    "-i",
+                    "@DEFAULT_SOURCE@",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                ])
+                .arg(&mic_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok();
+            if child.is_some() {
+                (child, Some(mic_path))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(Self {
+            spec,
+            video_child,
+            mic_child,
+            raw_video_path,
+            raw_mic_path,
+            started_at: Instant::now(),
+        })
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    pub fn kind(&self) -> RecordKind {
+        self.spec.kind
+    }
+
+    pub fn audio(&self) -> AudioMode {
+        self.spec.audio
+    }
+
+    /// Gracefully stop recording (`SIGINT`), finalize MP4/audio mix or 2-pass GIF,
+    /// and return the final output path.
+    pub fn stop(mut self) -> Result<PathBuf, PlatformError> {
+        send_sigint(self.video_child.id());
+        if let Some(ref mic) = self.mic_child {
+            send_sigint(mic.id());
+        }
+        wait_with_timeout(&mut self.video_child, Duration::from_secs(6));
+        if let Some(mut mic) = self.mic_child.take() {
+            wait_with_timeout(&mut mic, Duration::from_secs(4));
+        }
+
+        if !self.raw_video_path.exists() {
+            return Err(PlatformError::Record(
+                "recording produced no output file (wf-recorder exited early)".into(),
+            ));
+        }
+
+        match self.spec.kind {
+            RecordKind::Gif => {
+                convert_mp4_to_gif(
+                    &self.raw_video_path,
+                    &self.spec.output_path,
+                    self.spec.gif_fps.clamp(5, 30),
+                )?;
+                let _ = fs::remove_file(&self.raw_video_path);
+                Ok(self.spec.output_path)
+            }
+            RecordKind::Video => {
+                if let Some(mic_path) = &self.raw_mic_path {
+                    if mic_path.exists() && fs::metadata(mic_path).is_ok_and(|m| m.len() > 256) {
+                        let mixed = mux_system_and_mic(
+                            &self.raw_video_path,
+                            mic_path,
+                            &self.spec.output_path,
+                        );
+                        let _ = fs::remove_file(mic_path);
+                        match mixed {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&self.raw_video_path);
+                                return Ok(self.spec.output_path);
+                            }
+                            Err(_) => {
+                                // Fall back to system-audio MP4 rather than losing the recording.
+                                let _ = fs::rename(&self.raw_video_path, &self.spec.output_path)
+                                    .or_else(|_| {
+                                        fs::copy(&self.raw_video_path, &self.spec.output_path)
+                                            .map(|_| ())
+                                    });
+                                let _ = fs::remove_file(&self.raw_video_path);
+                                return Ok(self.spec.output_path);
+                            }
+                        }
+                    }
+                    let _ = fs::remove_file(mic_path);
+                    let _ = fs::rename(&self.raw_video_path, &self.spec.output_path).or_else(|_| {
+                        fs::copy(&self.raw_video_path, &self.spec.output_path).map(|_| ())
+                    });
+                    let _ = fs::remove_file(&self.raw_video_path);
+                }
+                Ok(self.spec.output_path)
+            }
+        }
+    }
+}
+
+fn send_sigint(pid: u32) {
+    // SAFETY: `pid` is a valid child process id owned by `ActiveRecording`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGINT);
+    }
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+/// Convert recorded MP4 into a sharp, compact animated GIF using FFmpeg 2-pass
+/// Bayer-dithered palette generation (`split + palettegen + paletteuse`).
+pub fn convert_mp4_to_gif(input_mp4: &Path, output_gif: &Path, fps: u32) -> Result<(), PlatformError> {
+    let filter = format!(
+        "fps={fps},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+    );
+    let out = Command::new("ffmpeg")
+        .arg("-y")
+        .arg("-i")
+        .arg(input_mp4)
+        .arg("-vf")
+        .arg(&filter)
+        .arg("-loop")
+        .arg("0")
+        .arg(output_gif)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| PlatformError::Record(format!("failed running ffmpeg for GIF: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(PlatformError::Record(format!(
+            "ffmpeg GIF encode failed: {}",
+            err.lines().last().unwrap_or("unknown error")
+        )));
+    }
+    Ok(())
+}
+
+/// Mix system audio inside `video_mp4` with separate `mic_audio` without re-encoding video.
+fn mux_system_and_mic(
+    video_mp4: &Path,
+    mic_audio: &Path,
+    output_mp4: &Path,
+) -> Result<(), PlatformError> {
+    let out = Command::new("ffmpeg")
+        .arg("-y")
+        .arg("-i")
+        .arg(video_mp4)
+        .arg("-i")
+        .arg(mic_audio)
+        .args([
+            "-filter_complex",
+            "[0:a][1:a]amix=inputs=2:duration=shortest:dropout_transition=2[aout]",
+            "-map",
+            "0:v:0",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+        ])
+        .arg(output_mp4)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| PlatformError::Record(format!("failed running ffmpeg audio mix: {e}")))?;
+    if !out.status.success() {
+        return Err(PlatformError::Record("ffmpeg audio mix failed".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_geometry_aligns_to_even_dimensions_with_monitor_offset() {
+        let spec = RecordSpec {
+            rect: PhysicalRect::new(101, 55, 641, 481),
+            monitor_logical: LogicalRect {
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            monitor_name: "DP-2".into(),
+            kind: RecordKind::Video,
+            audio: AudioMode::System,
+            fps: 60,
+            gif_fps: 15,
+            output_path: PathBuf::from("/tmp/out.mp4"),
+        };
+        assert_eq!(spec.geometry_arg(), "2661,55 640x480");
+    }
+}
