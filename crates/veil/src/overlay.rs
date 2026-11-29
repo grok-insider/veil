@@ -47,6 +47,11 @@ const BADGE_H: f32 = 24.0;
 const HANDLE_SIZE: f32 = 7.0;
 
 pub type ActionCallback = Arc<dyn Fn(SessionAction) + Send + Sync>;
+pub type FocusCallback = Arc<dyn Fn() + Send + Sync>;
+pub type SelectionChangeCallback = Arc<dyn Fn(bool) + Send + Sync>;
+/// Optional multi-monitor key router: returns `true` if another monitor owns focus/selection
+/// and handled the key event instead of this overlay.
+pub type KeyRedirectCallback = Arc<dyn Fn(&KeyEvent) -> bool + Send + Sync>;
 
 pub struct OverlayState {
     pub session: Option<SelectionSession>,
@@ -65,6 +70,9 @@ pub struct OverlayState {
     pub syl_enabled: bool,
     pub dark: Option<bool>,
     pub on_action: Option<ActionCallback>,
+    pub on_focus: Option<FocusCallback>,
+    pub on_selection_change: Option<SelectionChangeCallback>,
+    pub on_key_redirect: Option<KeyRedirectCallback>,
     /// Last action emitted (observed by headless `Runtime` tests).
     pub last_action: Option<SessionAction>,
 }
@@ -88,6 +96,9 @@ impl Default for OverlayState {
             syl_enabled: true,
             dark: None,
             on_action: None,
+            on_focus: None,
+            on_selection_change: None,
+            on_key_redirect: None,
             last_action: None,
         }
     }
@@ -145,6 +156,9 @@ impl OverlayState {
         self.last_region_hint = None;
         self.text_edit = TextEdit::new("");
         self.on_action = None;
+        self.on_focus = None;
+        self.on_selection_change = None;
+        self.on_key_redirect = None;
         self.screen_pixels = Pixels::new();
         self.screen_spare.clear();
         self.screen_spare.shrink_to_fit();
@@ -257,6 +271,28 @@ impl OverlayState {
         self.last_action = Some(action.clone());
         if let Some(cb) = self.on_action.clone() {
             cb(action);
+        }
+    }
+
+    pub fn notify_focus(&self) {
+        if let Some(cb) = &self.on_focus {
+            cb();
+        }
+    }
+
+    pub fn notify_selection_state(&self) {
+        if let Some(cb) = &self.on_selection_change {
+            let has_crop = self.session.as_ref().is_some_and(|s| {
+                matches!(
+                    s.phase,
+                    SelectionPhase::DraggingNew { .. }
+                        | SelectionPhase::Selected
+                        | SelectionPhase::Adjusting { .. }
+                        | SelectionPhase::Drawing { .. }
+                        | SelectionPhase::MovingAnnotation { .. }
+                ) || s.crop.is_some_and(|c| !c.is_empty())
+            });
+            cb(has_crop);
         }
     }
 }
@@ -441,6 +477,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         .cursor(cursor_for(state))
         .on_pointer_move_local(|s: &mut OverlayState, ev, tx| {
             tx.instant();
+            s.notify_focus();
             if let Some(session) = &mut s.session {
                 session.on_pointer_move(Pt::new(ev.x, ev.y));
             }
@@ -449,6 +486,9 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         .on_drag(|s: &mut OverlayState, d, tx| {
             tx.instant();
             let pt = Pt::new(d.x, d.y);
+            if d.phase == Phase::Down {
+                s.notify_focus();
+            }
             // If user starts clicking elsewhere while editing inline text, commit text first.
             if d.phase == Phase::Down
                 && s.session
@@ -479,10 +519,14 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                     }
                 }
             }
+            if d.phase == Phase::Down || d.phase == Phase::Up {
+                s.notify_selection_state();
+            }
             s.sync_redacts();
             s.refresh_loupe();
         })
         .on_wheel(|s: &mut OverlayState, ev: WheelEvent, tx| {
+            s.notify_focus();
             let Some(session) = &mut s.session else {
                 return false;
             };
@@ -498,15 +542,19 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             true
         })
         .on_double_press(|s: &mut OverlayState| {
+            s.notify_focus();
             if let Some(session) = &mut s.session
                 && session.crop.is_none()
             {
                 session.select_fullscreen();
             }
+            s.notify_selection_state();
         })
         .on_secondary_press(|s: &mut OverlayState, _, tx| {
             tx.instant();
+            s.notify_focus();
             let action = s.session.as_mut().and_then(SelectionSession::on_escape);
+            s.notify_selection_state();
             s.sync_redacts();
             if let Some(act) = action {
                 s.emit(act);
@@ -1595,6 +1643,17 @@ fn loupe_card(
 }
 
 pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(redirect) = state.on_key_redirect.clone()
+        && redirect(ev)
+    {
+        return true;
+    }
+    on_key_direct(state, ev, tx)
+}
+
+/// Handle a keyboard event directly on `state` (used both normally and when another monitor's
+/// overlay redirects a key event to the active/selected monitor).
+pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(session) = &mut state.session else {
         return false;
     };
@@ -1622,6 +1681,7 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
             let action = session.on_escape();
+            state.notify_selection_state();
             state.sync_redacts();
             if let Some(act) = action {
                 state.emit(act);
@@ -1721,6 +1781,7 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "f" | "F" => {
                 session.select_fullscreen();
+                state.notify_selection_state();
                 true
             }
             "m" | "M" => {
@@ -1743,6 +1804,7 @@ pub fn on_key(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if let Some(rect) = state.last_region_hint {
                     session.select_physical_region(rect);
                     state.scan_qr_in_crop();
+                    state.notify_selection_state();
                     true
                 } else {
                     false
@@ -1982,5 +2044,59 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(matches!(rt.state.last_action, Some(SessionAction::Cancel)));
+    }
+
+    #[test]
+    fn multi_monitor_selection_redirects_keys_to_selected_display() {
+        // Simulate Display 2 starting with focus, user dragging a selection on Display 1,
+        // and Enter arriving at Display 2's overlay: key must redirect to Display 1 so
+        // Display 1's selected region (not Display 2's fullscreen) is exported.
+        let mut rt_dp1 = make_runtime();
+        let mut rt_dp2 = make_runtime();
+        let redirected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let redirected_flag = redirected.clone();
+        let sel_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sel_flag = sel_active.clone();
+
+        rt_dp1.state.on_selection_change = Some(Arc::new(move |has| {
+            sel_flag.store(has, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let sel_check = sel_active.clone();
+        rt_dp2.state.on_key_redirect = Some(Arc::new(move |_ev| {
+            if sel_check.load(std::sync::atomic::Ordering::SeqCst) {
+                redirected_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        }));
+
+        // User drags region (80, 60) -> (480, 360) on Display 1.
+        rt_dp1.pointer_down(80.0, 60.0);
+        rt_dp1.pointer_move(480.0, 360.0);
+        rt_dp1.pointer_up(480.0, 360.0);
+        rt_dp1.frame(0.0);
+        assert!(sel_active.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Enter arrives at Display 2 (which originally held focus): must redirect, never export DP-2!
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        rt_dp2.key(enter.clone());
+        rt_dp2.frame(0.0);
+        assert!(redirected.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            rt_dp2.state.last_action.is_none(),
+            "unselected Display 2 must not export its own frame"
+        );
+
+        // Redirected Enter delivered directly to Display 1 exports Display 1's exact crop.
+        rt_dp1.key(enter);
+        rt_dp1.frame(0.0);
+        let Some(SessionAction::CopyPng(doc)) = &rt_dp1.state.last_action else {
+            panic!("expected Display 1 CopyPng document");
+        };
+        assert_eq!(doc.crop, PhysicalRect::new(80, 60, 400, 300));
     }
 }

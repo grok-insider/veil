@@ -34,15 +34,20 @@ pub struct RecordSpec {
 
 impl RecordSpec {
     /// Compute the even-aligned global Wayland geometry string `"X,Y WxH"` required by
-    /// H.264 (`yuv420p`) and `wf-recorder -g`.
+    /// H.264 (`yuv420p`) and `wf-recorder -g`, clamped strictly inside `monitor_logical`
+    /// so crops touching a monitor border never spill onto an adjacent display.
     pub fn geometry_arg(&self) -> String {
         let s = self.monitor_scale.max(1.0);
-        let lx = (self.rect.x as f32 / s).round() as i32;
-        let ly = (self.rect.y as f32 / s).round() as i32;
-        let lw = (self.rect.width as f32 / s).round().max(2.0) as u32;
-        let lh = (self.rect.height as f32 / s).round().max(2.0) as u32;
-        let x = self.monitor_logical.x + lx;
-        let y = self.monitor_logical.y + ly;
+        let mon_w = self.monitor_logical.width.max(2);
+        let mon_h = self.monitor_logical.height.max(2);
+        let lx = ((self.rect.x as f32 / s).round() as i32).clamp(0, (mon_w - 2) as i32) as u32;
+        let ly = ((self.rect.y as f32 / s).round() as i32).clamp(0, (mon_h - 2) as i32) as u32;
+        let max_w = (mon_w - lx).max(2);
+        let max_h = (mon_h - ly).max(2);
+        let lw = ((self.rect.width as f32 / s).round().max(2.0) as u32).min(max_w);
+        let lh = ((self.rect.height as f32 / s).round().max(2.0) as u32).min(max_h);
+        let x = self.monitor_logical.x + lx as i32;
+        let y = self.monitor_logical.y + ly as i32;
         // H.264 yuv420p requires even width and height >= 2.
         let w = (lw & !1).max(2);
         let h = (lh & !1).max(2);
@@ -108,6 +113,9 @@ impl ActiveRecording {
         };
 
         let mut cmd = Command::new("wf-recorder");
+        if !spec.monitor_name.is_empty() {
+            cmd.arg("-o").arg(&spec.monitor_name);
+        }
         cmd.arg("-g")
             .arg(&geo)
             .arg("-r")
@@ -388,5 +396,28 @@ mod tests {
             output_path: PathBuf::from("/tmp/out.mp4"),
         };
         assert_eq!(spec.geometry_arg(), "2661,55 640x480");
+    }
+
+    #[test]
+    fn record_geometry_clamps_strictly_inside_monitor_bounds() {
+        // Crop touching the right/bottom border of Display 1 (0..2560 x 0..1440) must never
+        // spill onto adjacent Display 2 at x = 2560.
+        let spec = RecordSpec {
+            rect: PhysicalRect::new(2400, 1300, 300, 200),
+            monitor_logical: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            monitor_scale: 1.0,
+            monitor_name: "DP-1".into(),
+            kind: RecordKind::Video,
+            audio: AudioMode::None,
+            fps: 60,
+            gif_fps: 15,
+            output_path: PathBuf::from("/tmp/out.mp4"),
+        };
+        assert_eq!(spec.geometry_arg(), "2400,1300 160x140");
     }
 }

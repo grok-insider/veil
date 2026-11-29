@@ -1149,3 +1149,34 @@ impl Drop for OutputCapturer {
         let _ = self.conn.flush();
     }
 }
+
+/// Resolve the Wayland registry global `name` (`u32`) for a named output (e.g. `"DP-2"`).
+pub fn output_wayland_name(output_name: &str) -> Option<u32> {
+    let conn = Connection::connect_to_env().ok()?;
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut state = State::new();
+
+    let _registry = display.get_registry(&qh, ());
+    queue.roundtrip(&mut state).ok()?;
+    if let Some(mgr) = state.xdg_output_mgr.clone() {
+        for (idx, out) in state.outputs.iter_mut().enumerate() {
+            out.xdg_output = Some(mgr.get_xdg_output(&out.wl_output, &qh, idx));
+        }
+    }
+    queue.roundtrip(&mut state).ok()?;
+
+    let found = state
+        .outputs
+        .iter()
+        .find(|o| o.name == output_name)
+        .map(|o| o.wayland_name);
+    for out in &state.outputs {
+        if let Some(xo) = &out.xdg_output {
+            xo.destroy();
+        }
+    }
+    let _ = conn.flush();
+    found
+}

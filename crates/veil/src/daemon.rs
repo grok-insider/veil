@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -577,8 +577,11 @@ impl DaemonContext {
                 (m.name.clone(), log_w, log_h, m.x, m.y, s)
             })
             .unwrap_or_else(|| ("edit".into(), frame.width, frame.height, 0, 0, 1.0));
+        let wayland_name = focused
+            .and_then(|m| veil_platform::output_wayland_name(&m.name))
+            .unwrap_or(0);
         let mon = MonitorGeometry {
-            wayland_name: 0,
+            wayland_name,
             name,
             logical: LogicalRect {
                 x: lx,
@@ -966,7 +969,7 @@ fn attach_overlay_slots<S: 'static>(
             placement: Some(OverlayPlacement::FullScreen),
             display: DisplayTarget::Primary,
             level: OverlayLevel::AboveOverlays,
-            keys: KeyPolicy::OnDemand,
+            keys: KeyPolicy::Exclusive,
             input: OverlayInput::All,
             ..Default::default()
         };
@@ -1079,6 +1082,15 @@ fn present_captures(
     let handles_for_close = handles.to_vec();
     let done_once = Arc::new(AtomicBool::new(false));
     let active_count = captures.len().min(handles.len());
+    let focused_slot = captures
+        .iter()
+        .take(active_count)
+        .position(|c| c.monitor.focused)
+        .unwrap_or(0);
+    let active_handles: Vec<OverlayHandle<OverlayState>> =
+        handles.iter().take(active_count).cloned().collect();
+    let active_slot = Arc::new(AtomicUsize::new(focused_slot));
+    let selected_slot = Arc::new(AtomicIsize::new(-1));
     // Prepare GPU RGBA upload buffers in parallel off the UI thread so `handle.update`
     // never blocks the Rune event loop copying multi-megabyte frames.
     let gpu_buffers: Vec<Vec<u8>> = if active_count > 1 {
@@ -1101,14 +1113,14 @@ fn present_captures(
             .collect()
     };
 
-    for ((cap, gpu_rgba), handle) in captures
+    for (slot, ((cap, gpu_rgba), handle)) in captures
         .into_iter()
         .take(active_count)
         .zip(gpu_buffers)
         .zip(handles.iter())
+        .enumerate()
     {
         let display = display_target(cap.monitor.wayland_name);
-        let focused = cap.monitor.focused;
         let mon_name = cap.monitor.name.clone();
         let last_hint = last_saved
             .as_ref()
@@ -1133,6 +1145,7 @@ fn present_captures(
                 return;
             }
             for h in &close_handles {
+                h.release_keys();
                 h.hide();
                 h.update(|st, _| st.clear());
             }
@@ -1252,16 +1265,113 @@ fn present_captures(
             });
         });
 
+        let active_focus = active_slot.clone();
+        let selected_focus = selected_slot.clone();
+        let handles_focus = active_handles.clone();
+        let on_focus: overlay::FocusCallback = Arc::new(move || {
+            let prev = active_focus.swap(slot, Ordering::SeqCst);
+            if prev != slot {
+                let sel = selected_focus.load(Ordering::SeqCst);
+                let steal_keys = sel < 0 || sel == slot as isize;
+                for (j, h) in handles_focus.iter().enumerate() {
+                    if j != slot {
+                        if steal_keys {
+                            h.release_keys();
+                        }
+                        h.update(|st, tx| {
+                            if let Some(sess) = &mut st.session
+                                && sess.crop.is_none()
+                            {
+                                tx.instant();
+                                sess.cursor = None;
+                            }
+                        });
+                    }
+                }
+                if steal_keys && let Some(target) = handles_focus.get(slot) {
+                    target.request_keys();
+                }
+            }
+        });
+
+        let selected_cb = selected_slot.clone();
+        let active_sel = active_slot.clone();
+        let handles_sel = active_handles.clone();
+        let on_selection_change: overlay::SelectionChangeCallback = Arc::new(move |has_crop| {
+            if has_crop {
+                selected_cb.store(slot as isize, Ordering::SeqCst);
+                active_sel.store(slot, Ordering::SeqCst);
+                for (j, h) in handles_sel.iter().enumerate() {
+                    if j != slot {
+                        h.release_keys();
+                        h.update(|st, tx| {
+                            if let Some(sess) = &mut st.session
+                                && sess.crop.is_some()
+                            {
+                                tx.instant();
+                                sess.crop = None;
+                                sess.extra_crops.clear();
+                                sess.detected_qr = None;
+                                sess.phase = veil_core::SelectionPhase::Idle;
+                                sess.annotations.clear();
+                                sess.undo_stack.clear();
+                                sess.redo_stack.clear();
+                                sess.redact_revision += 1;
+                                st.sync_redacts();
+                            }
+                        });
+                    }
+                }
+                if let Some(target) = handles_sel.get(slot) {
+                    target.request_keys();
+                }
+            } else {
+                let _ = selected_cb.compare_exchange(
+                    slot as isize,
+                    -1,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                );
+            }
+        });
+
+        let selected_key = selected_slot.clone();
+        let active_key = active_slot.clone();
+        let handles_key = active_handles.clone();
+        let on_key_redirect: overlay::KeyRedirectCallback = Arc::new(move |ev| {
+            let sel = selected_key.load(Ordering::SeqCst);
+            let target = if sel >= 0 {
+                sel as usize
+            } else {
+                active_key.load(Ordering::SeqCst)
+            };
+            if target != slot
+                && let Some(h) = handles_key.get(target)
+            {
+                let ev_owned = ev.clone();
+                h.update(move |st, tx| {
+                    let _ = overlay::on_key_direct(st, &ev_owned, tx);
+                });
+                return true;
+            }
+            false
+        });
+
         handle.set_display(display);
         handle.set_placement(Some(OverlayPlacement::FullScreen));
         handle.update(move |st, tx| {
             tx.instant();
             st.load_capture_with_buffer(mon, frame, gpu_rgba, wins, &cfg_overlay, Some(on_action));
             st.last_region_hint = last_hint;
+            st.on_focus = Some(on_focus);
+            st.on_selection_change = Some(on_selection_change);
+            st.on_key_redirect = Some(on_key_redirect);
         });
         handle.show();
-        if focused {
+        if slot == focused_slot {
             handle.request_keys();
+        } else {
+            handle.release_keys();
         }
     }
 }
@@ -1514,11 +1624,13 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                         width: log_w,
                                         height: log_h,
                                     };
+                                    let wl_name = veil_platform::output_wayland_name(&mon.name)
+                                        .unwrap_or(0);
                                     match ctx.start_recording(
                                         rect,
                                         logical_rect,
                                         mon.name.clone(),
-                                        0,
+                                        wl_name,
                                         logical,
                                         scale,
                                         kind,
