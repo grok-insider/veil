@@ -3,9 +3,12 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use veil_core::PhysicalRect;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastRegion {
@@ -38,9 +41,10 @@ pub fn save(region: &LastRegion) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(region) {
-        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &path);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }

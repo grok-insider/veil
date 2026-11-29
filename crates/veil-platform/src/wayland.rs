@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use memmap2::MmapMut;
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
-use veil_core::pixel::unpack_shm_to_rgba;
-use veil_core::{LogicalRect, MonitorGeometry, MonitorTransform, PixelFormat};
+use veil_core::pixel::{unpack_shm_rect_to_rgba, unpack_shm_to_rgba};
+use veil_core::{CaptureFrame, LogicalRect, MonitorGeometry, MonitorTransform, PhysicalRect, PixelFormat};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
     wl_output::{self, WlOutput},
@@ -155,6 +155,7 @@ struct State {
     outputs: Vec<OutputInfo>,
     wlr_frames: Vec<WlrFrameState>,
     ext_sessions: Vec<ExtSessionState>,
+    reusable_shm: Option<ShmBuffer>,
 }
 
 impl State {
@@ -168,7 +169,31 @@ impl State {
             outputs: Vec::new(),
             wlr_frames: Vec::new(),
             ext_sessions: Vec::new(),
+            reusable_shm: None,
         }
+    }
+
+    fn take_or_create_shm(
+        &mut self,
+        qh: &QueueHandle<State>,
+        width: u32,
+        height: u32,
+        stride: u32,
+        wl_format: wl_shm::Format,
+        format: PixelFormat,
+    ) -> Result<ShmBuffer, PlatformError> {
+        if let Some(prev) = self.reusable_shm.take() {
+            if prev.width == width
+                && prev.height == height
+                && prev.stride == stride
+                && prev.format == format
+            {
+                return Ok(prev);
+            }
+            prev.destroy();
+        }
+        let shm = self.shm.as_ref().ok_or(PlatformError::UnsupportedCompositor)?;
+        ShmBuffer::create(shm, qh, width, height, stride, wl_format, format)
     }
 }
 
@@ -402,16 +427,21 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
             }
             zwlr_screencopy_frame_v1::Event::BufferDone => {
                 fs.buffer_done = true;
-                if let (Some(shm), Some((wl_fmt, pf, w, h, stride))) =
-                    (state.shm.as_ref(), fs.pending_format)
-                {
-                    match ShmBuffer::create(shm, qh, w, h, stride, wl_fmt, pf) {
+                let pending = fs.pending_format;
+                if let Some((wl_fmt, pf, w, h, stride)) = pending {
+                    match state.take_or_create_shm(qh, w, h, stride, wl_fmt, pf) {
                         Ok(buf) => {
                             frame.copy(&buf.buffer);
-                            fs.shm = Some(buf);
+                            if let Some(fs) = state.wlr_frames.get_mut(slot) {
+                                fs.shm = Some(buf);
+                            } else {
+                                buf.destroy();
+                            }
                         }
                         Err(_) => {
-                            fs.failed = true;
+                            if let Some(fs) = state.wlr_frames.get_mut(slot) {
+                                fs.failed = true;
+                            }
                         }
                     }
                 } else {
@@ -499,24 +529,35 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, usize> for State {
                 if ss.frame_started || ss.width == 0 || ss.height == 0 {
                     return;
                 }
+                let w = ss.width;
+                let h = ss.height;
                 let best = ss
                     .formats
                     .iter()
                     .copied()
                     .max_by_key(|(_, pf)| pf.preference());
-                if let (Some(shm), Some((wl_fmt, pf))) = (state.shm.as_ref(), best) {
-                    let stride = ss.width * 4;
-                    match ShmBuffer::create(shm, qh, ss.width, ss.height, stride, wl_fmt, pf) {
+                if let Some((wl_fmt, pf)) = best {
+                    let stride = w * 4;
+                    match state.take_or_create_shm(qh, w, h, stride, wl_fmt, pf) {
                         Ok(buf) => {
                             let frame = session.create_frame(qh, slot);
                             frame.attach_buffer(&buf.buffer);
-                            frame.damage_buffer(0, 0, ss.width as i32, ss.height as i32);
+                            frame.damage_buffer(0, 0, w as i32, h as i32);
                             frame.capture();
-                            ss.shm = Some(buf);
-                            ss.frame = Some(frame);
-                            ss.frame_started = true;
+                            if let Some(ss) = state.ext_sessions.get_mut(slot) {
+                                ss.shm = Some(buf);
+                                ss.frame = Some(frame);
+                                ss.frame_started = true;
+                            } else {
+                                frame.destroy();
+                                buf.destroy();
+                            }
                         }
-                        Err(_) => ss.failed = true,
+                        Err(_) => {
+                            if let Some(ss) = state.ext_sessions.get_mut(slot) {
+                                ss.failed = true;
+                            }
+                        }
                     }
                 } else {
                     ss.failed = true;
@@ -905,4 +946,206 @@ fn capture_via_wlr(
         jobs.push((fs.output_idx, shm, fs.y_invert, transform));
     }
     unpack_batch(jobs)
+}
+
+/// Persistent single-output Wayland capturer for high-FPS scrolling screenshots.
+/// Keeps the Wayland connection, output handles, and `wl_shm` memfd buffer alive across
+/// frames and unpacks only the requested sub-rectangle, avoiding full-frame allocations and
+/// per-frame Wayland/Hyprland roundtrips.
+pub struct OutputCapturer {
+    conn: Connection,
+    queue: wayland_client::EventQueue<State>,
+    qh: QueueHandle<State>,
+    state: State,
+    output_idx: usize,
+    include_cursor: bool,
+}
+
+impl OutputCapturer {
+    pub fn new(output_name: &str, include_cursor: bool) -> Result<Self, PlatformError> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| PlatformError::WaylandConnect(e.to_string()))?;
+        let display = conn.display();
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = State::new();
+
+        let _registry = display.get_registry(&qh, ());
+        queue
+            .roundtrip(&mut state)
+            .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+        if state.outputs.is_empty() {
+            return Err(PlatformError::NoOutputs);
+        }
+        if let Some(mgr) = state.xdg_output_mgr.clone() {
+            for (idx, out) in state.outputs.iter_mut().enumerate() {
+                out.xdg_output = Some(mgr.get_xdg_output(&out.wl_output, &qh, idx));
+            }
+        }
+        queue
+            .roundtrip(&mut state)
+            .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+
+        if (state.ext_source_mgr.is_none() || state.ext_capture_mgr.is_none())
+            && state.wlr_screencopy.is_none()
+        {
+            return Err(PlatformError::UnsupportedCompositor);
+        }
+
+        let output_idx = state
+            .outputs
+            .iter()
+            .position(|o| o.name == output_name)
+            .unwrap_or(0);
+
+        Ok(Self {
+            conn,
+            queue,
+            qh,
+            state,
+            output_idx,
+            include_cursor,
+        })
+    }
+
+    pub fn wayland_name(&self) -> u32 {
+        self.state.outputs[self.output_idx].wayland_name
+    }
+
+    /// Capture the output and unpack only `rect` into an RGBA8 `CaptureFrame`.
+    pub fn capture_rect(&mut self, rect: PhysicalRect) -> Result<CaptureFrame, PlatformError> {
+        let (shm, y_invert, transform) = if let (Some(src_mgr), Some(cap_mgr)) = (
+            self.state.ext_source_mgr.clone(),
+            self.state.ext_capture_mgr.clone(),
+        ) {
+            let options = if self.include_cursor {
+                ext_image_copy_capture_manager_v1::Options::PaintCursors
+            } else {
+                ext_image_copy_capture_manager_v1::Options::empty()
+            };
+            let out = &self.state.outputs[self.output_idx];
+            let source = src_mgr.create_source(&out.wl_output, &self.qh, ());
+            let session = cap_mgr.create_session(&source, options, &self.qh, 0);
+            self.state.ext_sessions.clear();
+            self.state.ext_sessions.push(ExtSessionState {
+                output_idx: self.output_idx,
+                ..Default::default()
+            });
+            while self.state.ext_sessions.iter().any(|s| !s.ready && !s.failed) {
+                self.queue
+                    .blocking_dispatch(&mut self.state)
+                    .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+            }
+            let ss = self.state.ext_sessions.pop().expect("single session");
+            if let Some(frame_obj) = ss.frame {
+                frame_obj.destroy();
+            }
+            session.destroy();
+            source.destroy();
+            let output_name = self.state.outputs[self.output_idx].name.clone();
+            if ss.failed || !ss.ready {
+                if let Some(shm) = ss.shm {
+                    self.state.reusable_shm = Some(shm);
+                }
+                return Err(PlatformError::CaptureFailed {
+                    output: output_name,
+                    reason: "ext-image-copy-capture frame failed".into(),
+                });
+            }
+            let shm = ss.shm.ok_or_else(|| PlatformError::CaptureFailed {
+                output: output_name,
+                reason: "missing shm buffer".into(),
+            })?;
+            let transform = ss
+                .transform
+                .unwrap_or(self.state.outputs[self.output_idx].transform);
+            (shm, false, transform)
+        } else if let Some(wlr_mgr) = self.state.wlr_screencopy.clone() {
+            let overlay_cursor = i32::from(self.include_cursor);
+            let out = &self.state.outputs[self.output_idx];
+            let frame_obj = wlr_mgr.capture_output(overlay_cursor, &out.wl_output, &self.qh, 0);
+            self.state.wlr_frames.clear();
+            self.state.wlr_frames.push(WlrFrameState {
+                output_idx: self.output_idx,
+                ..Default::default()
+            });
+            self.queue
+                .roundtrip(&mut self.state)
+                .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+            let need_v2_copy = self
+                .state
+                .wlr_frames
+                .first()
+                .and_then(|fs| {
+                    (!fs.buffer_done && fs.shm.is_none() && !fs.failed)
+                        .then_some(fs.pending_format)
+                        .flatten()
+                });
+            if let Some((wl_fmt, pf, w, h, stride)) = need_v2_copy {
+                match self
+                    .state
+                    .take_or_create_shm(&self.qh, w, h, stride, wl_fmt, pf)
+                {
+                    Ok(buf) => {
+                        frame_obj.copy(&buf.buffer);
+                        self.state.wlr_frames[0].shm = Some(buf);
+                    }
+                    Err(_) => self.state.wlr_frames[0].failed = true,
+                }
+            }
+            while self.state.wlr_frames.iter().any(|f| !f.ready && !f.failed) {
+                self.queue
+                    .blocking_dispatch(&mut self.state)
+                    .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
+            }
+            let fs = self.state.wlr_frames.pop().expect("single wlr frame");
+            frame_obj.destroy();
+            let output_name = self.state.outputs[self.output_idx].name.clone();
+            if fs.failed || !fs.ready {
+                if let Some(shm) = fs.shm {
+                    self.state.reusable_shm = Some(shm);
+                }
+                return Err(PlatformError::CaptureFailed {
+                    output: output_name,
+                    reason: "zwlr-screencopy frame failed".into(),
+                });
+            }
+            let shm = fs.shm.ok_or_else(|| PlatformError::CaptureFailed {
+                output: output_name,
+                reason: "missing shm buffer".into(),
+            })?;
+            let transform = self.state.outputs[self.output_idx].transform;
+            (shm, fs.y_invert, transform)
+        } else {
+            return Err(PlatformError::UnsupportedCompositor);
+        };
+
+        let result = unpack_shm_rect_to_rgba(
+            &shm.mmap,
+            shm.width,
+            shm.height,
+            shm.stride,
+            shm.format,
+            y_invert,
+            transform,
+            rect,
+        );
+        self.state.reusable_shm = Some(shm);
+        let _ = self.conn.flush();
+        Ok(result?)
+    }
+}
+
+impl Drop for OutputCapturer {
+    fn drop(&mut self) {
+        if let Some(shm) = self.state.reusable_shm.take() {
+            shm.destroy();
+        }
+        for out in &self.state.outputs {
+            if let Some(xo) = &out.xdg_output {
+                xo.destroy();
+            }
+        }
+        let _ = self.conn.flush();
+    }
 }

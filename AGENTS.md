@@ -18,27 +18,29 @@ One Cargo workspace, hexagonal boundaries:
   pixel unpacking (`XRGB8888`/`ARGB8888`/`XBGR8888`/`ABGR8888` + 10-bit
   `2101010`), `MonitorGeometry`, logical↔physical mapping, shared vector math
   (arrow geometry, Douglas-Peucker + Catmull-Rom smoothing, annotation
-  hit-testing), `Document`, `Annotation` (all 7 tools + Clean Frame),
-  `SelectionSession` (window snap + in-place editor + undo/redo), `Config`
-  (TOML). Zero I/O, zero Rune.
+  hit-testing, 2D panel detection, scrolling stitcher), `Document`, `Annotation`
+  (all 9 tools + Clean Frame), `SelectionSession` (window/panel snap +
+  multi-region + in-place editor + undo/redo), `Config` (TOML). Zero I/O, zero Rune.
 - **`veil-export`** (`crates/veil-export`): CPU 1:1 crop + destructive redaction
-  (pixelate/blur strictly inside rect) + `tiny-skia` vector rasterizer +
-  `ab_glyph` IBM Plex Sans SemiBold text & step numbers + Clean Frame wrapper +
-  fast PNG/WebP/JPEG encoder.
+  (pixelate/blur strictly inside rect) + Spotlight + SmartErase + `tiny-skia`
+  vector rasterizer + `ab_glyph` IBM Plex Sans SemiBold text & step numbers +
+  QR decoding (`rqrr`) + Clean Frame wrapper + fast PNG/WebP/JPEG encoder.
 - **`veil-platform`** (`crates/veil-platform`): OS adapters. Linux/Wayland
   (Hyprland): parallel multi-monitor capture via `ext-image-copy-capture-v1`
   with fallback to `zwlr-screencopy-v1`, direct Hyprland IPC socket
-  (`j/monitors`, `j/clients`, `j/activewindow`, visible windows per monitor),
-  Wayland clipboard (`wl-copy` detached handoff + `VEIL_CLIPBOARD_MOCK`),
-  opt-in `OcrPort` (`CommandOcr`), and opt-in `UploadPort` (`CurlUpload`).
+  (`j/monitors`, `j/clients`, `j/activewindow`, `j/cursorpos`), Wayland clipboard
+  (`wl-copy`/`wl-paste` + `VEIL_CLIPBOARD_MOCK`), `wf-recorder`/`ffmpeg` MP4 &
+  GIF recording, opt-in `OcrPort` (`CommandOcr`), opt-in `UploadPort`
+  (`CurlUpload`), and Syl integration.
 - **`veil-ipc`** (`crates/veil-ipc`): Newline-framed JSON protocol over
-  `$XDG_RUNTIME_DIR/veil/ipc.sock` (mode `0600`) for `capture`, `pin`,
-  `settings`, `status`, `stop`.
+  `$XDG_RUNTIME_DIR/veil/ipc.sock` (mode `0600`) for `capture`, `pin`, `edit`,
+  `record`, `scroll`, `settings`, `status`, `stop`.
 - **`veil`** (`crates/veil`, Rune): Single binary with `daemon`, `capture`,
-  `pin`, `settings`, `status`, `stop`, `--snap`, and `--list-scenes`.
-  Resident daemon uses `App::windowless().keep_running()` + `rune::tray::Tray`
-  + fullscreen `veil-overlay`, floating `veil-pin`, and bottom-right
-  `veil-toast` slots (all with `release_gpu_when_hidden()` = 0 MB idle VRAM).
+  `pin`, `edit`, `record`, `scroll`, `settings`, `status`, `stop`, `--snap`,
+  and `--list-scenes`. Resident daemon uses `App::windowless().keep_running()` +
+  `rune::tray::Tray` + fullscreen `veil-overlay`, floating `veil-pin`,
+  bottom-right `veil-toast`, top-center `veil-hud`, and click-through
+  `veil-frame` slots (all with `release_gpu_when_hidden()` = 0 MB idle VRAM).
 
 ## Build and test
 
@@ -74,6 +76,6 @@ cargo run -p veil -- settings --snap /tmp/veil-settings-dark.png --scene setting
   Veil copies to clipboard or saves files into `save_dir`
   (`~/Pictures/Screenshots/`).
 - **Hyprland `no_anim`:** layer surfaces use namespaces `veil-overlay`,
-  `veil-pin`, and `veil-toast`.
+  `veil-pin`, `veil-toast`, `veil-hud`, and `veil-frame`.
 - **Design tokens:** Fabrials UI 0.12 (`fabrials-theme`) + embedded IBM Plex
   Sans / IBM Plex Mono (`tabular-nums`). Text on screen is English.

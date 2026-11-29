@@ -51,6 +51,7 @@ pub type ActionCallback = Arc<dyn Fn(SessionAction) + Send + Sync>;
 pub struct OverlayState {
     pub session: Option<SelectionSession>,
     pub screen_pixels: Pixels,
+    screen_spare: Vec<u8>,
     pub loupe_pixels: Pixels,
     loupe_spare: Vec<u8>,
     last_loupe_px: Option<(u32, u32)>,
@@ -73,6 +74,7 @@ impl Default for OverlayState {
         Self {
             session: None,
             screen_pixels: Pixels::new(),
+            screen_spare: Vec::new(),
             loupe_pixels: Pixels::new(),
             loupe_spare: Vec::new(),
             last_loupe_px: None,
@@ -144,6 +146,8 @@ impl OverlayState {
         self.text_edit = TextEdit::new("");
         self.on_action = None;
         self.screen_pixels = Pixels::new();
+        self.screen_spare.clear();
+        self.screen_spare.shrink_to_fit();
         self.loupe_pixels = Pixels::new();
         self.loupe_spare.clear();
         self.loupe_spare.shrink_to_fit();
@@ -201,14 +205,19 @@ impl OverlayState {
             return;
         }
         let has_px_ann = session.annotations.iter().any(Annotation::affects_pixels);
+        let mut buf = std::mem::take(&mut self.screen_spare);
+        buf.clear();
+        buf.extend_from_slice(&session.frame.rgba);
         if !has_px_ann {
-            self.screen_pixels.set(
-                session.frame.width,
-                session.frame.height,
-                session.frame.rgba.clone(),
-            );
+            self.screen_spare =
+                self.screen_pixels
+                    .replace(session.frame.width, session.frame.height, buf);
         } else {
-            let mut working = (*session.frame).clone();
+            let mut working = CaptureFrame {
+                width: session.frame.width,
+                height: session.frame.height,
+                rgba: buf,
+            };
             let mut spotlights: Vec<RectF> = Vec::new();
             for ann in &session.annotations {
                 if !ann.affects_pixels() {
@@ -230,8 +239,9 @@ impl OverlayState {
             if !spotlights.is_empty() {
                 veil_export::apply_spotlights(&mut working, &spotlights);
             }
-            self.screen_pixels
-                .set(working.width, working.height, working.rgba);
+            self.screen_spare =
+                self.screen_pixels
+                    .replace(working.width, working.height, working.rgba);
         }
         self.rendered_redact_rev = session.redact_revision;
     }
@@ -741,6 +751,7 @@ fn add_annotation_layer(
                 .child(
                     text_input(text_edit, style)
                         .key("inline-text-input")
+                        .label("Annotation text")
                         .color(theme::rgba8_to_color(session.active_color))
                         .on_edit(|s: &mut OverlayState| &mut s.text_edit)
                         .on_submit(|s: &mut OverlayState, tx| {

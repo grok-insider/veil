@@ -7,11 +7,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use veil_core::{AudioMode, LogicalRect, PhysicalRect, RecordKind};
 
 use crate::PlatformError;
+
+static REC_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct RecordSpec {
@@ -56,6 +59,22 @@ pub struct ActiveRecording {
     raw_video_path: PathBuf,
     raw_mic_path: Option<PathBuf>,
     started_at: Instant,
+    stopped: bool,
+}
+
+impl Drop for ActiveRecording {
+    fn drop(&mut self) {
+        if !self.stopped {
+            send_sigint(self.video_child.id());
+            if let Some(ref mic) = self.mic_child {
+                send_sigint(mic.id());
+            }
+            wait_with_timeout(&mut self.video_child, Duration::from_secs(2));
+            if let Some(mut mic) = self.mic_child.take() {
+                wait_with_timeout(&mut mic, Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 impl ActiveRecording {
@@ -71,10 +90,11 @@ impl ActiveRecording {
             spec.audio
         };
 
+        let seq = REC_SEQ.fetch_add(1, Ordering::Relaxed);
         let needs_postprocess =
             spec.kind == RecordKind::Gif || effective_audio == AudioMode::Both;
         let raw_video_path = if needs_postprocess {
-            std::env::temp_dir().join(format!("veil-rec-{}.mp4", std::process::id()))
+            std::env::temp_dir().join(format!("veil-rec-{}-{seq}.mp4", std::process::id()))
         } else {
             spec.output_path.clone()
         };
@@ -127,7 +147,7 @@ impl ActiveRecording {
         // and mix losslessly on stop without re-encoding video.
         let (mic_child, raw_mic_path) = if effective_audio == AudioMode::Both {
             let mic_path =
-                std::env::temp_dir().join(format!("veil-rec-mic-{}.m4a", std::process::id()));
+                std::env::temp_dir().join(format!("veil-rec-mic-{}-{seq}.m4a", std::process::id()));
             let _ = fs::remove_file(&mic_path);
             let child = Command::new("ffmpeg")
                 .args([
@@ -163,6 +183,7 @@ impl ActiveRecording {
             raw_video_path,
             raw_mic_path,
             started_at: Instant::now(),
+            stopped: false,
         })
     }
 
@@ -181,6 +202,7 @@ impl ActiveRecording {
     /// Gracefully stop recording (`SIGINT`), finalize MP4/audio mix or 2-pass GIF,
     /// and return the final output path.
     pub fn stop(mut self) -> Result<PathBuf, PlatformError> {
+        self.stopped = true;
         send_sigint(self.video_child.id());
         if let Some(ref mic) = self.mic_child {
             send_sigint(mic.id());
@@ -204,7 +226,7 @@ impl ActiveRecording {
                     self.spec.gif_fps.clamp(5, 30),
                 )?;
                 let _ = fs::remove_file(&self.raw_video_path);
-                Ok(self.spec.output_path)
+                Ok(self.spec.output_path.clone())
             }
             RecordKind::Video => {
                 if let Some(mic_path) = &self.raw_mic_path {
@@ -218,30 +240,36 @@ impl ActiveRecording {
                         match mixed {
                             Ok(()) => {
                                 let _ = fs::remove_file(&self.raw_video_path);
-                                return Ok(self.spec.output_path);
+                                return Ok(self.spec.output_path.clone());
                             }
                             Err(_) => {
                                 // Fall back to system-audio MP4 rather than losing the recording.
-                                let _ = fs::rename(&self.raw_video_path, &self.spec.output_path)
-                                    .or_else(|_| {
-                                        fs::copy(&self.raw_video_path, &self.spec.output_path)
-                                            .map(|_| ())
-                                    });
-                                let _ = fs::remove_file(&self.raw_video_path);
-                                return Ok(self.spec.output_path);
+                                move_file(&self.raw_video_path, &self.spec.output_path)?;
+                                return Ok(self.spec.output_path.clone());
                             }
                         }
                     }
                     let _ = fs::remove_file(mic_path);
-                    let _ = fs::rename(&self.raw_video_path, &self.spec.output_path).or_else(|_| {
-                        fs::copy(&self.raw_video_path, &self.spec.output_path).map(|_| ())
-                    });
-                    let _ = fs::remove_file(&self.raw_video_path);
+                    move_file(&self.raw_video_path, &self.spec.output_path)?;
                 }
-                Ok(self.spec.output_path)
+                Ok(self.spec.output_path.clone())
             }
         }
     }
+}
+
+fn move_file(from: &Path, to: &Path) -> Result<(), PlatformError> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to).map_err(|e| {
+        PlatformError::Record(format!(
+            "failed moving recording to {}: {e}",
+            to.display()
+        ))
+    })?;
+    let _ = fs::remove_file(from);
+    Ok(())
 }
 
 fn send_sigint(pid: u32) {

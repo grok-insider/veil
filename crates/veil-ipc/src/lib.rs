@@ -2,7 +2,7 @@
 //! so `veil capture` wakes the resident `veil daemon` in < 1 ms.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -134,7 +136,7 @@ where
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(MAX_REQUEST_BYTES);
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
     if n == 0 {

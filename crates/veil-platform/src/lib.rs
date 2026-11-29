@@ -49,6 +49,8 @@ pub struct MonitorCapture {
     pub frame: Arc<CaptureFrame>,
 }
 
+pub use wayland::OutputCapturer;
+
 /// Capture all active Wayland outputs into memory in parallel.
 pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
     wayland::capture_all_outputs(include_cursor)

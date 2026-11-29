@@ -5,7 +5,8 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use image::codecs::jpeg::JpegEncoder;
@@ -22,6 +23,14 @@ use veil_core::{
 };
 
 const FONT_SEMIBOLD: &[u8] = include_bytes!("../../veil/assets/fonts/IBMPlexSans-SemiBold.ttf");
+static CACHED_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn embedded_font() -> Option<&'static FontRef<'static>> {
+    CACHED_FONT
+        .get_or_init(|| FontRef::try_from_slice(FONT_SEMIBOLD).ok())
+        .as_ref()
+}
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -262,7 +271,7 @@ fn apply_annotations_onto(out: &mut CaptureFrame, crop: PhysicalRect, annotation
     }
 
     // Step 3: Text and Step numbers with embedded IBM Plex Sans SemiBold.
-    if let Ok(font) = FontRef::try_from_slice(FONT_SEMIBOLD) {
+    if let Some(font) = embedded_font() {
         for ann in annotations {
             match ann {
                 Annotation::Text {
@@ -273,7 +282,7 @@ fn apply_annotations_onto(out: &mut CaptureFrame, crop: PhysicalRect, annotation
                     bg,
                 } => {
                     let p = translate_pt(*pos, crop);
-                    draw_text_annotation(out, &font, p, text, *color, *size, *bg);
+                    draw_text_annotation(out, font, p, text, *color, *size, *bg);
                 }
                 Annotation::Step {
                     pos,
@@ -284,7 +293,7 @@ fn apply_annotations_onto(out: &mut CaptureFrame, crop: PhysicalRect, annotation
                     let p = translate_pt(*pos, crop);
                     let fg = contrasting_ink(*color);
                     let label = number.to_string();
-                    draw_centered_text(out, &font, p, &label, fg, *radius * 1.15);
+                    draw_centered_text(out, font, p, &label, fg, *radius * 1.15);
                 }
                 _ => {}
             }
@@ -377,6 +386,9 @@ pub fn apply_redact(frame: &mut CaptureFrame, rect: RectF, kind: RedactKind) {
                 buf[dst..dst + rw * 4].copy_from_slice(&frame.rgba[src..src + rw * 4]);
             }
             // 3-pass separable box blur with true O(1) sliding-window accumulators.
+            let mut col_r = vec![0u32; rw];
+            let mut col_g = vec![0u32; rw];
+            let mut col_b = vec![0u32; rw];
             for _ in 0..3 {
                 // Horizontal pass: sliding window over [lo..=hi] per row.
                 for y in 0..rh {
@@ -415,9 +427,9 @@ pub fn apply_redact(frame: &mut CaptureFrame, rect: RectF, kind: RedactKind) {
                     }
                 }
                 // Vertical pass: cache-friendly row-major sliding window with column sums.
-                let mut col_r = vec![0u32; rw];
-                let mut col_g = vec![0u32; rw];
-                let mut col_b = vec![0u32; rw];
+                col_r.fill(0);
+                col_g.fill(0);
+                col_b.fill(0);
                 let init_hi = r.min(rh - 1);
                 for k in 0..=init_hi {
                     let row_slice = &tmp[k * rw * 4..(k + 1) * rw * 4];
@@ -558,17 +570,47 @@ pub fn apply_spotlights(frame: &mut CaptureFrame, rects: &[RectF]) {
         return;
     }
     let w = frame.width as usize;
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(bounds.len());
     for y in 0..frame.height {
+        spans.clear();
+        for &(x0, y0, x1, y1) in &bounds {
+            if y >= y0 && y < y1 {
+                spans.push((x0 as usize, x1 as usize));
+            }
+        }
         let row = &mut frame.rgba[(y as usize) * w * 4..(y as usize + 1) * w * 4];
-        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let xu = x as u32;
-            let lit = bounds
-                .iter()
-                .any(|&(x0, y0, x1, y1)| xu >= x0 && xu < x1 && y >= y0 && y < y1);
-            if !lit && px[3] > 0 {
-                px[0] = ((u16::from(px[0]) * 108) / 255) as u8;
-                px[1] = ((u16::from(px[1]) * 108) / 255) as u8;
-                px[2] = ((u16::from(px[2]) * 108) / 255) as u8;
+        let row_px = row.as_chunks_mut::<4>().0;
+        if spans.is_empty() {
+            for px in row_px {
+                if px[3] > 0 {
+                    px[0] = ((u16::from(px[0]) * 108) / 255) as u8;
+                    px[1] = ((u16::from(px[1]) * 108) / 255) as u8;
+                    px[2] = ((u16::from(px[2]) * 108) / 255) as u8;
+                }
+            }
+            continue;
+        }
+        spans.sort_unstable_by_key(|s| s.0);
+        let mut cursor = 0usize;
+        for &(sx0, sx1) in &spans {
+            if sx0 > cursor {
+                for px in &mut row_px[cursor..sx0.min(w)] {
+                    if px[3] > 0 {
+                        px[0] = ((u16::from(px[0]) * 108) / 255) as u8;
+                        px[1] = ((u16::from(px[1]) * 108) / 255) as u8;
+                        px[2] = ((u16::from(px[2]) * 108) / 255) as u8;
+                    }
+                }
+            }
+            cursor = cursor.max(sx1);
+        }
+        if cursor < w {
+            for px in &mut row_px[cursor..w] {
+                if px[3] > 0 {
+                    px[0] = ((u16::from(px[0]) * 108) / 255) as u8;
+                    px[1] = ((u16::from(px[1]) * 108) / 255) as u8;
+                    px[2] = ((u16::from(px[2]) * 108) / 255) as u8;
+                }
             }
         }
     }
@@ -579,35 +621,46 @@ pub fn scale_frame_bilinear(frame: &CaptureFrame, target_w: u32, target_h: u32) 
     let tw = target_w.max(1);
     let th = target_h.max(1);
     let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    if frame.width == 0 || frame.height == 0 {
+        return CaptureFrame {
+            width: tw,
+            height: th,
+            rgba: out,
+        };
+    }
     let sx = frame.width as f32 / tw as f32;
     let sy = frame.height as f32 / th as f32;
     let max_x = frame.width.saturating_sub(1);
     let max_y = frame.height.saturating_sub(1);
+    let src_stride = (frame.width as usize) * 4;
+
+    // Precompute horizontal interpolation weights once (eliminates redundant per-row math & bounds checks).
+    let x_table: Vec<(usize, usize, f32)> = (0..tw)
+        .map(|tx| {
+            let fx = ((tx as f32 + 0.5) * sx - 0.5).clamp(0.0, max_x as f32);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(max_x);
+            (x0 as usize * 4, x1 as usize * 4, fx - x0 as f32)
+        })
+        .collect();
+
     for ty in 0..th {
         let fy = ((ty as f32 + 0.5) * sy - 0.5).clamp(0.0, max_y as f32);
         let y0 = fy.floor() as u32;
         let y1 = (y0 + 1).min(max_y);
         let wy = fy - y0 as f32;
-        for tx in 0..tw {
-            let fx = ((tx as f32 + 0.5) * sx - 0.5).clamp(0.0, max_x as f32);
-            let x0 = fx.floor() as u32;
-            let x1 = (x0 + 1).min(max_x);
-            let wx = fx - x0 as f32;
+        let inv_wy = 1.0 - wy;
+        let row0 = &frame.rgba[y0 as usize * src_stride..(y0 as usize + 1) * src_stride];
+        let row1 = &frame.rgba[y1 as usize * src_stride..(y1 as usize + 1) * src_stride];
+        let dst_row = &mut out[(ty as usize * tw as usize) * 4..((ty as usize + 1) * tw as usize) * 4];
 
-            let p00 = frame.sample(x0, y0);
-            let p10 = frame.sample(x1, y0);
-            let p01 = frame.sample(x0, y1);
-            let p11 = frame.sample(x1, y1);
-            let blend = |a: u8, b: u8, c: u8, d: u8| -> u8 {
-                let top = f32::from(a) * (1.0 - wx) + f32::from(b) * wx;
-                let bot = f32::from(c) * (1.0 - wx) + f32::from(d) * wx;
-                (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8
-            };
-            let idx = (ty as usize * tw as usize + tx as usize) * 4;
-            out[idx] = blend(p00.r, p10.r, p01.r, p11.r);
-            out[idx + 1] = blend(p00.g, p10.g, p01.g, p11.g);
-            out[idx + 2] = blend(p00.b, p10.b, p01.b, p11.b);
-            out[idx + 3] = blend(p00.a, p10.a, p01.a, p11.a);
+        for (dst_px, &(o0, o1, wx)) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(&x_table) {
+            let inv_wx = 1.0 - wx;
+            for c in 0..4 {
+                let top = f32::from(row0[o0 + c]) * inv_wx + f32::from(row0[o1 + c]) * wx;
+                let bot = f32::from(row1[o0 + c]) * inv_wx + f32::from(row1[o1 + c]) * wx;
+                dst_px[c] = (top * inv_wy + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     CaptureFrame {
@@ -808,13 +861,28 @@ fn blend_pixel(frame: &mut CaptureFrame, x: i32, y: i32, color: Rgba8, alpha: f3
         return;
     }
     let idx = (y as usize * frame.width as usize + x as usize) * 4;
+    let dst_a = f32::from(frame.rgba[idx + 3]) / 255.0;
     let inv = 1.0 - a;
-    frame.rgba[idx] = (f32::from(color.r) * a + f32::from(frame.rgba[idx]) * inv).round() as u8;
-    frame.rgba[idx + 1] =
-        (f32::from(color.g) * a + f32::from(frame.rgba[idx + 1]) * inv).round() as u8;
-    frame.rgba[idx + 2] =
-        (f32::from(color.b) * a + f32::from(frame.rgba[idx + 2]) * inv).round() as u8;
-    frame.rgba[idx + 3] = 255;
+    if dst_a >= 0.999 {
+        frame.rgba[idx] = (f32::from(color.r) * a + f32::from(frame.rgba[idx]) * inv).round() as u8;
+        frame.rgba[idx + 1] =
+            (f32::from(color.g) * a + f32::from(frame.rgba[idx + 1]) * inv).round() as u8;
+        frame.rgba[idx + 2] =
+            (f32::from(color.b) * a + f32::from(frame.rgba[idx + 2]) * inv).round() as u8;
+        frame.rgba[idx + 3] = 255;
+    } else {
+        let out_a = a + dst_a * inv;
+        let dst_w = dst_a * inv;
+        frame.rgba[idx] =
+            ((f32::from(color.r) * a + f32::from(frame.rgba[idx]) * dst_w) / out_a).round() as u8;
+        frame.rgba[idx + 1] =
+            ((f32::from(color.g) * a + f32::from(frame.rgba[idx + 1]) * dst_w) / out_a).round()
+                as u8;
+        frame.rgba[idx + 2] =
+            ((f32::from(color.b) * a + f32::from(frame.rgba[idx + 2]) * dst_w) / out_a).round()
+                as u8;
+        frame.rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
 }
 
 fn measure_line_width(font: &FontRef<'_>, text: &str, scale: PxScale) -> f32 {
@@ -948,7 +1016,8 @@ pub fn apply_clean_frame(inner: &CaptureFrame, padding: u32) -> CaptureFrame {
     let inv_h = 1.0 / out_h.max(1) as f32;
 
     // Interior rectangle strictly inside the rounded corners is overwritten 100% opaquely
-    // by `inner`, so skip backdrop/shadow computation there.
+    // when `inner` is fully opaque, so skip backdrop/shadow computation there.
+    let inner_opaque = inner.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
     let opaque_x0 = pad + r_px;
     let opaque_x1 = (pad + inner.width).saturating_sub(r_px);
     let opaque_y0 = pad + r_px;
@@ -981,7 +1050,7 @@ pub fn apply_clean_frame(inner: &CaptureFrame, padding: u32) -> CaptureFrame {
     };
 
     for y in 0..out_h {
-        let in_opaque_y = y >= opaque_y0 && y < opaque_y1 && opaque_x0 < opaque_x1;
+        let in_opaque_y = inner_opaque && y >= opaque_y0 && y < opaque_y1 && opaque_x0 < opaque_x1;
         if in_opaque_y {
             for x in 0..opaque_x0 {
                 paint_backdrop_px(&mut out.rgba, x, y);
@@ -996,13 +1065,13 @@ pub fn apply_clean_frame(inner: &CaptureFrame, padding: u32) -> CaptureFrame {
         }
     }
 
-    // Fast path: blit the opaque middle rows of `inner` via memcpy; only run corner AA
-    // on the top/bottom `r_px` bands.
+    // Fast path: blit the opaque middle rows of `inner` via memcpy when `inner` is opaque;
+    // composite alpha cleanly when `inner` has transparent gaps (e.g. Spatial multi-region).
     let inner_stride = (inner.width as usize) * 4;
     let out_stride = (out_w as usize) * 4;
     for iy in 0..inner.height {
         let in_corner_band = iy < r_px || iy + r_px >= inner.height;
-        if !in_corner_band {
+        if !in_corner_band && inner_opaque {
             let src_start = iy as usize * inner_stride;
             let dst_start = (pad + iy) as usize * out_stride + (pad as usize) * 4;
             out.rgba[dst_start..dst_start + inner_stride]
@@ -1050,6 +1119,20 @@ pub fn apply_clean_frame(inner: &CaptureFrame, padding: u32) -> CaptureFrame {
     out
 }
 
+fn pack_rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
+    let px_count = rgba.len() / 4;
+    let mut rgb = vec![0u8; px_count * 3];
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks_mut::<3>().0)
+    {
+        *dst = [src[0], src[1], src[2]];
+    }
+    rgb
+}
+
 /// Encode an RGBA8 frame to PNG (fast compression), WebP (lossless), or JPEG.
 pub fn encode_image(
     frame: &CaptureFrame,
@@ -1070,10 +1153,7 @@ pub fn encode_image(
             encoder.set_filter(png::Filter::Sub);
             if opaque {
                 encoder.set_color(png::ColorType::Rgb);
-                let mut rgb = Vec::with_capacity(px_count * 3);
-                for px in frame.rgba.as_chunks::<4>().0 {
-                    rgb.extend_from_slice(&px[0..3]);
-                }
+                let rgb = pack_rgba_to_rgb(&frame.rgba);
                 let mut writer = encoder.write_header()?;
                 writer.write_image_data(&rgb)?;
             } else {
@@ -1092,10 +1172,7 @@ pub fn encode_image(
             )?;
         }
         ImageFormat::Jpeg => {
-            let mut rgb = Vec::with_capacity(px_count * 3);
-            for px in frame.rgba.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&px[0..3]);
-            }
+            let rgb = pack_rgba_to_rgb(&frame.rgba);
             let mut encoder = JpegEncoder::new_with_quality(&mut out, jpeg_quality.clamp(1, 100));
             encoder.encode(&rgb, frame.width, frame.height, ExtendedColorType::Rgb8)?;
         }
@@ -1111,8 +1188,9 @@ pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
             source,
         })?;
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.tmp-{}",
+        "{}.tmp-{}-{seq}",
         path.extension().and_then(|s| s.to_str()).unwrap_or("img"),
         std::process::id()
     ));
@@ -1120,10 +1198,13 @@ pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
         path: tmp.display().to_string(),
         source,
     })?;
-    fs::rename(&tmp, path).map_err(|source| ExportError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    if let Err(source) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        });
+    }
     Ok(())
 }
 
@@ -1331,5 +1412,14 @@ mod tests {
         let decoded = image::load_from_memory(&png_bytes).unwrap().to_rgba8();
         assert_eq!(decoded.get_pixel(130, 75).0, [0, 0, 0, 0]);
         assert_eq!(decoded.get_pixel(10, 10).0[3], 255);
+
+        // Clean Frame over Spatial multi-region composites transparent gaps onto backdrop (opaque).
+        doc.clean_frame = true;
+        doc.clean_frame_padding = 16;
+        let framed = render_document(&doc).unwrap();
+        assert_eq!((framed.width, framed.height), (292, 182));
+        let gap_px = framed.sample(16 + 130, 16 + 75);
+        assert_eq!(gap_px.a, 255, "Clean Frame gap must show opaque backdrop, not hole");
+        assert!(gap_px.b >= 15 && gap_px.b <= 40, "unexpected backdrop color {gap_px:?}");
     }
 }

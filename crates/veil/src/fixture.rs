@@ -1,5 +1,5 @@
 //! Deterministic headless `--snap --scene` fixtures covering every phase:
-//! idle/window-snap + loupe, selection + flip, all 7 annotation tools, Clean Frame,
+//! idle/window-snap + loupe, selection + flip, all 9 annotation tools, Clean Frame,
 //! floating pin, post-capture toast, and dark/light settings.
 
 use std::sync::Arc;

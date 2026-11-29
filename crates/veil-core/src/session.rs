@@ -1,5 +1,5 @@
 //! Pure interaction state machine for the capture & in-place annotation overlay.
-//! Drives window snap, region selection, 8-handle resize/move, all 7 annotation
+//! Drives window snap, region selection, 8-handle resize/move, all 9 annotation
 //! tools, undo/redo, annotation selection/move/recolor/delete, hex picking,
 //! Clean Frame toggle, and 2-step Escape without touching Rune.
 
@@ -102,6 +102,13 @@ pub enum SessionAction {
     Cancel,
 }
 
+/// Cached snap hierarchy candidates for a physical cursor coordinate.
+#[derive(Clone, Debug)]
+struct SnapCache {
+    px: (u32, u32),
+    candidates: Vec<(RectF, String)>,
+}
+
 /// Pure per-monitor capture & annotation session state.
 /// Annotations live in monitor-local logical points during editing and are
 /// scaled cleanly to physical capture pixels when exporting a `Document`.
@@ -158,6 +165,9 @@ pub struct SelectionSession {
     pub editing_text_pos: Option<Pt>,
     /// Incremented whenever pixel-modifying annotations (`Redact`, `Spotlight`, `SmartErase`) change.
     pub redact_revision: u64,
+    /// Cached snap hierarchy candidates for the last physical cursor position in `Idle`
+    /// so high-refresh-rate redraws do not re-run 2D edge projection every frame.
+    cached_snap: Option<SnapCache>,
 }
 
 impl SelectionSession {
@@ -201,11 +211,13 @@ impl SelectionSession {
             selected_annotation: None,
             editing_text_pos: None,
             redact_revision: 0,
+            cached_snap: None,
         }
     }
 
     pub fn set_windows(&mut self, windows: Vec<WindowCandidate>) {
         self.windows = windows;
+        self.cached_snap = None;
     }
 
     pub fn view_size(&self) -> (f32, f32) {
@@ -315,7 +327,15 @@ impl SelectionSession {
             return None;
         }
         let pt = self.cursor?;
-        let candidates = self.snap_candidates_at(pt);
+        let (px, py) = self.monitor.logical_point_to_physical(pt);
+        let computed;
+        let candidates: &[(RectF, String)] = match &self.cached_snap {
+            Some(c) if c.px.0.abs_diff(px) <= 2 && c.px.1.abs_diff(py) <= 2 => &c.candidates,
+            _ => {
+                computed = self.snap_candidates_at(pt);
+                &computed
+            }
+        };
         if candidates.is_empty() {
             return None;
         }
@@ -330,13 +350,36 @@ impl SelectionSession {
     /// Cycle snap hierarchy level via scroll wheel in `Idle`.
     pub fn step_snap_level(&mut self, delta: i32) {
         if let Some(pt) = self.cursor {
-            let len = self.snap_candidates_at(pt).len();
+            self.refresh_snap_cache(pt);
+            let len = self
+                .cached_snap
+                .as_ref()
+                .map(|c| c.candidates.len())
+                .unwrap_or(0);
             if len == 0 {
                 self.snap_level = 0;
                 return;
             }
             let cur = self.snap_level.min(len - 1) as i32;
             self.snap_level = (cur + delta).rem_euclid(len as i32) as usize;
+        }
+    }
+
+    fn refresh_snap_cache(&mut self, pt: Pt) {
+        if !self.window_snap_enabled || self.phase != SelectionPhase::Idle {
+            return;
+        }
+        let (px, py) = self.monitor.logical_point_to_physical(pt);
+        let fresh = self
+            .cached_snap
+            .as_ref()
+            .is_some_and(|c| c.px.0.abs_diff(px) <= 2 && c.px.1.abs_diff(py) <= 2);
+        if !fresh {
+            let candidates = self.snap_candidates_at(pt);
+            self.cached_snap = Some(SnapCache {
+                px: (px, py),
+                candidates,
+            });
         }
     }
 
@@ -477,6 +520,7 @@ impl SelectionSession {
 
     pub fn toggle_window_snap(&mut self) {
         self.window_snap_enabled = !self.window_snap_enabled;
+        self.cached_snap = None;
     }
 
     pub fn push_annotation(&mut self, ann: Annotation) {
@@ -609,6 +653,9 @@ impl SelectionSession {
             }
         }
         self.cursor = Some(next_pt);
+        if self.phase == SelectionPhase::Idle && self.window_snap_enabled {
+            self.refresh_snap_cache(next_pt);
+        }
     }
 
     fn current_redact_kind(&self) -> RedactKind {

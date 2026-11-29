@@ -3,7 +3,6 @@
 //! and configure glibc malloc thresholds so captured frames return to the OS.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const SELECT: &str = "VK_LOADER_DRIVERS_SELECT";
 const EVERY_DRIVER: &str = "VEIL_ALL_GPU_DRIVERS";
@@ -14,8 +13,6 @@ const USER_CHOICES: [&str; 5] = [
     "VK_ICD_FILENAMES",
     "VK_ADD_DRIVER_FILES",
 ];
-
-static PICKED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
@@ -39,7 +36,6 @@ pub fn prepare() {
         unsafe {
             std::env::set_var(SELECT, drivers);
         }
-        PICKED.store(true, Ordering::Relaxed);
     }
 }
 
@@ -108,6 +104,17 @@ fn return_freed_memory() {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * 1024);
+    }
+}
+
+/// Ask glibc to release free pages at the top of the heap back to the kernel
+/// after hiding overlays or finishing multi-megabyte capture exports.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused heap pages.
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = libc::malloc_trim(0);
     }
 }
 

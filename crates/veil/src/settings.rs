@@ -10,7 +10,7 @@ use veil_core::{AudioMode, Config, ExportScale, ImageFormat, RedactMode, ThemeMo
 
 use crate::theme::{self, Palette};
 
-pub const SETTINGS_SIZE: (f32, f32) = (600.0, 500.0);
+pub const SETTINGS_SIZE: (f32, f32) = (600.0, 580.0);
 
 pub type SaveCallback = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
 
@@ -192,6 +192,7 @@ fn text_field_row(
                 .child(
                     text_input(edit, theme::MONO_READOUT)
                         .key(key)
+                        .label(label_str)
                         .single_line()
                         .color(p.ink)
                         .on_edit(getter),
@@ -547,6 +548,13 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                 &state.upload_endpoint,
                 p,
                 |s| &mut s.upload_endpoint,
+            ))
+            .child(text_field_row(
+                "field-upload-public-base",
+                "Upload public base URL (optional)",
+                &state.upload_public_base,
+                p,
+                |s| &mut s.upload_public_base,
             )),
     };
 

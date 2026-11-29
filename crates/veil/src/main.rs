@@ -188,6 +188,29 @@ fn prepare_ui() {
     rune::set_app_id(APP_ID);
 }
 
+enum IpcOutcome {
+    Ok,
+    DaemonError(String),
+    Unreachable(String),
+}
+
+fn send_ipc(req: &Request, timeout: Duration) -> IpcOutcome {
+    let sock = veil_ipc::socket_path();
+    match veil_ipc::send(&sock, req, timeout) {
+        Ok(Response::Error { message }) => IpcOutcome::DaemonError(message),
+        Ok(_) => IpcOutcome::Ok,
+        Err(err) => IpcOutcome::Unreachable(format!("{} ({err})", sock.display())),
+    }
+}
+
+fn require_daemon(req: &Request, timeout: Duration, context: &str) -> Result<(), String> {
+    match send_ipc(req, timeout) {
+        IpcOutcome::Ok => Ok(()),
+        IpcOutcome::DaemonError(msg) => Err(msg),
+        IpcOutcome::Unreachable(info) => Err(format!("{context}: {info}")),
+    }
+}
+
 fn main() {
     if rune::is_headless() {
         prepare_ui();
@@ -220,44 +243,36 @@ fn main() {
                 Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
             }
         }
-        Command::Stop => {
-            let sock = veil_ipc::socket_path();
-            match veil_ipc::send(&sock, &Request::Shutdown, Duration::from_secs(1)) {
-                Ok(Response::Accepted) => Ok(()),
-                Ok(other) => Err(format!("unexpected response: {other:?}")),
-                Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
-            }
-        }
+        Command::Stop => require_daemon(
+            &Request::Shutdown,
+            Duration::from_secs(1),
+            "daemon not reachable at",
+        ),
         Command::Pin {
             path,
             clipboard,
             close_all,
             restore,
         } => {
-            let sock = veil_ipc::socket_path();
             if close_all {
-                match veil_ipc::send(&sock, &Request::CloseAllPins, Duration::from_secs(1)) {
-                    Ok(Response::Accepted) => Ok(()),
-                    Ok(Response::Error { message }) => Err(message),
-                    Ok(_) => Ok(()),
-                    Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
-                }
+                require_daemon(
+                    &Request::CloseAllPins,
+                    Duration::from_secs(1),
+                    "daemon not reachable at",
+                )
             } else if restore {
-                match veil_ipc::send(&sock, &Request::RestorePins, Duration::from_secs(1)) {
-                    Ok(Response::Accepted) => Ok(()),
-                    Ok(Response::Error { message }) => Err(message),
-                    Ok(_) => Ok(()),
-                    Err(err) => Err(format!("daemon not reachable at {}: {err}", sock.display())),
-                }
+                require_daemon(
+                    &Request::RestorePins,
+                    Duration::from_secs(1),
+                    "daemon not reachable at",
+                )
             } else if let Some(path) = path.filter(|_| !clipboard) {
                 if path.as_os_str() != "-" {
                     let abs = fs::canonicalize(&path).unwrap_or(path.clone());
-                    match veil_ipc::send(&sock, &Request::Pin { path: abs }, Duration::from_secs(2))
-                    {
-                        Ok(Response::Accepted) => Ok(()),
-                        Ok(Response::Error { message }) => Err(message),
-                        Ok(_) => Ok(()),
-                        Err(_) => {
+                    match send_ipc(&Request::Pin { path: abs }, Duration::from_secs(2)) {
+                        IpcOutcome::Ok => Ok(()),
+                        IpcOutcome::DaemonError(msg) => Err(msg),
+                        IpcOutcome::Unreachable(_) => {
                             prepare_ui();
                             daemon::run_standalone_pin(&path)
                         }
@@ -267,11 +282,10 @@ fn main() {
                     daemon::run_standalone_pin(&path)
                 }
             } else {
-                match veil_ipc::send(&sock, &Request::PinClipboard, Duration::from_secs(2)) {
-                    Ok(Response::Accepted) => Ok(()),
-                    Ok(Response::Error { message }) => Err(message),
-                    Ok(_) => Ok(()),
-                    Err(_) => {
+                match send_ipc(&Request::PinClipboard, Duration::from_secs(2)) {
+                    IpcOutcome::Ok => Ok(()),
+                    IpcOutcome::DaemonError(msg) => Err(msg),
+                    IpcOutcome::Unreachable(_) => {
                         prepare_ui();
                         daemon::load_clipboard_frame().and_then(daemon::run_standalone_pin_frame)
                     }
@@ -279,16 +293,12 @@ fn main() {
             }
         }
         Command::Edit { path } => {
-            let sock = veil_ipc::socket_path();
             let abs = path.map(|p| fs::canonicalize(&p).unwrap_or(p));
-            match veil_ipc::send(&sock, &Request::Edit { path: abs }, Duration::from_secs(2)) {
-                Ok(Response::Accepted) => Ok(()),
-                Ok(Response::Error { message }) => Err(message),
-                Ok(_) => Ok(()),
-                Err(err) => Err(format!(
-                    "veil daemon required for `veil edit` (start `veil daemon`): {err}"
-                )),
-            }
+            require_daemon(
+                &Request::Edit { path: abs },
+                Duration::from_secs(2),
+                "veil daemon required for `veil edit` (start `veil daemon`)",
+            )
         }
         Command::Record {
             gif,
@@ -297,7 +307,6 @@ fn main() {
             output,
             stop,
         } => {
-            let sock = veil_ipc::socket_path();
             let req = if stop {
                 Request::StopRecord
             } else {
@@ -308,42 +317,25 @@ fn main() {
                     output_path: output,
                 })
             };
-            match veil_ipc::send(&sock, &req, Duration::from_secs(2)) {
-                Ok(Response::Accepted) => Ok(()),
-                Ok(Response::Error { message }) => Err(message),
-                Ok(_) => Ok(()),
-                Err(err) => Err(format!(
-                    "veil daemon required for `veil record` (start `veil daemon`): {err}"
-                )),
-            }
-        }
-        Command::Scroll { output } => {
-            let sock = veil_ipc::socket_path();
-            match veil_ipc::send(
-                &sock,
-                &Request::ScrollCapture { output_path: output },
+            require_daemon(
+                &req,
                 Duration::from_secs(2),
-            ) {
-                Ok(Response::Accepted) => Ok(()),
-                Ok(Response::Error { message }) => Err(message),
-                Ok(_) => Ok(()),
-                Err(err) => Err(format!(
-                    "veil daemon required for `veil scroll` (start `veil daemon`): {err}"
-                )),
-            }
+                "veil daemon required for `veil record` (start `veil daemon`)",
+            )
         }
-        Command::Settings => {
-            let sock = veil_ipc::socket_path();
-            match veil_ipc::send(&sock, &Request::Settings, Duration::from_secs(1)) {
-                Ok(Response::Accepted) => Ok(()),
-                Ok(Response::Error { message }) => Err(message),
-                Ok(_) => Ok(()),
-                Err(_) => {
-                    prepare_ui();
-                    daemon::run_standalone_settings(load_config())
-                }
+        Command::Scroll { output } => require_daemon(
+            &Request::ScrollCapture { output_path: output },
+            Duration::from_secs(2),
+            "veil daemon required for `veil scroll` (start `veil daemon`)",
+        ),
+        Command::Settings => match send_ipc(&Request::Settings, Duration::from_secs(1)) {
+            IpcOutcome::Ok => Ok(()),
+            IpcOutcome::DaemonError(msg) => Err(msg),
+            IpcOutcome::Unreachable(_) => {
+                prepare_ui();
+                daemon::run_standalone_settings(load_config())
             }
-        }
+        },
         Command::Capture {
             screen,
             window,
@@ -376,12 +368,10 @@ fn main() {
             if stdout || target != CaptureTarget::Region {
                 daemon::capture_immediate(&load_config(), &req).map(|_| ())
             } else if !oneshot {
-                let sock = veil_ipc::socket_path();
-                match veil_ipc::send(&sock, &Request::Capture(req.clone()), Duration::from_secs(1)) {
-                    Ok(Response::Accepted) => Ok(()),
-                    Ok(Response::Error { message }) => Err(message),
-                    Ok(_) => Ok(()),
-                    Err(_) => {
+                match send_ipc(&Request::Capture(req.clone()), Duration::from_secs(1)) {
+                    IpcOutcome::Ok => Ok(()),
+                    IpcOutcome::DaemonError(msg) => Err(msg),
+                    IpcOutcome::Unreachable(_) => {
                         prepare_ui();
                         daemon::run_oneshot_region(load_config(), req)
                     }

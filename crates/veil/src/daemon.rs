@@ -27,7 +27,7 @@ use veil_core::{
     AudioMode, CaptureFrame, Config, Document, LogicalRect, MonitorGeometry, MonitorTransform,
     PhysicalRect, PinTarget, RecordKind, RectF, ScrollingStitcher, SessionAction,
 };
-use veil_export::{crop_frame, encode_image, render_document_arc, save_atomic};
+use veil_export::{encode_image, render_document_arc, save_atomic};
 use veil_ipc::{CaptureRequest, CaptureTarget, Request, Response};
 use veil_platform::last_region::{self, LastRegion};
 use veil_platform::ocr::{CommandOcr, OcrPort};
@@ -84,10 +84,59 @@ pub fn save_config_file(cfg: &Config) -> Result<(), String> {
 }
 
 struct ScrollingSession {
-    stitcher: Mutex<ScrollingStitcher>,
+    stitcher: Mutex<Option<ScrollingStitcher>>,
     stop: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
     output_path: Option<PathBuf>,
+}
+
+fn display_target(wayland_name: u32) -> DisplayTarget {
+    if wayland_name > 0 {
+        DisplayTarget::Native(NativeDisplayId::Wayland(wayland_name))
+    } else {
+        DisplayTarget::Primary
+    }
+}
+
+/// Compute upright `(phys_w, phys_h, log_w, log_h, scale)` for a Hyprland monitor,
+/// respecting 90°/270° output rotation transforms.
+fn hypr_monitor_dims(mon: &hyprland::HyprMonitor) -> (u32, u32, u32, u32, f32) {
+    let scale = mon.scale.max(1.0) as f32;
+    let transform = MonitorTransform::from_wl_value(mon.transform);
+    let (phys_w, phys_h) = if transform.swaps_axes() {
+        (mon.height, mon.width)
+    } else {
+        (mon.width, mon.height)
+    };
+    let log_w = (phys_w as f32 / scale).round().max(1.0) as u32;
+    let log_h = (phys_h as f32 / scale).round().max(1.0) as u32;
+    (phys_w, phys_h, log_w, log_h, scale)
+}
+
+fn capture_with_windows(
+    config: &Config,
+) -> (
+    Result<Vec<MonitorCapture>, veil_platform::PlatformError>,
+    std::collections::HashMap<String, Vec<veil_core::WindowCandidate>>,
+) {
+    let hypr_mons = hyprland::monitors();
+    std::thread::scope(|scope| {
+        let win_handle = scope.spawn(|| {
+            if config.capture.window_snap {
+                match &hypr_mons {
+                    Some(mons) => hyprland::visible_windows_for_monitors(mons),
+                    None => hyprland::visible_windows_by_monitor(),
+                }
+            } else {
+                Default::default()
+            }
+        });
+        let cap_res = veil_platform::capture_outputs(
+            config.capture.include_cursor,
+            None,
+            hypr_mons.as_deref(),
+        );
+        (cap_res, win_handle.join().unwrap_or_default())
+    })
 }
 
 #[derive(Clone)]
@@ -308,11 +357,7 @@ impl DaemonContext {
         let active = ActiveRecording::start(spec).map_err(|e| e.to_string())?;
         *self.recording.lock().unwrap() = Some(active);
 
-        let display = if monitor_wayland_name > 0 {
-            DisplayTarget::Native(NativeDisplayId::Wayland(monitor_wayland_name))
-        } else {
-            DisplayTarget::Primary
-        };
+        let display = display_target(monitor_wayland_name);
         self.show_capture_frame(display.clone(), logical_rect, FrameKind::Recording);
 
         let ctx_stop = self.clone();
@@ -378,33 +423,27 @@ impl DaemonContext {
         if self.scrolling.lock().unwrap().is_some() {
             return Err("scrolling capture already active".into());
         }
-        let cfg = self.config.lock().unwrap().clone();
-        let caps =
-            veil_platform::capture_outputs(cfg.capture.include_cursor, Some(&monitor_name), None)
-                .map_err(|e| e.to_string())?;
-        let first_mon = caps.first().ok_or_else(|| "monitor not found".to_string())?;
+        // Exclude the hardware mouse cursor during scrolling capture so the wheel pointer
+        // is never stamped repeatedly into the stitched output.
+        let mut capturer = veil_platform::OutputCapturer::new(&monitor_name, false)
+            .map_err(|e| e.to_string())?;
         let wl_name = if monitor_wayland_name > 0 {
             monitor_wayland_name
         } else {
-            first_mon.monitor.wayland_name
+            capturer.wayland_name()
         };
-        let first_crop = crop_frame(&first_mon.frame, rect).map_err(|e| e.to_string())?;
+        let first_crop = capturer.capture_rect(rect).map_err(|e| e.to_string())?;
         let w = first_crop.width;
         let h = first_crop.height;
 
         let session = Arc::new(ScrollingSession {
-            stitcher: Mutex::new(ScrollingStitcher::new(first_crop)),
+            stitcher: Mutex::new(Some(ScrollingStitcher::new(first_crop))),
             stop: Arc::new(AtomicBool::new(false)),
-            cancelled: Arc::new(AtomicBool::new(false)),
             output_path,
         });
         *self.scrolling.lock().unwrap() = Some(session.clone());
 
-        let display = if wl_name > 0 {
-            DisplayTarget::Native(NativeDisplayId::Wayland(wl_name))
-        } else {
-            DisplayTarget::Primary
-        };
+        let display = display_target(wl_name);
         self.show_capture_frame(display.clone(), logical_rect, FrameKind::Scrolling);
 
         let ctx_done = self.clone();
@@ -420,7 +459,8 @@ impl DaemonContext {
             if sess_tick.stop.load(Ordering::Relaxed) {
                 return Some(HudMode::Hidden);
             }
-            let st = sess_tick.stitcher.lock().unwrap();
+            let guard = sess_tick.stitcher.lock().unwrap();
+            let st = guard.as_ref()?;
             Some(HudMode::Scrolling {
                 width: st.width(),
                 height: st.height(),
@@ -435,20 +475,25 @@ impl DaemonContext {
         });
         self.hud.show();
 
-        let include_cursor = cfg.capture.include_cursor;
+        // Pace captures at ~22 FPS (45 ms) reusing the single Wayland connection & shm buffer
+        // so brisk mouse-wheel/trackpad scrolls always preserve ample vertical overlap.
         std::thread::spawn(move || {
+            const FRAME_INTERVAL: Duration = Duration::from_millis(45);
             while !session.stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(120));
+                let tick_start = std::time::Instant::now();
+                if let Ok(cropped) = capturer.capture_rect(rect) {
+                    let mut guard = session.stitcher.lock().unwrap();
+                    if let Some(st) = guard.as_mut() {
+                        let _ = st.push_frame(cropped);
+                    } else {
+                        break;
+                    }
+                }
                 if session.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Ok(caps) =
-                    veil_platform::capture_outputs(include_cursor, Some(&monitor_name), None)
-                    && let Some(cap) = caps.first()
-                    && let Ok(cropped) = crop_frame(&cap.frame, rect)
-                {
-                    let mut st = session.stitcher.lock().unwrap();
-                    let _ = st.push_frame(cropped);
+                if let Some(rem) = FRAME_INTERVAL.checked_sub(tick_start.elapsed()) {
+                    std::thread::sleep(rem);
                 }
             }
         });
@@ -459,7 +504,6 @@ impl DaemonContext {
         let Some(session) = self.scrolling.lock().unwrap().take() else {
             return;
         };
-        session.cancelled.store(cancelled, Ordering::SeqCst);
         session.stop.store(true, Ordering::SeqCst);
         self.hide_capture_frame();
         self.hud.hide();
@@ -468,14 +512,15 @@ impl DaemonContext {
             st.clear();
         });
         if cancelled {
+            let _ = session.stitcher.lock().unwrap().take();
             return;
         }
         let ctx = self.clone();
         std::thread::spawn(move || {
-            let final_frame = {
-                let st = session.stitcher.lock().unwrap();
-                st.clone().finish()
+            let Some(stitcher) = session.stitcher.lock().unwrap().take() else {
+                return;
             };
+            let final_frame = stitcher.finish();
             let cfg = ctx.config.lock().unwrap().clone();
             let doc = Document::new(
                 Arc::new(final_frame),
@@ -498,6 +543,27 @@ impl DaemonContext {
         });
     }
 
+    fn shutdown_active_sessions(&self) {
+        self.finish_scrolling(true);
+        if let Some(rec) = self.recording.lock().unwrap().take() {
+            let _ = rec.stop();
+        }
+    }
+
+    fn spawn_immediate_capture(&self, req: CaptureRequest) {
+        let ctx = self.clone();
+        std::thread::spawn(move || {
+            let cfg = ctx.config.lock().unwrap().clone();
+            match capture_immediate(&cfg, &req) {
+                Ok(Some(rep)) => {
+                    ctx.show_toast(rep.title, rep.subtitle, rep.frame, false);
+                }
+                Ok(None) => {}
+                Err(err) => ctx.show_toast("Capture failed", err, None, true),
+            }
+        });
+    }
+
     fn trigger_edit_frame(&self, frame: Arc<CaptureFrame>) -> Result<(), String> {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err("capture already active".into());
@@ -506,7 +572,10 @@ impl DaemonContext {
         let mons = hyprland::monitors().unwrap_or_default();
         let focused = mons.iter().find(|m| m.focused).or_else(|| mons.first());
         let (name, lw, lh, lx, ly, scale) = focused
-            .map(|m| (m.name.clone(), m.width, m.height, m.x, m.y, m.scale))
+            .map(|m| {
+                let (_, _, log_w, log_h, s) = hypr_monitor_dims(m);
+                (m.name.clone(), log_w, log_h, m.x, m.y, s)
+            })
             .unwrap_or_else(|| ("edit".into(), frame.width, frame.height, 0, 0, 1.0));
         let mon = MonitorGeometry {
             wayland_name: 0,
@@ -514,12 +583,12 @@ impl DaemonContext {
             logical: LogicalRect {
                 x: lx,
                 y: ly,
-                width: lw.max(frame.width),
-                height: lh.max(frame.height),
+                width: lw.max(1),
+                height: lh.max(1),
             },
             physical_width: frame.width,
             physical_height: frame.height,
-            scale: scale.max(1.0),
+            scale: f64::from(scale),
             transform: MonitorTransform::Normal,
             focused: true,
         };
@@ -555,25 +624,7 @@ impl DaemonContext {
                 std::thread::sleep(Duration::from_millis(cap_req.delay_ms));
             }
             let cfg = ctx.config.lock().unwrap().clone();
-            let hypr_mons = hyprland::monitors();
-            let (captures_res, windows_map) = std::thread::scope(|scope| {
-                let win_handle = scope.spawn(|| {
-                    if cfg.capture.window_snap {
-                        match &hypr_mons {
-                            Some(mons) => hyprland::visible_windows_for_monitors(mons),
-                            None => hyprland::visible_windows_by_monitor(),
-                        }
-                    } else {
-                        Default::default()
-                    }
-                });
-                let cap_res = veil_platform::capture_outputs(
-                    cfg.capture.include_cursor,
-                    None,
-                    hypr_mons.as_deref(),
-                );
-                (cap_res, win_handle.join().unwrap_or_default())
-            });
+            let (captures_res, windows_map) = capture_with_windows(&cfg);
             match captures_res {
                 Ok(captures) => {
                     present_captures(
@@ -614,6 +665,35 @@ pub struct ActionReport {
     pub pins: Vec<RenderedPin>,
 }
 
+fn save_rendered_frame(
+    rendered: Arc<CaptureFrame>,
+    config: &Config,
+    path: &Path,
+) -> Result<ActionReport, String> {
+    let dims = format!("{} × {}", rendered.width, rendered.height);
+    let bytes = encode_image(&rendered, config.general.format, config.general.jpeg_quality)
+        .map_err(|e| e.to_string())?;
+    save_atomic(path, &bytes).map_err(|e| e.to_string())?;
+    if config.general.copy_after_save {
+        let png_bytes = if config.general.format == veil_core::ImageFormat::Png {
+            bytes
+        } else {
+            encode_image(&rendered, veil_core::ImageFormat::Png, 92)
+                .map_err(|e| e.to_string())?
+        };
+        clipboard::copy_bytes("image/png", &png_bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(ActionReport {
+        title: format!("Saved {dims}"),
+        subtitle: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        frame: Some(rendered),
+        pins: Vec::new(),
+    })
+}
+
 /// Export a captured `Document` according to `action` and optional CLI `CaptureRequest`.
 pub fn execute_action(
     action: SessionAction,
@@ -644,7 +724,6 @@ pub fn execute_action(
         }
         SessionAction::CopyPng(doc) => {
             let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
-            let dims = format!("{} × {}", rendered.width, rendered.height);
             if req.stdout {
                 let bytes = encode_image(&rendered, config.general.format, config.general.jpeg_quality)
                     .map_err(|e| e.to_string())?;
@@ -654,28 +733,9 @@ pub fn execute_action(
                 return Ok(None);
             }
             if let Some(path) = &req.output_path {
-                let bytes = encode_image(&rendered, config.general.format, config.general.jpeg_quality)
-                    .map_err(|e| e.to_string())?;
-                save_atomic(path, &bytes).map_err(|e| e.to_string())?;
-                if config.general.copy_after_save {
-                    let png_bytes = if config.general.format == veil_core::ImageFormat::Png {
-                        bytes
-                    } else {
-                        encode_image(&rendered, veil_core::ImageFormat::Png, 92)
-                            .map_err(|e| e.to_string())?
-                    };
-                    clipboard::copy_bytes("image/png", &png_bytes).map_err(|e| e.to_string())?;
-                }
-                return Ok(Some(ActionReport {
-                    title: format!("Saved {dims}"),
-                    subtitle: path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string()),
-                    frame: Some(rendered),
-                    pins: Vec::new(),
-                }));
+                return save_rendered_frame(rendered, config, path).map(Some);
             }
+            let dims = format!("{} × {}", rendered.width, rendered.height);
             let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
                 .map_err(|e| e.to_string())?;
             clipboard::copy_bytes("image/png", &png_bytes).map_err(|e| e.to_string())?;
@@ -688,32 +748,11 @@ pub fn execute_action(
         }
         SessionAction::SavePng(doc) => {
             let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
-            let dims = format!("{} × {}", rendered.width, rendered.height);
-            let bytes = encode_image(&rendered, config.general.format, config.general.jpeg_quality)
-                .map_err(|e| e.to_string())?;
             let path = req.output_path.clone().unwrap_or_else(|| {
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 config.next_save_path(home.as_deref(), Local::now())
             });
-            save_atomic(&path, &bytes).map_err(|e| e.to_string())?;
-            if config.general.copy_after_save {
-                let png_bytes = if config.general.format == veil_core::ImageFormat::Png {
-                    bytes
-                } else {
-                    encode_image(&rendered, veil_core::ImageFormat::Png, 92)
-                        .map_err(|e| e.to_string())?
-                };
-                clipboard::copy_bytes("image/png", &png_bytes).map_err(|e| e.to_string())?;
-            }
-            Ok(Some(ActionReport {
-                title: format!("Saved {dims}"),
-                subtitle: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string()),
-                frame: Some(rendered),
-                pins: Vec::new(),
-            }))
+            save_rendered_frame(rendered, config, &path).map(Some)
         }
         SessionAction::Pin(PinTarget {
             doc,
@@ -1068,11 +1107,7 @@ fn present_captures(
         .zip(gpu_buffers)
         .zip(handles.iter())
     {
-        let display = if cap.monitor.wayland_name > 0 {
-            DisplayTarget::Native(NativeDisplayId::Wayland(cap.monitor.wayland_name))
-        } else {
-            DisplayTarget::Primary
-        };
+        let display = display_target(cap.monitor.wayland_name);
         let focused = cap.monitor.focused;
         let mon_name = cap.monitor.name.clone();
         let last_hint = last_saved
@@ -1181,9 +1216,7 @@ fn present_captures(
                                     for p in report.pins {
                                         let dt = p
                                             .monitor_wayland_name
-                                            .map(|id| {
-                                                DisplayTarget::Native(NativeDisplayId::Wayland(id))
-                                            })
+                                            .map(display_target)
                                             .unwrap_or(DisplayTarget::Primary);
                                         ctx.spawn_pin_at(p.frame, dt, p.logical_pos, p.scale);
                                     }
@@ -1212,6 +1245,7 @@ fn present_captures(
                     },
                 }
                 busy_flag.store(false, Ordering::SeqCst);
+                crate::startup::trim_heap();
                 if let Some(app_handle) = quit_handle {
                     app_handle.quit();
                 }
@@ -1290,6 +1324,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let tray_ctx = ctx.clone();
     let tray_shutdown = shutdown.clone();
     let tray_wake_fd = wake_fd;
+    let tray_save_cb = on_save.clone();
     let tray_spec = TraySpec::new("dev.fabrials.veil", "Veil", theme::tray_icon())
         .tooltip("Veil — Freeze-first screenshots & recording")
         .menu(vec![
@@ -1316,57 +1351,18 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             "capture-region" => {
                 let _ = tray_ctx.trigger_region_capture(CaptureRequest::default());
             }
-            "capture-last" => {
-                let ctx_l = tray_ctx.clone();
-                std::thread::spawn(move || {
-                    let cfg = ctx_l.config.lock().unwrap().clone();
-                    let req = CaptureRequest {
-                        target: CaptureTarget::Last,
-                        ..Default::default()
-                    };
-                    match capture_immediate(&cfg, &req) {
-                        Ok(Some(rep)) => {
-                            ctx_l.show_toast(rep.title, rep.subtitle, rep.frame, false);
-                        }
-                        Ok(None) => {}
-                        Err(err) => ctx_l.show_toast("Capture failed", err, None, true),
-                    }
-                });
-            }
-            "capture-screen" => {
-                let ctx_s = tray_ctx.clone();
-                std::thread::spawn(move || {
-                    let cfg = ctx_s.config.lock().unwrap().clone();
-                    let req = CaptureRequest {
-                        target: CaptureTarget::Screen,
-                        ..Default::default()
-                    };
-                    match capture_immediate(&cfg, &req) {
-                        Ok(Some(rep)) => {
-                            ctx_s.show_toast(rep.title, rep.subtitle, rep.frame, false);
-                        }
-                        Ok(None) => {}
-                        Err(err) => ctx_s.show_toast("Capture failed", err, None, true),
-                    }
-                });
-            }
-            "capture-window" => {
-                let ctx_w = tray_ctx.clone();
-                std::thread::spawn(move || {
-                    let cfg = ctx_w.config.lock().unwrap().clone();
-                    let req = CaptureRequest {
-                        target: CaptureTarget::Window,
-                        ..Default::default()
-                    };
-                    match capture_immediate(&cfg, &req) {
-                        Ok(Some(rep)) => {
-                            ctx_w.show_toast(rep.title, rep.subtitle, rep.frame, false);
-                        }
-                        Ok(None) => {}
-                        Err(err) => ctx_w.show_toast("Capture failed", err, None, true),
-                    }
-                });
-            }
+            "capture-last" => tray_ctx.spawn_immediate_capture(CaptureRequest {
+                target: CaptureTarget::Last,
+                ..Default::default()
+            }),
+            "capture-screen" => tray_ctx.spawn_immediate_capture(CaptureRequest {
+                target: CaptureTarget::Screen,
+                ..Default::default()
+            }),
+            "capture-window" => tray_ctx.spawn_immediate_capture(CaptureRequest {
+                target: CaptureTarget::Window,
+                ..Default::default()
+            }),
             "pin-clipboard" => {
                 let ctx_p = tray_ctx.clone();
                 std::thread::spawn(move || match load_clipboard_frame() {
@@ -1390,13 +1386,14 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             "stop-record" => tray_ctx.stop_recording(),
             "settings" => {
                 let cfg = tray_ctx.config.lock().unwrap().clone();
-                let save_cb = on_save.clone();
+                let save_cb = tray_save_cb.clone();
                 tray_ctx.app.update(move |st, _| {
                     *st = SettingsState::from_config(cfg, Some(save_cb));
                 });
                 tray_ctx.app.open();
             }
             "quit" => {
+                tray_ctx.shutdown_active_sessions();
                 tray_shutdown.store(true, Ordering::SeqCst);
                 signal_eventfd(tray_wake_fd);
                 tray_ctx.app.quit();
@@ -1409,14 +1406,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
 
     let ipc_ctx = ctx.clone();
     let ipc_shutdown = shutdown.clone();
-    let ipc_save_cb = Arc::new({
-        let cfg_arc = config_arc.clone();
-        move |new_cfg: &Config| {
-            save_config_file(new_cfg)?;
-            *cfg_arc.lock().unwrap() = new_cfg.clone();
-            Ok(())
-        }
-    });
+    let ipc_save_cb = on_save.clone();
 
     let ipc_thread = std::thread::Builder::new()
         .name("veil-ipc".into())
@@ -1442,6 +1432,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                     busy: ctx.busy.load(Ordering::Relaxed),
                                 },
                                 Request::Shutdown => {
+                                    ctx.shutdown_active_sessions();
                                     shutdown.store(true, Ordering::SeqCst);
                                     signal_eventfd(wake_fd);
                                     ctx.app.quit();
@@ -1512,19 +1503,16 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                             message: "no active monitor found".into(),
                                         };
                                     };
-                                    let rect = PhysicalRect::new(0, 0, mon.width, mon.height);
-                                    let scale = mon.scale.max(1.0) as f32;
-                                    let logical_rect = RectF::new(
-                                        0.0,
-                                        0.0,
-                                        mon.width as f32 / scale,
-                                        mon.height as f32 / scale,
-                                    );
+                                    let (phys_w, phys_h, log_w, log_h, scale) =
+                                        hypr_monitor_dims(mon);
+                                    let rect = PhysicalRect::new(0, 0, phys_w, phys_h);
+                                    let logical_rect =
+                                        RectF::new(0.0, 0.0, log_w as f32, log_h as f32);
                                     let logical = LogicalRect {
                                         x: mon.x,
                                         y: mon.y,
-                                        width: (mon.width as f32 / scale).round() as u32,
-                                        height: (mon.height as f32 / scale).round() as u32,
+                                        width: log_w,
+                                        height: log_h,
                                     };
                                     match ctx.start_recording(
                                         rect,
@@ -1551,14 +1539,10 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                             message: "no active monitor found".into(),
                                         };
                                     };
-                                    let rect = PhysicalRect::new(0, 0, mon.width, mon.height);
-                                    let scale = mon.scale.max(1.0) as f32;
-                                    let logical_rect = RectF::new(
-                                        0.0,
-                                        0.0,
-                                        mon.width as f32 / scale,
-                                        mon.height as f32 / scale,
-                                    );
+                                    let (phys_w, phys_h, log_w, log_h, _) = hypr_monitor_dims(mon);
+                                    let rect = PhysicalRect::new(0, 0, phys_w, phys_h);
+                                    let logical_rect =
+                                        RectF::new(0.0, 0.0, log_w as f32, log_h as f32);
                                     match ctx.start_scrolling(
                                         rect,
                                         logical_rect,
@@ -1572,27 +1556,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                                 }
                                 Request::Capture(cap_req) => {
                                     if cap_req.target != CaptureTarget::Region {
-                                        let ctx_imm = ctx.clone();
-                                        std::thread::spawn(move || {
-                                            let cfg = ctx_imm.config.lock().unwrap().clone();
-                                            match capture_immediate(&cfg, &cap_req) {
-                                                Ok(Some(rep)) => {
-                                                    ctx_imm.show_toast(
-                                                        rep.title,
-                                                        rep.subtitle,
-                                                        rep.frame,
-                                                        false,
-                                                    );
-                                                }
-                                                Ok(None) => {}
-                                                Err(err) => ctx_imm.show_toast(
-                                                    "Capture failed",
-                                                    err,
-                                                    None,
-                                                    true,
-                                                ),
-                                            }
-                                        });
+                                        ctx.spawn_immediate_capture(cap_req);
                                         return Response::Accepted;
                                     }
                                     match ctx.trigger_region_capture(cap_req) {
@@ -1615,6 +1579,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         .map_err(|e| format!("failed spawning IPC thread: {e}"))?;
 
     let result = app.try_run();
+    ctx.shutdown_active_sessions();
     shutdown.store(true, Ordering::SeqCst);
     signal_eventfd(wake_fd);
     let _ = ipc_thread.join();
@@ -1680,25 +1645,7 @@ pub fn run_oneshot_region(config: Config, req: CaptureRequest) -> Result<(), Str
     if req.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(req.delay_ms));
     }
-    let hypr_mons = hyprland::monitors();
-    let (captures_res, windows_map) = std::thread::scope(|scope| {
-        let win_handle = scope.spawn(|| {
-            if config.capture.window_snap {
-                match &hypr_mons {
-                    Some(mons) => hyprland::visible_windows_for_monitors(mons),
-                    None => hyprland::visible_windows_by_monitor(),
-                }
-            } else {
-                Default::default()
-            }
-        });
-        let cap_res = veil_platform::capture_outputs(
-            config.capture.include_cursor,
-            None,
-            hypr_mons.as_deref(),
-        );
-        (cap_res, win_handle.join().unwrap_or_default())
-    });
+    let (captures_res, windows_map) = capture_with_windows(&config);
     let captures = captures_res.map_err(|e| e.to_string())?;
     let slot_count = captures.len().clamp(1, MAX_OVERLAY_SLOTS);
 
