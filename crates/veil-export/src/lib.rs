@@ -677,7 +677,7 @@ pub fn detect_qr_in_crop(frame: &CaptureFrame, crop: PhysicalRect) -> Option<Str
     if crop.width < 21 || crop.height < 21 {
         return None;
     }
-    let step = ((crop.width.max(crop.height)) / 900).max(1);
+    let step = ((crop.width.max(crop.height)) / 600).max(1);
     let gw = (crop.width / step).max(1);
     let gh = (crop.height / step).max(1);
     let mut luma = Vec::with_capacity((gw as usize) * (gh as usize));

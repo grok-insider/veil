@@ -106,6 +106,7 @@ pub enum SessionAction {
 #[derive(Clone, Debug)]
 struct SnapCache {
     px: (u32, u32),
+    with_visual_boxes: bool,
     candidates: Vec<(RectF, String)>,
 }
 
@@ -273,6 +274,10 @@ impl SelectionSession {
     /// level 0 = exact Hyprland window (when under cursor), then verified straight-border
     /// visual UI panels inside that window (smallest → largest), then full display.
     pub fn snap_candidates_at(&self, pt: Pt) -> Vec<(RectF, String)> {
+        self.snap_candidates_at_mode(pt, true)
+    }
+
+    fn snap_candidates_at_mode(&self, pt: Pt, include_visual_boxes: bool) -> Vec<(RectF, String)> {
         let (vw, vh) = self.view_size();
         let mut out: Vec<(RectF, String)> = Vec::new();
         let (px, py) = self.monitor.logical_point_to_physical(pt);
@@ -297,18 +302,20 @@ impl SelectionSession {
             None
         };
 
-        let visual = detect_visual_boxes(&self.frame, px, py, search_bounds);
-        for vb in visual {
-            let logical = RectF::new(vb.x / sx, vb.y / sy, vb.w / sx, vb.h / sy).clamped(vw, vh);
-            let dup = out.iter().any(|(r, _)| {
-                (r.x - logical.x).abs() < 10.0
-                    && (r.y - logical.y).abs() < 10.0
-                    && (r.w - logical.w).abs() < 14.0
-                    && (r.h - logical.h).abs() < 14.0
-            });
-            if !dup && logical.w >= 40.0 && logical.h >= 24.0 {
-                let label = format!("Panel {} × {}", vb.w.round() as u32, vb.h.round() as u32);
-                out.push((logical, label));
+        if include_visual_boxes {
+            let visual = detect_visual_boxes(&self.frame, px, py, search_bounds);
+            for vb in visual {
+                let logical = RectF::new(vb.x / sx, vb.y / sy, vb.w / sx, vb.h / sy).clamped(vw, vh);
+                let dup = out.iter().any(|(r, _)| {
+                    (r.x - logical.x).abs() < 10.0
+                        && (r.y - logical.y).abs() < 10.0
+                        && (r.w - logical.w).abs() < 14.0
+                        && (r.h - logical.h).abs() < 14.0
+                });
+                if !dup && logical.w >= 40.0 && logical.h >= 24.0 {
+                    let label = format!("Panel {} × {}", vb.w.round() as u32, vb.h.round() as u32);
+                    out.push((logical, label));
+                }
             }
         }
         let full = RectF::new(0.0, 0.0, vw, vh);
@@ -328,11 +335,18 @@ impl SelectionSession {
         }
         let pt = self.cursor?;
         let (px, py) = self.monitor.logical_point_to_physical(pt);
+        let want_visual = self.snap_level > 0 || self.windows.iter().all(|w| !w.rect.contains(pt));
         let computed;
         let candidates: &[(RectF, String)] = match &self.cached_snap {
-            Some(c) if c.px.0.abs_diff(px) <= 2 && c.px.1.abs_diff(py) <= 2 => &c.candidates,
+            Some(c)
+                if (!want_visual || c.with_visual_boxes)
+                    && c.px.0.abs_diff(px) <= 6
+                    && c.px.1.abs_diff(py) <= 6 =>
+            {
+                &c.candidates
+            }
             _ => {
-                computed = self.snap_candidates_at(pt);
+                computed = self.snap_candidates_at_mode(pt, want_visual);
                 &computed
             }
         };
@@ -350,7 +364,7 @@ impl SelectionSession {
     /// Cycle snap hierarchy level via scroll wheel in `Idle`.
     pub fn step_snap_level(&mut self, delta: i32) {
         if let Some(pt) = self.cursor {
-            self.refresh_snap_cache(pt);
+            self.refresh_snap_cache_with(pt, true);
             let len = self
                 .cached_snap
                 .as_ref()
@@ -369,15 +383,25 @@ impl SelectionSession {
         if !self.window_snap_enabled || self.phase != SelectionPhase::Idle {
             return;
         }
+        let want_visual = self.snap_level > 0 || self.windows.iter().all(|w| !w.rect.contains(pt));
+        self.refresh_snap_cache_with(pt, want_visual);
+    }
+
+    fn refresh_snap_cache_with(&mut self, pt: Pt, include_visual_boxes: bool) {
+        if !self.window_snap_enabled || self.phase != SelectionPhase::Idle {
+            return;
+        }
         let (px, py) = self.monitor.logical_point_to_physical(pt);
-        let fresh = self
-            .cached_snap
-            .as_ref()
-            .is_some_and(|c| c.px.0.abs_diff(px) <= 2 && c.px.1.abs_diff(py) <= 2);
+        let fresh = self.cached_snap.as_ref().is_some_and(|c| {
+            (!include_visual_boxes || c.with_visual_boxes)
+                && c.px.0.abs_diff(px) <= 6
+                && c.px.1.abs_diff(py) <= 6
+        });
         if !fresh {
-            let candidates = self.snap_candidates_at(pt);
+            let candidates = self.snap_candidates_at_mode(pt, include_visual_boxes);
             self.cached_snap = Some(SnapCache {
                 px: (px, py),
+                with_visual_boxes: include_visual_boxes,
                 candidates,
             });
         }
@@ -823,8 +847,9 @@ impl SelectionSession {
         self.on_pointer_move(pt);
         let pt = self.cursor.unwrap_or(pt);
         let (vw, vh) = self.view_size();
-        match self.phase.clone() {
+        match &self.phase {
             SelectionPhase::DraggingNew { anchor } => {
+                let anchor = *anchor;
                 let r = if self.aspect_preset != AspectPreset::Free {
                     constrain_aspect(anchor, pt, self.aspect_preset)
                 } else {
@@ -839,9 +864,10 @@ impl SelectionSession {
             } => {
                 let dx = pt.x - start.x;
                 let dy = pt.y - start.y;
-                self.crop = Some(apply_handle_drag(origin, handle, dx, dy, vw, vh));
+                self.crop = Some(apply_handle_drag(*origin, *handle, dx, dy, vw, vh));
             }
             SelectionPhase::Drawing { anchor } => {
+                let anchor = *anchor;
                 let clamped = if self.extra_crops.is_empty() {
                     if let Some(crop) = self.crop {
                         Pt::new(
@@ -890,14 +916,13 @@ impl SelectionSession {
                 original,
                 start,
             } => {
-                if let Some(slot) = self.annotations.get_mut(index) {
-                    let mut moved = original;
-                    translate_annotation(&mut moved, pt.x - start.x, pt.y - start.y);
-                    let affects_px = moved.affects_pixels();
+                let idx = *index;
+                let dx = pt.x - start.x;
+                let dy = pt.y - start.y;
+                if let Some(slot) = self.annotations.get_mut(idx) {
+                    let mut moved = original.clone();
+                    translate_annotation(&mut moved, dx, dy);
                     *slot = moved;
-                    if affects_px {
-                        self.redact_revision += 1;
-                    }
                 }
             }
             SelectionPhase::Idle | SelectionPhase::Selected => {}
@@ -947,7 +972,9 @@ impl SelectionSession {
                     if crop.w < MIN_CROP_PT || crop.h < MIN_CROP_PT {
                         // Single click without drag: snap to active snap candidate (window or visual box).
                         let snapped = if self.window_snap_enabled {
-                            let candidates = self.snap_candidates_at(anchor);
+                            let want_visual = self.snap_level > 0
+                                || self.windows.iter().all(|w| !w.rect.contains(anchor));
+                            let candidates = self.snap_candidates_at_mode(anchor, want_visual);
                             let idx = self.snap_level.min(candidates.len().saturating_sub(1));
                             // Avoid snapping to fullscreen monitor accidentally unless user scrolled to it or explicitly wants it.
                             candidates.get(idx).and_then(|(rect, _)| {
@@ -1011,12 +1038,16 @@ impl SelectionSession {
                     && let Some(current) = self.annotations.get(index).cloned()
                     && current != original
                 {
+                    let affects_px = current.affects_pixels() || original.affects_pixels();
                     self.undo_stack.push(Command::Replace {
                         index,
                         old: original,
                         new: current,
                     });
                     self.redo_stack.clear();
+                    if affects_px {
+                        self.redact_revision += 1;
+                    }
                 }
             }
             SelectionPhase::Idle | SelectionPhase::Selected => {}

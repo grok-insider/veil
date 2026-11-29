@@ -14,14 +14,15 @@ use std::sync::Arc;
 
 use rune::tok::TextStyle;
 use rune::{
-    Color, Cursor, Cx, El, Icon, Key, KeyEvent, LineCap, Phase, Pixels, Shape, SurfaceFit, TextEdit,
-    Tx, WheelEvent, canvas, col, el, icon, row, spacer, text, text_input,
+    Color, Cursor, Cx, El, Icon, ImageFilter, Key, KeyEvent, LineCap, Phase, Pixels, Shape,
+    SurfaceFit, TextEdit, Tx, WheelEvent, canvas, col, el, icon, memo, row, spacer, text,
+    text_input,
 };
 use veil_core::geometry::{
     Handle, Pt, RectF, arrow_geometry, compute_veil_quads, place_dimension_badge, place_loupe,
     place_toolbar, scale_annotation_to_physical, simplify_and_smooth,
 };
-use veil_core::pixel::build_loupe_rgba_into;
+use veil_core::pixel::build_loupe_raw_11x11_into;
 use veil_core::{
     Annotation, AspectPreset, CaptureFrame, Config, ExportScale, MonitorGeometry, MultiLayout,
     PALETTE_6, PhysicalRect, PixelRuler, RecordKind, RedactMode, STROKE_PRESETS, SelectionPhase,
@@ -32,12 +33,20 @@ use crate::theme::{self, Palette};
 
 pub const OVERLAY_NAMESPACE: &str = "veil-overlay";
 
-/// Loupe geometry (11x11 cells * 12 px = 132x132 image + 44 px footer).
-const LOUPE_CELL_PX: u32 = 12;
+/// Loupe geometry (11x11 raw pixel grid upscaled nearest-neighbor to 132x132 pt + 44 px footer).
 const LOUPE_IMG_PT: f32 = 132.0;
+const LOUPE_CELL_PT: f32 = LOUPE_IMG_PT / 11.0;
 const LOUPE_PAD: f32 = 6.0;
 const LOUPE_W: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0;
 const LOUPE_H: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0 + 44.0;
+
+/// Locally baked pixel patch for a committed `Redact` or `SmartErase` annotation so the full
+/// monitor texture (`screen_pixels`) stays immutable on the GPU and is never re-uploaded.
+pub struct RedactPatch {
+    pub index: usize,
+    pub rect: RectF,
+    pub pixels: Pixels,
+}
 
 /// Two-row contextual annotation + action toolbar dimensions for edge-flip placement.
 const BAR_W: f32 = 640.0;
@@ -56,7 +65,7 @@ pub type KeyRedirectCallback = Arc<dyn Fn(&KeyEvent) -> bool + Send + Sync>;
 pub struct OverlayState {
     pub session: Option<SelectionSession>,
     pub screen_pixels: Pixels,
-    screen_spare: Vec<u8>,
+    pub redact_patches: Vec<RedactPatch>,
     pub loupe_pixels: Pixels,
     loupe_spare: Vec<u8>,
     last_loupe_px: Option<(u32, u32)>,
@@ -82,7 +91,7 @@ impl Default for OverlayState {
         Self {
             session: None,
             screen_pixels: Pixels::new(),
-            screen_spare: Vec::new(),
+            redact_patches: Vec::new(),
             loupe_pixels: Pixels::new(),
             loupe_spare: Vec::new(),
             last_loupe_px: None,
@@ -142,6 +151,7 @@ impl OverlayState {
         let mut session = SelectionSession::new(monitor, frame, config);
         session.set_windows(windows);
         self.session = Some(session);
+        self.redact_patches.clear();
         self.last_loupe_px = None;
         self.rendered_redact_rev = 0;
         self.text_edit = TextEdit::new("");
@@ -151,6 +161,7 @@ impl OverlayState {
 
     pub fn clear(&mut self) {
         self.session = None;
+        self.redact_patches.clear();
         self.last_loupe_px = None;
         self.rendered_redact_rev = 0;
         self.last_region_hint = None;
@@ -160,8 +171,6 @@ impl OverlayState {
         self.on_selection_change = None;
         self.on_key_redirect = None;
         self.screen_pixels = Pixels::new();
-        self.screen_spare.clear();
-        self.screen_spare.shrink_to_fit();
         self.loupe_pixels = Pixels::new();
         self.loupe_spare.clear();
         self.loupe_spare.shrink_to_fit();
@@ -184,7 +193,7 @@ impl OverlayState {
         let Some(session) = &self.session else {
             return;
         };
-        // Skip loupe rasterization completely when the loupe is not visible.
+        // Skip loupe updates completely when the loupe is not visible.
         if !matches!(
             session.phase,
             SelectionPhase::Idle | SelectionPhase::DraggingNew { .. }
@@ -198,19 +207,15 @@ impl OverlayState {
             return;
         }
         let mut buf = std::mem::take(&mut self.loupe_spare);
-        let (lw, lh) = build_loupe_rgba_into(
-            &session.frame,
-            px as i32,
-            py as i32,
-            LOUPE_CELL_PX,
-            &mut buf,
-        );
+        let (lw, lh) = build_loupe_raw_11x11_into(&session.frame, px as i32, py as i32, &mut buf);
         self.loupe_spare = self.loupe_pixels.replace(lw, lh, buf);
         self.last_loupe_px = Some((px, py));
     }
 
-    /// Synchronize live `screen_pixels` with committed pixel-modifying annotations
-    /// (`Redact`, `SmartErase`, `Spotlight`) using the exact same CPU routines as `veil-export`.
+    /// Synchronize local `redact_patches` for committed `Redact` and `SmartErase` annotations
+    /// using the exact same CPU routines as `veil-export` on each annotation's tight sub-rect.
+    /// The full-screen `screen_pixels` texture stays immutable on the GPU and is never re-uploaded;
+    /// `Spotlight` dimming is rendered directly as GPU quads in `add_annotation_layer`.
     pub fn sync_redacts(&mut self) {
         let Some(session) = &self.session else {
             return;
@@ -218,44 +223,99 @@ impl OverlayState {
         if self.rendered_redact_rev == session.redact_revision {
             return;
         }
-        let has_px_ann = session.annotations.iter().any(Annotation::affects_pixels);
-        let mut buf = std::mem::take(&mut self.screen_spare);
-        buf.clear();
-        buf.extend_from_slice(&session.frame.rgba);
-        if !has_px_ann {
-            self.screen_spare =
-                self.screen_pixels
-                    .replace(session.frame.width, session.frame.height, buf);
-        } else {
-            let mut working = CaptureFrame {
-                width: session.frame.width,
-                height: session.frame.height,
-                rgba: buf,
-            };
-            let mut spotlights: Vec<RectF> = Vec::new();
-            for ann in &session.annotations {
-                if !ann.affects_pixels() {
-                    continue;
+        self.redact_patches.clear();
+        let frame = &session.frame;
+        let fw = frame.width as usize;
+        for (idx, ann) in session.annotations.iter().enumerate() {
+            match (ann, scale_annotation_to_physical(ann, &session.monitor)) {
+                (Annotation::Redact { rect: logical, .. }, Annotation::Redact { rect, kind }) => {
+                    let x0 = (rect.x.floor().max(0.0) as u32).min(frame.width);
+                    let y0 = (rect.y.floor().max(0.0) as u32).min(frame.height);
+                    let x1 = (rect.right().ceil().max(0.0) as u32).clamp(x0, frame.width);
+                    let y1 = (rect.bottom().ceil().max(0.0) as u32).clamp(y0, frame.height);
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let pw = x1 - x0;
+                    let ph = y1 - y0;
+                    let mut rgba = vec![0u8; (pw as usize) * (ph as usize) * 4];
+                    for row in 0..ph as usize {
+                        let src = ((y0 as usize + row) * fw + x0 as usize) * 4;
+                        let dst = row * (pw as usize) * 4;
+                        rgba[dst..dst + (pw as usize) * 4]
+                            .copy_from_slice(&frame.rgba[src..src + (pw as usize) * 4]);
+                    }
+                    let mut sub = CaptureFrame {
+                        width: pw,
+                        height: ph,
+                        rgba,
+                    };
+                    veil_export::apply_redact(
+                        &mut sub,
+                        RectF::new(0.0, 0.0, pw as f32, ph as f32),
+                        kind,
+                    );
+                    let pixels = Pixels::new();
+                    pixels.set(pw, ph, sub.rgba);
+                    self.redact_patches.push(RedactPatch {
+                        index: idx,
+                        rect: *logical,
+                        pixels,
+                    });
                 }
-                match scale_annotation_to_physical(ann, &session.monitor) {
-                    Annotation::Redact { rect, kind } => {
-                        veil_export::apply_redact(&mut working, rect, kind);
+                (Annotation::SmartErase { rect: logical }, Annotation::SmartErase { rect }) => {
+                    let x0 = (rect.x.floor().max(0.0) as u32).min(frame.width);
+                    let y0 = (rect.y.floor().max(0.0) as u32).min(frame.height);
+                    let x1 = (rect.right().ceil().max(0.0) as u32).clamp(x0, frame.width);
+                    let y1 = (rect.bottom().ceil().max(0.0) as u32).clamp(y0, frame.height);
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
                     }
-                    Annotation::SmartErase { rect } => {
-                        veil_export::apply_smart_erase(&mut working, rect);
+                    // Include 1 px outer perimeter so `apply_smart_erase` samples the exact same
+                    // border pixels as full-frame export.
+                    let pad_x0 = x0.saturating_sub(1);
+                    let pad_y0 = y0.saturating_sub(1);
+                    let pad_x1 = (x1 + 1).min(frame.width);
+                    let pad_y1 = (y1 + 1).min(frame.height);
+                    let sw = pad_x1 - pad_x0;
+                    let sh = pad_y1 - pad_y0;
+                    let mut rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                    for row in 0..sh as usize {
+                        let src = ((pad_y0 as usize + row) * fw + pad_x0 as usize) * 4;
+                        let dst = row * (sw as usize) * 4;
+                        rgba[dst..dst + (sw as usize) * 4]
+                            .copy_from_slice(&frame.rgba[src..src + (sw as usize) * 4]);
                     }
-                    Annotation::Spotlight { rect } => {
-                        spotlights.push(rect);
+                    let mut sub = CaptureFrame {
+                        width: sw,
+                        height: sh,
+                        rgba,
+                    };
+                    let inner_x = x0 - pad_x0;
+                    let inner_y = y0 - pad_y0;
+                    let pw = x1 - x0;
+                    let ph = y1 - y0;
+                    veil_export::apply_smart_erase(
+                        &mut sub,
+                        RectF::new(inner_x as f32, inner_y as f32, pw as f32, ph as f32),
+                    );
+                    let mut cropped = vec![0u8; (pw as usize) * (ph as usize) * 4];
+                    for row in 0..ph as usize {
+                        let src = ((inner_y as usize + row) * (sw as usize) + inner_x as usize) * 4;
+                        let dst = row * (pw as usize) * 4;
+                        cropped[dst..dst + (pw as usize) * 4]
+                            .copy_from_slice(&sub.rgba[src..src + (pw as usize) * 4]);
                     }
-                    _ => {}
+                    let pixels = Pixels::new();
+                    pixels.set(pw, ph, cropped);
+                    self.redact_patches.push(RedactPatch {
+                        index: idx,
+                        rect: *logical,
+                        pixels,
+                    });
                 }
+                _ => {}
             }
-            if !spotlights.is_empty() {
-                veil_export::apply_spotlights(&mut working, &spotlights);
-            }
-            self.screen_spare =
-                self.screen_pixels
-                    .replace(working.width, working.height, working.rgba);
         }
         self.rendered_redact_rev = session.redact_revision;
     }
@@ -476,12 +536,54 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         .h_full()
         .cursor(cursor_for(state))
         .on_pointer_move_local(|s: &mut OverlayState, ev, tx| {
-            tx.instant();
             s.notify_focus();
-            if let Some(session) = &mut s.session {
-                session.on_pointer_move(Pt::new(ev.x, ev.y));
+            let Some(session) = &mut s.session else {
+                return;
+            };
+            // While a drag is active or button is pressed, `on_drag` handles the exact same
+            // motion event in this frame; return without setting `tx.live_only()` so we never
+            // suppress `on_drag`'s commit in the same action batch.
+            if ev.pressing
+                || matches!(
+                    session.phase,
+                    SelectionPhase::DraggingNew { .. }
+                        | SelectionPhase::Adjusting { .. }
+                        | SelectionPhase::Drawing { .. }
+                        | SelectionPhase::MovingAnnotation { .. }
+                )
+            {
+                return;
             }
+            let pt = Pt::new(ev.x, ev.y);
+            if session.phase == SelectionPhase::Selected {
+                let prev_cursor = cursor_for(s);
+                if let Some(sess) = &mut s.session {
+                    sess.on_pointer_move(pt);
+                }
+                if cursor_for(s) == prev_cursor {
+                    tx.live_only();
+                } else {
+                    tx.instant();
+                }
+                return;
+            }
+            // Idle: only commit when visual state (cursor pixel, snap target, or ruler) changes.
+            let prev_px = s.last_loupe_px;
+            let prev_win = session.hovered_window().map(|w| w.rect);
+            let ruler_on = session.ruler_active || session.alt_held;
+            session.on_pointer_move(pt);
+            let next_win = session.hovered_window().map(|w| w.rect);
+            let snap_has_visual = session.snap_level > 0 || next_win.is_none();
             s.refresh_loupe();
+            if s.last_loupe_px != prev_px
+                || next_win != prev_win
+                || snap_has_visual
+                || ruler_on
+            {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
         })
         .on_drag(|s: &mut OverlayState, d, tx| {
             tx.instant();
@@ -521,8 +623,8 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             }
             if d.phase == Phase::Down || d.phase == Phase::Up {
                 s.notify_selection_state();
+                s.sync_redacts();
             }
-            s.sync_redacts();
             s.refresh_loupe();
         })
         .on_wheel(|s: &mut OverlayState, ev: WheelEvent, tx| {
@@ -567,10 +669,28 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 .pixels_fit(&state.screen_pixels, SurfaceFit::Fill),
         );
 
+    // Local baked Redact / SmartErase patches (immutable `screen_pixels` stays untouched on GPU).
+    let moving_idx = match session.phase {
+        SelectionPhase::MovingAnnotation { index, .. } => Some(index),
+        _ => None,
+    };
+    for patch in &state.redact_patches {
+        if moving_idx == Some(patch.index) {
+            continue;
+        }
+        root = root.child(
+            el().key(format!("redact-patch-{}", patch.index))
+                .pin(Some(patch.rect.x), Some(patch.rect.y), None, None)
+                .size(patch.rect.w.max(1.0), patch.rect.h.max(1.0))
+                .pixels_fit(&patch.pixels, SurfaceFit::Fill),
+        );
+    }
+
     // Veil layer: exact Y-band exterior quads around 1..N selected regions.
     let all_crops = session.all_crops();
     if let Some(crop) = session.crop.filter(|c| !c.is_empty()) {
         let union = session.union_crop().unwrap_or(crop);
+        root = add_spotlight_layer(root, union, session);
         root = add_veil_cutout_multi(root, &all_crops, vw, vh, veil);
         root = add_annotation_layer(root, union, session, &state.text_edit, p);
         root = add_crop_chrome(root, crop, union, &all_crops, session, p);
@@ -580,16 +700,47 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 | SelectionPhase::Drawing { .. }
                 | SelectionPhase::MovingAnnotation { .. }
         ) {
-            root = root.child(floating_toolbar(
-                crop,
-                vw,
-                vh,
-                session,
-                state.ocr_enabled,
-                state.upload_enabled,
-                state.syl_enabled,
-                p,
-            ));
+            let extra_w = (if state.ocr_enabled { 66.0 } else { 0.0 })
+                + (if state.upload_enabled { 66.0 } else { 0.0 })
+                + (if state.syl_enabled { 66.0 } else { 0.0 })
+                + (if session.detected_qr.is_some() { 58.0 } else { 0.0 });
+            let anchor = place_toolbar(crop, BAR_W + extra_w, BAR_H, vw, vh);
+            let flags: u16 = u16::from(session.multi_region_mode)
+                | (u16::from(session.undo_stack.is_empty()) << 1)
+                | (u16::from(session.redo_stack.is_empty()) << 2)
+                | (u16::from(session.clean_frame) << 3)
+                | (u16::from(session.detected_qr.is_some()) << 4)
+                | (u16::from(state.ocr_enabled) << 5)
+                | (u16::from(state.upload_enabled) << 6)
+                | (u16::from(state.syl_enabled) << 7)
+                | (u16::from(dark) << 8)
+                | (u16::from(session.redact_mode == RedactMode::Blur) << 9);
+            let color_u32 = u32::from_le_bytes([
+                session.active_color.r,
+                session.active_color.g,
+                session.active_color.b,
+                session.active_color.a,
+            ]);
+            let toolbar_key = (
+                anchor.x.to_bits(),
+                anchor.y.to_bits(),
+                session.active_tool as u8,
+                color_u32,
+                session.stroke_width.to_bits(),
+                session.multi_layout as u8,
+                session.region_count(),
+                flags,
+            );
+            root = root.child(memo("action-bar", toolbar_key, || {
+                floating_toolbar(
+                    anchor,
+                    session,
+                    state.ocr_enabled,
+                    state.upload_enabled,
+                    state.syl_enabled,
+                    p,
+                )
+            }));
         }
     } else {
         root = root.child(
@@ -656,6 +807,39 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     root
 }
 
+/// Pure-GPU Spotlight dimming inside `crop`: dims every pixel outside the spotlight rectangles
+/// with the exact same `108/255` dimming factor as `veil_export::apply_spotlights` without
+/// touching or re-uploading `screen_pixels`.
+fn add_spotlight_layer(mut root: El, crop: RectF, session: &SelectionSession) -> El {
+    let mut spots: Vec<RectF> = Vec::new();
+    for ann in &session.annotations {
+        if let Annotation::Spotlight { rect } = ann
+            && !rect.is_empty()
+        {
+            spots.push(RectF::new(rect.x - crop.x, rect.y - crop.y, rect.w, rect.h));
+        }
+    }
+    if spots.is_empty() {
+        return root;
+    }
+    let dim = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 147.0 / 255.0,
+    };
+    let quads = compute_veil_quads(&spots, crop.w, crop.h);
+    for (i, q) in quads.into_iter().enumerate() {
+        root = root.child(
+            el().key(format!("spotlight-q-{i}"))
+                .pin(Some(crop.x + q.x), Some(crop.y + q.y), None, None)
+                .size(q.w, q.h)
+                .fill(dim),
+        );
+    }
+    root
+}
+
 fn add_annotation_layer(
     mut root: El,
     crop: RectF,
@@ -693,6 +877,28 @@ fn add_annotation_layer(
                     a: 0.42,
                 })
                 .border(1.0, p.stormlight)
+                .border_dash(4.0, 3.0),
+        );
+    }
+
+    // Live lightweight dashed preview while moving a Redact or SmartErase annotation so
+    // dragging runs at full refresh rate and re-bakes its local patch once on release.
+    if let SelectionPhase::MovingAnnotation { index, .. } = session.phase
+        && let Some(Annotation::Redact { rect, .. } | Annotation::SmartErase { rect }) =
+            session.annotations.get(index)
+        && !rect.is_empty()
+    {
+        root = root.child(
+            el().key("redact-moving-preview")
+                .pin(Some(rect.x), Some(rect.y), None, None)
+                .size(rect.w.max(1.0), rect.h.max(1.0))
+                .fill(Color {
+                    r: 0.08,
+                    g: 0.08,
+                    b: 0.1,
+                    a: 0.42,
+                })
+                .border(1.5, p.stormlight)
                 .border_dash(4.0, 3.0),
         );
     }
@@ -1174,21 +1380,13 @@ fn action_button(
 
 #[allow(clippy::too_many_arguments)]
 fn floating_toolbar(
-    crop: RectF,
-    vw: f32,
-    vh: f32,
+    anchor: veil_core::geometry::ToolbarAnchor,
     session: &SelectionSession,
     ocr_enabled: bool,
     upload_enabled: bool,
     syl_enabled: bool,
     p: Palette,
 ) -> El {
-    let extra_w = (if ocr_enabled { 66.0 } else { 0.0 })
-        + (if upload_enabled { 66.0 } else { 0.0 })
-        + (if syl_enabled { 66.0 } else { 0.0 })
-        + (if session.detected_qr.is_some() { 58.0 } else { 0.0 });
-    let anchor = place_toolbar(crop, BAR_W + extra_w, BAR_H, vw, vh);
-
     // Row 1: Select + 9 tools + Redact/Multi pills + Undo/Redo + Multi + Clean Frame + Scroll + Record
     let mut tools_row = row()
         .key("toolbar-tools")
@@ -1617,7 +1815,19 @@ fn loupe_card(
                     .size(LOUPE_IMG_PT, LOUPE_IMG_PT)
                     .radius(theme::RADIUS_KEYCAP)
                     .border(1.0, p.border)
-                    .pixels_fit(pixels, SurfaceFit::Fill),
+                    .pixels_fit(pixels, SurfaceFit::Fill)
+                    .image_filter(ImageFilter::Nearest)
+                    .child(
+                        el().key("loupe-reticle")
+                            .pin(
+                                Some(LOUPE_CELL_PT * 5.0),
+                                Some(LOUPE_CELL_PT * 5.0),
+                                None,
+                                None,
+                            )
+                            .size(LOUPE_CELL_PT, LOUPE_CELL_PT)
+                            .border(1.5, p.stormlight),
+                    ),
             )
             .child(
                 col()
@@ -2098,5 +2308,41 @@ mod tests {
             panic!("expected Display 1 CopyPng document");
         };
         assert_eq!(doc.crop, PhysicalRect::new(80, 60, 400, 300));
+    }
+
+    #[test]
+    fn selected_hover_skips_commits_and_redact_uses_local_patch() {
+        let mut rt = make_runtime();
+        // Select a region.
+        rt.pointer_down(120.0, 100.0);
+        rt.pointer_move(720.0, 500.0);
+        rt.pointer_up(720.0, 500.0);
+        rt.frame(0.0);
+        assert!(rt.find("action-bar").is_some());
+
+        // Hovering inside the selected region (without crossing handles) must use `live_only`
+        // and produce 0 extra commits.
+        let live_before = rt.live_only_events();
+        rt.pointer_move(300.0, 260.0);
+        rt.frame(0.0);
+        rt.pointer_move(320.0, 270.0);
+        rt.frame(0.0);
+        assert!(
+            rt.live_only_events() > live_before,
+            "expected no-op hover in Selected mode to skip commits via live_only"
+        );
+
+        // Adding a Redact annotation bakes a tight local patch without re-uploading screen_pixels.
+        rt.key(KeyEvent {
+            key: Key::Text("5".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(200.0, 200.0);
+        rt.pointer_move(360.0, 280.0);
+        rt.pointer_up(360.0, 280.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.redact_patches.len(), 1);
+        assert!(rt.find("redact-patch-0").is_some());
     }
 }

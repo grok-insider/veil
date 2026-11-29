@@ -531,6 +531,54 @@ pub fn build_loupe_rgba_into(
     (size as u32, size as u32)
 }
 
+/// Build a raw 11x11 RGBA8 neighborhood (`484 bytes`) centered at physical pixel `(cx, cy)`,
+/// intended for GPU nearest-neighbor upscaling (`ImageFilter::Nearest`) so high-refresh-rate
+/// pointer moves avoid rasterizing and uploading a large software-upscaled loupe texture.
+pub fn build_loupe_raw_11x11_into(
+    frame: &CaptureFrame,
+    cx: i32,
+    cy: i32,
+    buf: &mut Vec<u8>,
+) -> (u32, u32) {
+    const GRID: usize = 11;
+    const HALF: i32 = 5;
+    buf.resize(GRID * GRID * 4, 0);
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let stride = (frame.width as usize) * 4;
+
+    for gy in 0..GRID {
+        let sy = cy + (gy as i32 - HALF);
+        let dst_row = &mut buf[gy * GRID * 4..(gy + 1) * GRID * 4];
+        if sy < 0 || sy >= fh {
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                *px = [10, 10, 10, 255];
+            }
+            continue;
+        }
+        let src_row = &frame.rgba[sy as usize * stride..(sy as usize + 1) * stride];
+        let x0 = cx - HALF;
+        if x0 >= 0 && x0 + GRID as i32 <= fw {
+            let s0 = (x0 as usize) * 4;
+            dst_row.copy_from_slice(&src_row[s0..s0 + GRID * 4]);
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        } else {
+            for (gx, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let sx = x0 + gx as i32;
+                if sx >= 0 && sx < fw {
+                    let s = (sx as usize) * 4;
+                    *px = [src_row[s], src_row[s + 1], src_row[s + 2], 255];
+                } else {
+                    *px = [10, 10, 10, 255];
+                }
+            }
+        }
+    }
+    (GRID as u32, GRID as u32)
+}
+
 /// Build a pixel-perfect 11x11 magnifying loupe RGBA texture centered at
 /// physical pixel `(cx, cy)`. Each source pixel occupies `cell_px x cell_px`
 /// with a subtle 1 px dark grid and a Stormlight (`#9CC4FF`) center highlight.
@@ -670,56 +718,90 @@ pub fn detect_visual_boxes(
         return Vec::new();
     }
 
-    // Check if column `x` forms a straight vertical edge across `[y_start..y_end]`.
-    let col_edge_ratio = |x: u32, y_start: u32, y_end: u32, thr: u8| -> f32 {
+    let rgba = frame.rgba.as_slice();
+    let fw = frame.width as usize;
+    let row_bytes = fw * 4;
+
+    #[inline]
+    fn px_diff(rgba: &[u8], a: usize, b: usize) -> u8 {
+        rgba[a]
+            .abs_diff(rgba[b])
+            .max(rgba[a + 1].abs_diff(rgba[b + 1]))
+            .max(rgba[a + 2].abs_diff(rgba[b + 2]))
+    }
+
+    // Check if column `x` forms a straight vertical edge across `[y_start..y_end]`
+    // with early-exit once the target ratio becomes unreachable.
+    let col_edge_at_least = |x: u32, y_start: u32, y_end: u32, thr: u8, min_ratio: f32| -> bool {
         if x == 0 || x + 1 >= frame.width || y_end <= y_start + 4 {
-            return 0.0;
+            return false;
         }
-        let step = ((y_end - y_start) / 48).max(1);
+        let span = y_end - y_start;
+        let step = (span / 24).max(1);
+        let total = span.div_ceil(step);
+        if total == 0 {
+            return false;
+        }
+        let needed = (total as f32 * min_ratio).ceil() as u32;
+        let max_misses = total.saturating_sub(needed);
         let mut hits = 0u32;
-        let mut total = 0u32;
+        let mut misses = 0u32;
+        let x_off = (x as usize) * 4;
         let mut y = y_start;
         while y < y_end {
-            let cur = frame.sample(x, y);
-            let left = frame.sample(x - 1, y);
-            let right = frame.sample(x + 1, y);
-            if color_diff(cur, left) >= thr || color_diff(cur, right) >= thr {
+            let cur = (y as usize) * row_bytes + x_off;
+            if px_diff(rgba, cur, cur - 4) >= thr || px_diff(rgba, cur, cur + 4) >= thr {
                 hits += 1;
+                if hits >= needed {
+                    return true;
+                }
+            } else {
+                misses += 1;
+                if misses > max_misses {
+                    return false;
+                }
             }
-            total += 1;
             y += step;
         }
-        if total == 0 {
-            0.0
-        } else {
-            hits as f32 / total as f32
-        }
+        hits >= needed
     };
 
-    // Check if row `y` forms a straight horizontal edge across `[x_start..x_end]`.
-    let row_edge_ratio = |y: u32, x_start: u32, x_end: u32, thr: u8| -> f32 {
+    // Check if row `y` forms a straight horizontal edge across `[x_start..x_end]`
+    // with early-exit once the target ratio becomes unreachable.
+    let row_edge_at_least = |y: u32, x_start: u32, x_end: u32, thr: u8, min_ratio: f32| -> bool {
         if y == 0 || y + 1 >= frame.height || x_end <= x_start + 4 {
-            return 0.0;
+            return false;
         }
-        let step = ((x_end - x_start) / 48).max(1);
+        let span = x_end - x_start;
+        let step = (span / 24).max(1);
+        let total = span.div_ceil(step);
+        if total == 0 {
+            return false;
+        }
+        let needed = (total as f32 * min_ratio).ceil() as u32;
+        let max_misses = total.saturating_sub(needed);
         let mut hits = 0u32;
-        let mut total = 0u32;
+        let mut misses = 0u32;
+        let y_off = (y as usize) * row_bytes;
         let mut x = x_start;
         while x < x_end {
-            let cur = frame.sample(x, y);
-            let up = frame.sample(x, y - 1);
-            let down = frame.sample(x, y + 1);
-            if color_diff(cur, up) >= thr || color_diff(cur, down) >= thr {
+            let cur = y_off + (x as usize) * 4;
+            if px_diff(rgba, cur, cur - row_bytes) >= thr
+                || px_diff(rgba, cur, cur + row_bytes) >= thr
+            {
                 hits += 1;
+                if hits >= needed {
+                    return true;
+                }
+            } else {
+                misses += 1;
+                if misses > max_misses {
+                    return false;
+                }
             }
-            total += 1;
             x += step;
         }
-        if total == 0 {
-            0.0
-        } else {
-            hits as f32 / total as f32
-        }
+        hits >= needed
     };
 
     let mut boxes: Vec<RectF> = Vec::new();
@@ -744,15 +826,22 @@ pub fn detect_visual_boxes(
         let inset_x = (w / 10).clamp(3, 12);
         let inset_y = (h / 10).clamp(3, 12);
         let verify_thr = (thr / 2).max(8);
-        let top_ok = y0 <= by0 + 2 || row_edge_ratio(y0, x0 + inset_x, x1 - inset_x, verify_thr) >= 0.68;
-        let bot_ok = y1 + 2 >= by1 || row_edge_ratio(y1.saturating_sub(1), x0 + inset_x, x1 - inset_x, verify_thr) >= 0.68;
-        let left_ok = x0 <= bx0 + 2 || col_edge_ratio(x0, y0 + inset_y, y1 - inset_y, verify_thr) >= 0.68;
-        let right_ok = x1 + 2 >= bx1 || col_edge_ratio(x1.saturating_sub(1), y0 + inset_y, y1 - inset_y, verify_thr) >= 0.68;
-        let supported_sides = usize::from(top_ok)
-            + usize::from(bot_ok)
-            + usize::from(left_ok)
-            + usize::from(right_ok);
-        if supported_sides < 4 {
+        let top_ok = y0 <= by0 + 2 || row_edge_at_least(y0, x0 + inset_x, x1 - inset_x, verify_thr, 0.68);
+        if !top_ok {
+            return;
+        }
+        let bot_ok = y1 + 2 >= by1
+            || row_edge_at_least(y1.saturating_sub(1), x0 + inset_x, x1 - inset_x, verify_thr, 0.68);
+        if !bot_ok {
+            return;
+        }
+        let left_ok = x0 <= bx0 + 2 || col_edge_at_least(x0, y0 + inset_y, y1 - inset_y, verify_thr, 0.68);
+        if !left_ok {
+            return;
+        }
+        let right_ok = x1 + 2 >= bx1
+            || col_edge_at_least(x1.saturating_sub(1), y0 + inset_y, y1 - inset_y, verify_thr, 0.68);
+        if !right_ok {
             return;
         }
 
@@ -777,77 +866,97 @@ pub fn detect_visual_boxes(
     let probe_x0 = cx.saturating_sub(32).max(bx0 + 2);
     let probe_x1 = (cx + 32).min(bx1.saturating_sub(2));
 
+    let find_left_col = |from_x: u32, min_x: u32, y0: u32, y1: u32, thr: u8| -> u32 {
+        let mut x = from_x;
+        while x > min_x {
+            if col_edge_at_least(x, y0, y1, thr, 0.72) {
+                // Refine +1 px closer to cursor if coarse step jumped a 1 px border.
+                if x < from_x && col_edge_at_least(x + 1, y0, y1, thr, 0.72) {
+                    return x + 1;
+                }
+                return x;
+            }
+            if x <= min_x + 2 {
+                if x > min_x + 1 && col_edge_at_least(min_x + 1, y0, y1, thr, 0.72) {
+                    return min_x + 1;
+                }
+                break;
+            }
+            x -= 2;
+        }
+        min_x
+    };
+    let find_right_col = |from_x: u32, max_x: u32, y0: u32, y1: u32, thr: u8| -> u32 {
+        let limit = max_x.saturating_sub(1);
+        let mut x = from_x;
+        while x < limit {
+            if col_edge_at_least(x, y0, y1, thr, 0.72) {
+                if x > from_x && col_edge_at_least(x - 1, y0, y1, thr, 0.72) {
+                    return x;
+                }
+                return x + 1;
+            }
+            x += 2;
+        }
+        max_x
+    };
+    let find_top_row = |from_y: u32, min_y: u32, x0: u32, x1: u32, thr: u8| -> u32 {
+        let mut y = from_y;
+        while y > min_y {
+            if row_edge_at_least(y, x0, x1, thr, 0.72) {
+                if y < from_y && row_edge_at_least(y + 1, x0, x1, thr, 0.72) {
+                    return y + 1;
+                }
+                return y;
+            }
+            if y <= min_y + 2 {
+                if y > min_y + 1 && row_edge_at_least(min_y + 1, x0, x1, thr, 0.72) {
+                    return min_y + 1;
+                }
+                break;
+            }
+            y -= 2;
+        }
+        min_y
+    };
+    let find_bot_row = |from_y: u32, max_y: u32, x0: u32, x1: u32, thr: u8| -> u32 {
+        let limit = max_y.saturating_sub(1);
+        let mut y = from_y;
+        while y < limit {
+            if row_edge_at_least(y, x0, x1, thr, 0.72) {
+                if y > from_y && row_edge_at_least(y - 1, x0, x1, thr, 0.72) {
+                    return y;
+                }
+                return y + 1;
+            }
+            y += 2;
+        }
+        max_y
+    };
+
     for thr in [16u8, 34u8] {
         // Vertical-first search
         if probe_y1 > probe_y0 + 16 {
-            let mut left_x = bx0;
-            for x in (bx0 + 1..cx.saturating_sub(4)).rev() {
-                if col_edge_ratio(x, probe_y0, probe_y1, thr) >= 0.72 {
-                    left_x = x;
-                    break;
-                }
-            }
-            let mut right_x = bx1;
-            for x in (cx + 4)..bx1.saturating_sub(1) {
-                if col_edge_ratio(x, probe_y0, probe_y1, thr) >= 0.72 {
-                    right_x = x + 1;
-                    break;
-                }
-            }
+            let left_x = find_left_col(cx.saturating_sub(5), bx0, probe_y0, probe_y1, thr);
+            let right_x = find_right_col(cx + 4, bx1, probe_y0, probe_y1, thr);
             if right_x > left_x + 48 {
                 let sx0 = left_x + 6;
                 let sx1 = right_x.saturating_sub(6);
-                let mut top_y = by0;
-                for y in (by0 + 1..cy.saturating_sub(4)).rev() {
-                    if row_edge_ratio(y, sx0, sx1, thr) >= 0.72 {
-                        top_y = y;
-                        break;
-                    }
-                }
-                let mut bot_y = by1;
-                for y in (cy + 4)..by1.saturating_sub(1) {
-                    if row_edge_ratio(y, sx0, sx1, thr) >= 0.72 {
-                        bot_y = y + 1;
-                        break;
-                    }
-                }
+                let top_y = find_top_row(cy.saturating_sub(5), by0, sx0, sx1, thr);
+                let bot_y = find_bot_row(cy + 4, by1, sx0, sx1, thr);
                 try_push(left_x, top_y, right_x, bot_y, thr);
             }
         }
 
         // Horizontal-first search
         if probe_x1 > probe_x0 + 24 {
-            let mut top_y = by0;
-            for y in (by0 + 1..cy.saturating_sub(4)).rev() {
-                if row_edge_ratio(y, probe_x0, probe_x1, thr) >= 0.72 {
-                    top_y = y;
-                    break;
-                }
-            }
-            let mut bot_y = by1;
-            for y in (cy + 4)..by1.saturating_sub(1) {
-                if row_edge_ratio(y, probe_x0, probe_x1, thr) >= 0.72 {
-                    bot_y = y + 1;
-                    break;
-                }
-            }
+            let top_y = find_top_row(cy.saturating_sub(5), by0, probe_x0, probe_x1, thr);
+            let bot_y = find_bot_row(cy + 4, by1, probe_x0, probe_x1, thr);
             if bot_y > top_y + 28 {
                 let sy0 = top_y + 4;
                 let sy1 = bot_y.saturating_sub(4);
-                let mut left_x = bx0;
-                for x in (bx0 + 1..cx.saturating_sub(4)).rev() {
-                    if col_edge_ratio(x, sy0, sy1, thr) >= 0.72 {
-                        left_x = x;
-                        break;
-                    }
-                }
-                let mut right_x = bx1;
-                for x in (cx + 4)..bx1.saturating_sub(1) {
-                    if col_edge_ratio(x, sy0, sy1, thr) >= 0.72 {
-                        right_x = x + 1;
-                        break;
-                    }
-                }
+                let left_x = find_left_col(cx.saturating_sub(5), bx0, sy0, sy1, thr);
+                let right_x = find_right_col(cx + 4, bx1, sy0, sy1, thr);
                 try_push(left_x, top_y, right_x, bot_y, thr);
             }
         }
