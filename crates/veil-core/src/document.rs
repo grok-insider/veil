@@ -173,6 +173,21 @@ impl Tool {
             Self::SmartErase => "9",
         }
     }
+
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::Select => "Select & move region or annotations",
+            Self::Arrow => "Arrow (hold Shift for 45° snap)",
+            Self::Rect => "Rectangle (Shift: square · Tab: fill)",
+            Self::Freehand => "Freehand pen (hold Shift for straight line)",
+            Self::Highlighter => "Highlighter marker (hold Shift for straight line)",
+            Self::Redact => "Redact area (Tab: Pixelate / Blur)",
+            Self::Text => "Inline text (Tab: background pill)",
+            Self::Step => "Numbered step badge",
+            Self::Spotlight => "Spotlight highlight (dims outside)",
+            Self::SmartErase => "Smart erase (seamless fill)",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +269,24 @@ impl Annotation {
             self,
             Self::Redact { .. } | Self::Spotlight { .. } | Self::SmartErase { .. }
         )
+    }
+
+    /// Concise English label for Select-mode hover/selection preview badges.
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Arrow { .. } => "Arrow",
+            Self::Rect { .. } => "Rectangle",
+            Self::Freehand { .. } => "Pen",
+            Self::Highlighter { .. } => "Highlight",
+            Self::Redact { kind, .. } => match kind {
+                RedactKind::Pixelate { .. } => "Pixelate",
+                RedactKind::Blur { .. } => "Blur",
+            },
+            Self::Text { .. } => "Text",
+            Self::Step { .. } => "Step",
+            Self::Spotlight { .. } => "Spotlight",
+            Self::SmartErase { .. } => "Erase",
+        }
     }
 }
 

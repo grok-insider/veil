@@ -575,8 +575,504 @@ pub fn point_to_segment_dist(p: Pt, a: Pt, b: Pt) -> f32 {
     p.dist(proj)
 }
 
+/// Parameters for the causal `perfect-freehand`-style stroke outline engine
+/// (inspired by Excalidraw / `perfect-freehand`), shared 1:1 between Rune GPU preview
+/// (`FillRule::NonZero`) and `veil-export` CPU rasterization (`FillRule::Winding`).
+#[derive(Clone, Copy, Debug)]
+pub struct StrokeOptions {
+    /// Base stroke diameter in points/pixels.
+    pub size: f32,
+    /// Velocity-based width modulation (`0.0` = uniform marker, `0.35..0.5` = organic pen nib).
+    pub thinning: f32,
+    /// Contour smoothing threshold (`0.0..1.0`).
+    pub smoothing: f32,
+    /// Causal input streamline factor (`0.0..1.0`; higher = smoother live tracking).
+    pub streamline: f32,
+    /// Optional entry taper length (`0.0` = full rounded/marker cap).
+    pub start_taper: f32,
+    /// Optional exit taper length (`0.0` = full rounded/marker cap).
+    pub end_taper: f32,
+    /// Whether the stroke is finished (snaps the tail to the exact release point).
+    pub last: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StrokePoint {
+    pt: Pt,
+    vec: Pt,
+    running_len: f32,
+    pressure: f32,
+}
+
+#[inline]
+fn lerp_pt(a: Pt, b: Pt, t: f32) -> Pt {
+    Pt::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+#[inline]
+fn dot_pt(a: Pt, b: Pt) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+#[inline]
+fn rot_around(p: Pt, center: Pt, angle: f32) -> Pt {
+    let (s, c) = angle.sin_cos();
+    let dx = p.x - center.x;
+    let dy = p.y - center.y;
+    Pt::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
+}
+
+fn circle_polygon(center: Pt, radius: f32, segments: usize) -> Vec<Pt> {
+    let r = radius.max(0.5);
+    let mut out = Vec::with_capacity(segments);
+    for i in 0..segments {
+        let theta = (i as f32 / segments as f32) * std::f32::consts::TAU;
+        let (s, c) = theta.sin_cos();
+        out.push(Pt::new(center.x + r * c, center.y + r * s));
+    }
+    out
+}
+
+/// Stage 1 (`perfect-freehand` `getStrokePoints`): causal streamline filtering +
+/// velocity-simulated pressure. Each output point depends ONLY on earlier points so
+/// already-drawn segments never jump or readjust while drawing.
+fn build_stroke_points(points: &[Pt], opts: StrokeOptions) -> Vec<StrokePoint> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let size = opts.size.max(1.0);
+    let t = 0.15 + (1.0 - opts.streamline.clamp(0.0, 0.99)) * 0.85;
+
+    let mut clean: Vec<Pt> = Vec::with_capacity(points.len() + 1);
+    clean.push(points[0]);
+    for &p in &points[1..] {
+        if let Some(&prev) = clean.last()
+            && prev.dist(p) >= 0.05
+        {
+            clean.push(p);
+        }
+    }
+    if clean.len() == 1 {
+        return vec![StrokePoint {
+            pt: clean[0],
+            vec: Pt::new(1.0, 0.0),
+            running_len: 0.0,
+            pressure: 0.5,
+        }];
+    }
+
+    // If only 2 points (e.g. Shift-constrained straight line or fast flick), insert intermediate
+    // points along the segment so taper and outline caps have smooth geometry.
+    let mut src = clean;
+    if src.len() == 2 {
+        let a = src[0];
+        let b = src[1];
+        let d = a.dist(b);
+        let steps = (d / (size * 0.5).max(4.0)).ceil().clamp(2.0, 32.0) as usize;
+        src = (0..=steps)
+            .map(|i| lerp_pt(a, b, i as f32 / steps as f32))
+            .collect();
+    }
+
+    let mut out = Vec::with_capacity(src.len());
+    out.push(StrokePoint {
+        pt: src[0],
+        vec: Pt::new(1.0, 0.0),
+        running_len: 0.0,
+        pressure: 0.5,
+    });
+
+    let last_idx = src.len() - 1;
+    let mut running_len = 0.0f32;
+    let mut prev_pressure = 0.5f32;
+
+    for (i, &raw) in src.iter().enumerate().skip(1) {
+        let is_last = i == last_idx;
+        let prev = out[out.len() - 1].pt;
+        let pt = if opts.last && is_last {
+            raw
+        } else {
+            lerp_pt(prev, raw, t)
+        };
+        let dx = prev.x - pt.x;
+        let dy = prev.y - pt.y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 0.25 && !is_last {
+            continue;
+        }
+        if dist < 1e-4 {
+            continue;
+        }
+        let vec = Pt::new(dx / dist, dy / dist);
+        running_len += dist;
+        let pressure = if opts.thinning.abs() > 1e-4 {
+            // Smooth velocity-based pressure: fast strokes taper slightly thinner,
+            // slow deliberate strokes feel slightly fuller, clamped to avoid noisy extremes.
+            let sp = (dist / (size * 2.2).max(6.0)).min(1.0);
+            let rp = (1.0 - sp).min(1.0);
+            let next_p = (prev_pressure + (rp - prev_pressure) * (sp * 0.275)).clamp(0.15, 0.95);
+            prev_pressure = next_p;
+            next_p
+        } else {
+            0.5
+        };
+        out.push(StrokePoint {
+            pt,
+            vec,
+            running_len,
+            pressure,
+        });
+    }
+
+    if out.len() >= 2 {
+        out[0].vec = out[1].vec;
+    }
+    out
+}
+
+/// Smooth a closed polygon using Excalidraw's quadratic midpoint Bézier technique
+/// (`M mid0 Q p1 mid1 Q p2 mid2 ... Z`), subdivided cleanly into smooth contour points.
+fn smooth_closed_polygon(poly: &[Pt]) -> Vec<Pt> {
+    let n = poly.len();
+    if n < 3 {
+        return poly.to_vec();
+    }
+    // Remove degenerate duplicates first.
+    let mut clean: Vec<Pt> = Vec::with_capacity(n);
+    for &p in poly {
+        if clean.last().is_none_or(|prev| prev.dist(p) > 0.15) {
+            clean.push(p);
+        }
+    }
+    if clean.len() >= 2 && clean[0].dist(*clean.last().unwrap()) <= 0.15 {
+        clean.pop();
+    }
+    let m = clean.len();
+    if m < 3 {
+        return clean;
+    }
+    let mut out: Vec<Pt> = Vec::with_capacity(m * 3);
+    for i in 0..m {
+        let p0 = clean[i];
+        let p1 = clean[(i + 1) % m];
+        let p2 = clean[(i + 2) % m];
+        let mid0 = lerp_pt(p0, p1, 0.5);
+        let mid1 = lerp_pt(p1, p2, 0.5);
+        let chord_len = mid0.dist(p1) + p1.dist(mid1);
+        let steps = (chord_len / 6.0).ceil().clamp(1.0, 6.0) as usize;
+        for s in 0..steps {
+            let u = s as f32 / steps as f32;
+            let inv = 1.0 - u;
+            let q = Pt::new(
+                inv * inv * mid0.x + 2.0 * inv * u * p1.x + u * u * mid1.x,
+                inv * inv * mid0.y + 2.0 * inv * u * p1.y + u * u * mid1.y,
+            );
+            if out.last().is_none_or(|prev| prev.dist(q) > 0.3) {
+                out.push(q);
+            }
+        }
+    }
+    out
+}
+
+/// Stage 2 (`perfect-freehand` `getStrokeOutlinePoints`): convert raw pointer samples into a
+/// single closed, smooth, self-overlap-free outline polygon suitable for `FillRule::NonZero` /
+/// `FillRule::Winding`.
+pub fn stroke_outline(points: &[Pt], opts: StrokeOptions) -> Vec<Pt> {
+    let pts = build_stroke_points(points, opts);
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let size = opts.size.max(1.0);
+    let base_radius = size * 0.5;
+    let total_len = pts.last().map_or(0.0, |p| p.running_len);
+
+    // Single dot or tiny tap -> clean crisp circle.
+    if pts.len() == 1 || total_len < size * 0.12 {
+        return circle_polygon(pts[0].pt, base_radius, 16);
+    }
+
+    let min_dist = (size * opts.smoothing.clamp(0.0, 1.0) * 0.25).max(0.5);
+    let min_dist_sq = min_dist * min_dist;
+    let apply_taper = total_len > size * 2.5;
+
+    let radius_at = |sp: &StrokePoint| -> f32 {
+        let mut r = size * (0.5 - opts.thinning * (0.5 - sp.pressure));
+        r = r.clamp(size * 0.32, size * 0.60);
+        if apply_taper {
+            if opts.start_taper > 0.0 && sp.running_len < opts.start_taper {
+                let u = (sp.running_len / opts.start_taper).clamp(0.0, 1.0);
+                // Smooth cubic ease-out taper from 0.28..1.0 so entry is crisp, never invisible.
+                let k = 0.28 + 0.72 * (1.0 - (1.0 - u).powi(3));
+                r *= k;
+            }
+            let dist_end = (total_len - sp.running_len).max(0.0);
+            if opts.end_taper > 0.0 && dist_end < opts.end_taper {
+                let u = (dist_end / opts.end_taper).clamp(0.0, 1.0);
+                let k = 0.20 + 0.80 * (1.0 - (1.0 - u).powi(3));
+                r *= k;
+            }
+        }
+        r.max(0.45)
+    };
+
+    let mut left_pts: Vec<Pt> = Vec::with_capacity(pts.len() + 16);
+    let mut right_pts: Vec<Pt> = Vec::with_capacity(pts.len() + 16);
+    let mut prev_left = pts[0].pt;
+    let mut prev_right = pts[0].pt;
+    let mut prev_vec = pts[0].vec;
+    let mut first_radius = base_radius;
+    let mut last_radius = base_radius;
+
+    let last_idx = pts.len() - 1;
+    for (i, sp) in pts.iter().enumerate() {
+        let r = radius_at(sp);
+        if i == 0 {
+            first_radius = r;
+        }
+        if i == last_idx {
+            last_radius = r;
+        }
+
+        // Smooth tangent by blending slightly with previous vector on non-corner segments so
+        // curves bend naturally without polygonal kinks.
+        let dot = dot_pt(prev_vec, sp.vec);
+        let is_sharp_corner = i > 0 && i < last_idx && dot < 0.0;
+        let eff_vec = if i == 0 || is_sharp_corner {
+            sp.vec
+        } else {
+            let bx = prev_vec.x * 0.25 + sp.vec.x * 0.75;
+            let by = prev_vec.y * 0.25 + sp.vec.y * 0.75;
+            let blen = (bx * bx + by * by).sqrt();
+            if blen > 1e-4 {
+                Pt::new(bx / blen, by / blen)
+            } else {
+                sp.vec
+            }
+        };
+
+        let perp = Pt::new(-eff_vec.y, eff_vec.x);
+        let off = Pt::new(perp.x * r, perp.y * r);
+
+        if is_sharp_corner {
+            // Insert a smooth 6-step rounded corner cap around the pivot to prevent
+            // self-folding bowtie inversions on hairpin turns.
+            let prev_perp = Pt::new(-prev_vec.y * r, prev_vec.x * r);
+            let pivot = sp.pt;
+            let start_l = Pt::new(pivot.x - prev_perp.x, pivot.y - prev_perp.y);
+            let start_r = Pt::new(pivot.x + prev_perp.x, pivot.y + prev_perp.y);
+            let steps = 6usize;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                let tl = rot_around(start_l, pivot, -std::f32::consts::PI * t);
+                let tr = rot_around(start_r, pivot, std::f32::consts::PI * t);
+                left_pts.push(tl);
+                right_pts.push(tr);
+            }
+            prev_left = *left_pts.last().unwrap();
+            prev_right = *right_pts.last().unwrap();
+            prev_vec = sp.vec;
+            continue;
+        }
+
+        let next_left = Pt::new(sp.pt.x - off.x, sp.pt.y - off.y);
+        let next_right = Pt::new(sp.pt.x + off.x, sp.pt.y + off.y);
+
+        if i == 0 || i == last_idx {
+            left_pts.push(next_left);
+            right_pts.push(next_right);
+            prev_left = next_left;
+            prev_right = next_right;
+        } else {
+            let dlx = next_left.x - prev_left.x;
+            let dly = next_left.y - prev_left.y;
+            if dlx * dlx + dly * dly > min_dist_sq {
+                left_pts.push(next_left);
+                prev_left = next_left;
+            }
+            let drx = next_right.x - prev_right.x;
+            let dry = next_right.y - prev_right.y;
+            if drx * drx + dry * dry > min_dist_sq {
+                right_pts.push(next_right);
+                prev_right = next_right;
+            }
+        }
+        prev_vec = eff_vec;
+    }
+
+    if left_pts.is_empty() || right_pts.is_empty() {
+        return circle_polygon(pts[0].pt, base_radius, 16);
+    }
+
+    let first_pt = pts[0].pt;
+    let last_pt = pts[last_idx].pt;
+    let mut start_cap: Vec<Pt> = Vec::with_capacity(10);
+    let mut end_cap: Vec<Pt> = Vec::with_capacity(10);
+
+    // Start cap (connecting right_pts[0] -> left_pts[0], bulging outward backward along +vec).
+    if apply_taper && opts.start_taper > 0.0 {
+        let tip = Pt::new(
+            first_pt.x + pts[0].vec.x * (first_radius * 0.9),
+            first_pt.y + pts[0].vec.y * (first_radius * 0.9),
+        );
+        start_cap.push(tip);
+    } else {
+        let steps = 8usize;
+        let start_from = right_pts[0];
+        for step in 1..steps {
+            let t = step as f32 / steps as f32;
+            start_cap.push(rot_around(start_from, first_pt, -std::f32::consts::PI * t));
+        }
+    }
+
+    // End cap (connecting left_pts.last -> right_pts.last, bulging outward forward along -vec).
+    if apply_taper && opts.end_taper > 0.0 {
+        let end_vec = pts[last_idx].vec;
+        let tip = Pt::new(
+            last_pt.x - end_vec.x * (last_radius * 1.15),
+            last_pt.y - end_vec.y * (last_radius * 1.15),
+        );
+        end_cap.push(tip);
+    } else {
+        let steps = 8usize;
+        let end_from = *left_pts.last().unwrap();
+        for step in 1..steps {
+            let t = step as f32 / steps as f32;
+            end_cap.push(rot_around(end_from, last_pt, -std::f32::consts::PI * t));
+        }
+    }
+
+    let mut raw_poly =
+        Vec::with_capacity(start_cap.len() + left_pts.len() + end_cap.len() + right_pts.len());
+    raw_poly.extend_from_slice(&start_cap);
+    raw_poly.extend_from_slice(&left_pts);
+    raw_poly.extend_from_slice(&end_cap);
+    raw_poly.extend(right_pts.into_iter().rev());
+
+    smooth_closed_polygon(&raw_poly)
+}
+
+/// Smooth organic freehand pen outline (Excalidraw / `perfect-freehand` style):
+/// causal streamline tracking (zero retroactive wobble), subtle velocity thinning,
+/// crisp rounded nib caps, rounded hairpin corners, and quadratic-smoothed closed contour.
+pub fn freehand_outline(points: &[Pt], width: f32, last: bool) -> Vec<Pt> {
+    let size = width.max(1.5);
+    stroke_outline(
+        points,
+        StrokeOptions {
+            size,
+            thinning: 0.32,
+            smoothing: 0.55,
+            streamline: 0.52,
+            start_taper: 0.0,
+            end_taper: 0.0,
+            last,
+        },
+    )
+}
+
+/// Uniform-width translucent highlighter outline: zero velocity thinning, silky streamline,
+/// crisp rounded marker caps, and a single closed contour (zero circular overlap blobs at
+/// vertices under `FillRule::NonZero` / `FillRule::Winding`).
+pub fn highlighter_outline(points: &[Pt], width: f32, last: bool) -> Vec<Pt> {
+    let size = width.max(6.0);
+    stroke_outline(
+        points,
+        StrokeOptions {
+            size,
+            thinning: 0.0,
+            smoothing: 0.65,
+            streamline: 0.55,
+            start_taper: 0.0,
+            end_taper: 0.0,
+            last,
+        },
+    )
+}
+
+/// Tight logical bounding box enclosing any `Annotation` (used for Select-mode hover
+/// preview outlines and active selection frames).
+pub fn annotation_bounds(ann: &Annotation) -> RectF {
+    match ann {
+        Annotation::Arrow {
+            from, to, width, ..
+        } => {
+            let mut min_x = from.x.min(to.x);
+            let mut min_y = from.y.min(to.y);
+            let mut max_x = from.x.max(to.x);
+            let mut max_y = from.y.max(to.y);
+            if let Some((_, head)) = arrow_geometry(*from, *to, *width) {
+                for p in head {
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+            }
+            let pad = (*width * 0.5).max(3.0);
+            RectF::new(
+                min_x - pad,
+                min_y - pad,
+                (max_x - min_x + pad * 2.0).max(8.0),
+                (max_y - min_y + pad * 2.0).max(8.0),
+            )
+        }
+        Annotation::Rect { rect, width, .. } => {
+            let pad = (*width * 0.5).max(1.0);
+            RectF::new(
+                rect.x - pad,
+                rect.y - pad,
+                (rect.w + pad * 2.0).max(8.0),
+                (rect.h + pad * 2.0).max(8.0),
+            )
+        }
+        Annotation::Freehand { points, width, .. }
+        | Annotation::Highlighter { points, width, .. } => {
+            let Some(&first) = points.first() else {
+                return RectF::default();
+            };
+            let (mut min_x, mut min_y) = (first.x, first.y);
+            let (mut max_x, mut max_y) = (first.x, first.y);
+            for &p in points {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+            let pad = (*width * 0.55).max(4.0);
+            RectF::new(
+                min_x - pad,
+                min_y - pad,
+                (max_x - min_x + pad * 2.0).max(10.0),
+                (max_y - min_y + pad * 2.0).max(10.0),
+            )
+        }
+        Annotation::Redact { rect, .. }
+        | Annotation::Spotlight { rect }
+        | Annotation::SmartErase { rect } => *rect,
+        Annotation::Text {
+            pos,
+            text,
+            size,
+            bg,
+            ..
+        } => {
+            let lines = text.lines().count().max(1) as f32;
+            let max_cols = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+            let pad_x = if *bg { 8.0 } else { 2.0 };
+            let pad_y = if *bg { 5.0 } else { 2.0 };
+            let w = (max_cols * (*size * 0.60)).max(36.0) + pad_x * 2.0;
+            let h = lines * (*size * 1.25).round() + pad_y * 2.0;
+            RectF::new(pos.x - pad_x, pos.y - pad_y, w, h)
+        }
+        Annotation::Step { pos, radius, .. } => {
+            RectF::new(pos.x - *radius, pos.y - *radius, *radius * 2.0, *radius * 2.0)
+        }
+    }
+}
+
 /// Ramer-Douglas-Peucker simplification followed by Catmull-Rom smoothing,
-/// shared 1:1 between Rune live preview and `veil-export` CPU rasterization.
+/// kept for utility compatibility.
 pub fn simplify_and_smooth(points: &[Pt], epsilon: f32) -> Vec<Pt> {
     if points.len() <= 2 {
         return points.to_vec();
@@ -1044,5 +1540,113 @@ mod tests {
         assert!(!hit_test_annotation(&step, Pt::new(100.0, 100.0), 6.0));
         translate_annotation(&mut step, 10.0, -5.0);
         assert!(hit_test_annotation(&step, Pt::new(60.0, 45.0), 6.0));
+    }
+
+    #[test]
+    fn freehand_and_highlighter_outlines_are_causal_smooth_and_convex_capped() {
+        // 1. Causal streamline: appending points at the tail must NOT retroactively move
+        // earlier interior stroke points.
+        let mut pts: Vec<Pt> = (0..12)
+            .map(|i| Pt::new(10.0 + i as f32 * 8.0, 50.0 + (i as f32 * 0.4).sin() * 14.0))
+            .collect();
+        let before = build_stroke_points(
+            &pts,
+            StrokeOptions {
+                size: 4.0,
+                thinning: 0.32,
+                smoothing: 0.55,
+                streamline: 0.52,
+                start_taper: 0.0,
+                end_taper: 0.0,
+                last: false,
+            },
+        );
+        pts.push(Pt::new(120.0, 95.0));
+        pts.push(Pt::new(145.0, 20.0));
+        let after = build_stroke_points(
+            &pts,
+            StrokeOptions {
+                size: 4.0,
+                thinning: 0.32,
+                smoothing: 0.55,
+                streamline: 0.52,
+                start_taper: 0.0,
+                end_taper: 0.0,
+                last: false,
+            },
+        );
+        assert!(after.len() > before.len());
+        for i in 0..before.len() {
+            assert!(
+                before[i].pt.dist(after[i].pt) < 1e-4,
+                "stroke point {i} shifted retroactively: {:?} vs {:?}",
+                before[i].pt,
+                after[i].pt
+            );
+        }
+
+        // 2. Highlighter: uniform ribbon with convex outward rounded caps (no concave bow-tie)
+        // regardless of dense slow vs sparse fast sampling.
+        let dense: Vec<Pt> = (0..=80).map(|i| Pt::new(100.0 + i as f32 * 2.0, 200.0)).collect();
+        let sparse = vec![Pt::new(100.0, 200.0), Pt::new(260.0, 200.0)];
+        for stroke in [&dense, &sparse] {
+            let poly = highlighter_outline(stroke, 16.0, true);
+            assert!(poly.len() >= 16);
+            assert!(poly.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+            let min_x = poly.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+            let max_x = poly.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+            let min_y = poly.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let max_y = poly.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+            // Convex caps must protrude outward past [100, 260] by ~radius (8 px).
+            assert!(min_x < 94.0, "start cap not convex outward: min_x={min_x}");
+            assert!(max_x > 266.0, "end cap not convex outward: max_x={max_x}");
+            let height = max_y - min_y;
+            assert!((height - 16.0).abs() < 1.5, "expected uniform 16px ribbon height, got {height}");
+        }
+
+        // 3. Sharp 180-degree hairpin turn & single dot produce clean finite closed polygons.
+        let hairpin = vec![
+            Pt::new(10.0, 10.0),
+            Pt::new(60.0, 10.0),
+            Pt::new(110.0, 10.0),
+            Pt::new(60.0, 12.0),
+            Pt::new(15.0, 14.0),
+        ];
+        let hp = freehand_outline(&hairpin, 4.0, true);
+        assert!(hp.len() >= 12);
+        assert!(hp.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+
+        let dot = freehand_outline(&[Pt::new(40.0, 40.0)], 4.0, true);
+        assert_eq!(dot.len(), 16);
+    }
+
+    #[test]
+    fn annotation_bounds_covers_all_annotation_kinds() {
+        let arrow = Annotation::Arrow {
+            from: Pt::new(10.0, 20.0),
+            to: Pt::new(110.0, 80.0),
+            color: Rgba8::rgb(255, 0, 0),
+            width: 4.0,
+        };
+        let ab = annotation_bounds(&arrow);
+        assert!(ab.x <= 10.0 && ab.right() >= 110.0 && ab.y <= 20.0 && ab.bottom() >= 80.0);
+
+        let pen = Annotation::Freehand {
+            points: vec![Pt::new(30.0, 40.0), Pt::new(90.0, 55.0)],
+            color: Rgba8::rgb(0, 255, 0),
+            width: 4.0,
+        };
+        let pb = annotation_bounds(&pen);
+        assert!(pb.x < 30.0 && pb.right() > 90.0 && pb.y < 40.0 && pb.bottom() > 55.0);
+
+        let text = Annotation::Text {
+            pos: Pt::new(50.0, 60.0),
+            text: "Hello".into(),
+            color: Rgba8::rgb(255, 255, 255),
+            size: 18.0,
+            bg: true,
+        };
+        let tb = annotation_bounds(&text);
+        assert!(tb.w > 40.0 && tb.h > 20.0);
     }
 }

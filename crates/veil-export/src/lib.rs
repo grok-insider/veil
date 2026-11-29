@@ -16,7 +16,7 @@ use thiserror::Error;
 use tiny_skia::{
     BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, Transform,
 };
-use veil_core::geometry::{arrow_geometry, simplify_and_smooth};
+use veil_core::geometry::{arrow_geometry, freehand_outline, highlighter_outline};
 use veil_core::{
     Annotation, CaptureFrame, Document, ExportScale, ImageFormat, MultiLayout, PhysicalRect, Pt,
     RedactKind, RectF, Rgba8,
@@ -777,17 +777,17 @@ fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect)
             color,
             width,
         } => {
-            let smooth = simplify_and_smooth(points, 1.5);
-            stroke_polyline(pixmap, &smooth, crop, *color, *width, BlendMode::SourceOver);
+            let outline = freehand_outline(points, *width, true);
+            fill_polygon(pixmap, &outline, crop, *color, BlendMode::SourceOver);
         }
         Annotation::Highlighter {
             points,
             color,
             width,
         } => {
-            let smooth = simplify_and_smooth(points, 2.0);
-            let translucent = Rgba8::new(color.r, color.g, color.b, 92);
-            stroke_polyline(pixmap, &smooth, crop, translucent, *width, BlendMode::SourceOver);
+            let outline = highlighter_outline(points, *width, true);
+            let translucent = Rgba8::new(color.r, color.g, color.b, 87);
+            fill_polygon(pixmap, &outline, crop, translucent, BlendMode::SourceOver);
         }
         Annotation::Step {
             pos,
@@ -812,28 +812,27 @@ fn draw_vector(pixmap: &mut PixmapMut<'_>, ann: &Annotation, crop: PhysicalRect)
     }
 }
 
-fn stroke_polyline(
+fn fill_polygon(
     pixmap: &mut PixmapMut<'_>,
     points: &[Pt],
     crop: PhysicalRect,
     color: Rgba8,
-    width: f32,
     blend_mode: BlendMode,
 ) {
     let Some((first, rest)) = points.split_first() else {
         return;
     };
+    if rest.len() < 2 {
+        return;
+    }
     let mut pb = PathBuilder::new();
     let p0 = translate_pt(*first, crop);
     pb.move_to(p0.x, p0.y);
-    if rest.is_empty() {
-        pb.line_to(p0.x + 0.1, p0.y);
-    } else {
-        for pt in rest {
-            let p = translate_pt(*pt, crop);
-            pb.line_to(p.x, p.y);
-        }
+    for pt in rest {
+        let p = translate_pt(*pt, crop);
+        pb.line_to(p.x, p.y);
     }
+    pb.close();
     let Some(path) = pb.finish() else {
         return;
     };
@@ -843,13 +842,7 @@ fn stroke_polyline(
         ..Paint::default()
     };
     paint.set_color(to_skia_color(color));
-    let stroke = Stroke {
-        width,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
 fn blend_pixel(frame: &mut CaptureFrame, x: i32, y: i32, color: Rgba8, alpha: f32) {

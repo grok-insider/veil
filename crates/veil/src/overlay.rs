@@ -14,13 +14,14 @@ use std::sync::Arc;
 
 use rune::tok::TextStyle;
 use rune::{
-    Color, Cursor, Cx, El, Icon, ImageFilter, Key, KeyEvent, LineCap, Phase, Pixels, Shape,
-    SurfaceFit, TextEdit, Tx, WheelEvent, canvas, col, el, icon, memo, row, spacer, text,
-    text_input,
+    Color, Cursor, Cx, El, HelpLook, Icon, ImageFilter, Key, KeyEvent, LineCap, Path, Phase,
+    Pixels, Shape, Side, SurfaceFit, TextEdit, Tx, WheelEvent, canvas, col, el, icon, memo, row,
+    spacer, text, text_input,
 };
 use veil_core::geometry::{
-    Handle, Pt, RectF, arrow_geometry, compute_veil_quads, place_dimension_badge, place_loupe,
-    place_toolbar, scale_annotation_to_physical, simplify_and_smooth,
+    Handle, Pt, RectF, annotation_bounds, arrow_geometry, compute_veil_quads, freehand_outline,
+    highlighter_outline, place_dimension_badge, place_loupe, place_toolbar,
+    scale_annotation_to_physical,
 };
 use veil_core::pixel::build_loupe_raw_11x11_into;
 use veil_core::{
@@ -373,6 +374,8 @@ fn cursor_for(state: &OverlayState) -> Cursor {
                 Cursor::Text
             } else if session.active_tool != Tool::Select {
                 Cursor::Crosshair
+            } else if session.hovered_annotation().is_some() {
+                Cursor::Grab
             } else {
                 session
                     .hovered_handle()
@@ -404,14 +407,21 @@ fn floating_shadow(mut elem: El, p: Palette) -> El {
 
 fn build_vector_shape(session: &SelectionSession, crop: RectF) -> Shape {
     let mut shape = Shape::new();
-    let iter = session.annotations.iter().chain(session.draft.iter());
-    for ann in iter {
-        shape = push_annotation_shape(shape, ann, crop);
+    for ann in &session.annotations {
+        shape = push_annotation_shape(shape, ann, crop, true);
+    }
+    if let Some(draft) = &session.draft {
+        shape = push_annotation_shape(shape, draft, crop, false);
     }
     shape
 }
 
-fn push_annotation_shape(mut shape: Shape, ann: &Annotation, crop: RectF) -> Shape {
+fn push_annotation_shape(
+    mut shape: Shape,
+    ann: &Annotation,
+    crop: RectF,
+    is_complete: bool,
+) -> Shape {
     let local = |p: Pt| [p.x - crop.x, p.y - crop.y];
     match ann {
         Annotation::Arrow {
@@ -459,14 +469,11 @@ fn push_annotation_shape(mut shape: Shape, ann: &Annotation, crop: RectF) -> Sha
             width,
         } => {
             let c = theme::rgba8_to_color(*color);
-            let smooth = simplify_and_smooth(points, 1.5);
-            match smooth.as_slice() {
-                [] => {}
-                [p] => shape = shape.line(local(*p), local(*p), *width, LineCap::Round, c),
-                pts => {
-                    let mapped: Vec<[f32; 2]> = pts.iter().copied().map(local).collect();
-                    shape = shape.stroke(mapped, *width, c);
-                }
+            let outline = freehand_outline(points, *width, is_complete);
+            if outline.len() >= 3 {
+                let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
+                let path = Path::new().polygon(mapped);
+                shape = shape.fill_path(&path, c);
             }
         }
         Annotation::Highlighter {
@@ -479,16 +486,13 @@ fn push_annotation_shape(mut shape: Shape, ann: &Annotation, crop: RectF) -> Sha
                 r: base.r,
                 g: base.g,
                 b: base.b,
-                a: 0.36,
+                a: 0.34,
             };
-            let smooth = simplify_and_smooth(points, 2.0);
-            match smooth.as_slice() {
-                [] => {}
-                [p] => shape = shape.line(local(*p), local(*p), *width, LineCap::Round, c),
-                pts => {
-                    let mapped: Vec<[f32; 2]> = pts.iter().copied().map(local).collect();
-                    shape = shape.stroke(mapped, *width, c);
-                }
+            let outline = highlighter_outline(points, *width, is_complete);
+            if outline.len() >= 3 {
+                let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
+                let path = Path::new().polygon(mapped);
+                shape = shape.fill_path(&path, c);
             }
         }
         Annotation::Step {
@@ -522,6 +526,21 @@ fn push_annotation_shape(mut shape: Shape, ann: &Annotation, crop: RectF) -> Sha
 pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     let dark = state.dark.unwrap_or_else(|| cx.system_dark());
     let p = theme::palette(dark);
+    cx.help_look(
+        HelpLook::system(dark)
+            .fill(p.surface)
+            .ink(p.ink)
+            .ring(1.0, p.border)
+            .radius(theme::RADIUS_CONTROL)
+            .padding(8.0, 5.0)
+            .font(theme::LABEL)
+            .keycaps(p.well, p.ink_muted, theme::KEYCAP, false)
+            .side(Side::Top)
+            .gap(6.0)
+            .delay(0.22)
+            .skip_delay(0.35)
+            .shadows(p.floating()),
+    );
 
     let Some(session) = &state.session else {
         return el().key("veil-empty").w_full().h_full();
@@ -557,10 +576,18 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             let pt = Pt::new(ev.x, ev.y);
             if session.phase == SelectionPhase::Selected {
                 let prev_cursor = cursor_for(s);
+                let prev_hover = s
+                    .session
+                    .as_ref()
+                    .map(|sess| (sess.hovered_annotation(), sess.hovered_handle()));
                 if let Some(sess) = &mut s.session {
                     sess.on_pointer_move(pt);
                 }
-                if cursor_for(s) == prev_cursor {
+                let next_hover = s
+                    .session
+                    .as_ref()
+                    .map(|sess| (sess.hovered_annotation(), sess.hovered_handle()));
+                if cursor_for(s) == prev_cursor && next_hover == prev_hover {
                     tx.live_only();
                 } else {
                     tx.instant();
@@ -905,7 +932,6 @@ fn add_annotation_layer(
 
     // Step numbers & Text annotations pinned over the vector canvas.
     for (idx, ann) in session.annotations.iter().enumerate() {
-        let selected = session.selected_annotation == Some(idx);
         match ann {
             Annotation::Step {
                 pos,
@@ -915,7 +941,7 @@ fn add_annotation_layer(
             } => {
                 let d = *radius * 2.0;
                 let style = TextStyle::new((*radius * 1.05).clamp(11.0, 24.0), 600.0).lh(d);
-                let mut badge = row()
+                let badge = row()
                     .key(format!("step-num-{idx}"))
                     .pin(Some(pos.x - *radius), Some(pos.y - *radius), None, None)
                     .size(d, d)
@@ -925,9 +951,6 @@ fn add_annotation_layer(
                             .font(style)
                             .color(theme::contrasting_ink(*color)),
                     );
-                if selected {
-                    badge = badge.radius(*radius).border(1.5, p.stormlight);
-                }
                 root = root.child(badge);
             }
             Annotation::Text {
@@ -962,27 +985,14 @@ fn add_annotation_layer(
                         a: 0.82,
                     });
                 }
-                if selected {
-                    label = label.border(1.0, p.stormlight);
-                }
                 root = root.child(label);
-            }
-            Annotation::Redact { rect, .. }
-            | Annotation::Spotlight { rect }
-            | Annotation::SmartErase { rect }
-                if selected =>
-            {
-                root = root.child(
-                    el().key(format!("sel-redact-{idx}"))
-                        .pin(Some(rect.x), Some(rect.y), None, None)
-                        .size(rect.w.max(1.0), rect.h.max(1.0))
-                        .border(1.5, p.stormlight)
-                        .border_dash(4.0, 3.0),
-                );
             }
             _ => {}
         }
     }
+
+    // Unified Select-mode hover / selection / drag preview outlines for all component types.
+    root = add_component_outlines(root, session, p);
 
     // Inline TextEdit directly on the canvas (zero modal dialogs).
     if let Some(pos) = session.editing_text_pos {
@@ -1014,6 +1024,144 @@ fn add_annotation_layer(
                         }),
                 ),
         );
+    }
+
+    root
+}
+
+/// Unified Select-mode hover, selection, and drag preview outlines for every annotation kind
+/// (Arrow, Rectangle, Pen, Highlight, Text, Step, Pixelate/Blur, Spotlight, SmartErase).
+fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) -> El {
+    let (vw, vh) = session.view_size();
+    let moving_idx = match session.phase {
+        SelectionPhase::MovingAnnotation { index, .. } => Some(index),
+        _ => None,
+    };
+    let hover_idx = if session.active_tool == Tool::Select
+        && session.phase == SelectionPhase::Selected
+    {
+        session.hovered_annotation()
+    } else {
+        None
+    };
+    let active_idx = moving_idx.or(session.selected_annotation);
+
+    let place_tag = |b: RectF| -> (f32, f32) {
+        let tx = b.x.clamp(8.0, (vw - 120.0).max(8.0));
+        let ty = if b.y >= 26.0 {
+            b.y - 22.0
+        } else {
+            (b.bottom() + 4.0).min((vh - 24.0).max(8.0))
+        };
+        (tx, ty)
+    };
+
+    // 1. Selected / actively moving component: solid Stormlight frame + 4 corner anchor squares.
+    if let Some(idx) = active_idx
+        && let Some(ann) = session.annotations.get(idx)
+    {
+        let raw = annotation_bounds(ann);
+        let pad = 4.0;
+        let b = RectF::new(raw.x - pad, raw.y - pad, raw.w + pad * 2.0, raw.h + pad * 2.0);
+        let is_moving = moving_idx == Some(idx);
+        let mut frame = el()
+            .key("ann-selected-outline")
+            .pin(Some(b.x), Some(b.y), None, None)
+            .size(b.w.max(1.0), b.h.max(1.0))
+            .radius(2.0)
+            .border(1.5, p.stormlight);
+        if is_moving {
+            frame = frame.fill(Color {
+                r: p.stormlight.r,
+                g: p.stormlight.g,
+                b: p.stormlight.b,
+                a: 0.08,
+            });
+        }
+        root = root.child(frame);
+
+        let anchor = 5.0;
+        let half = anchor * 0.5;
+        let corners = [
+            (b.x, b.y),
+            (b.right(), b.y),
+            (b.right(), b.bottom()),
+            (b.x, b.bottom()),
+        ];
+        for (ci, (cx_pt, cy_pt)) in corners.into_iter().enumerate() {
+            root = root.child(
+                el().key(format!("ann-sel-corner-{ci}"))
+                    .pin(Some(cx_pt - half), Some(cy_pt - half), None, None)
+                    .size(anchor, anchor)
+                    .radius(1.0)
+                    .fill(p.surface)
+                    .border(1.0, p.stormlight),
+            );
+        }
+
+        if is_moving || hover_idx == Some(idx) {
+            let (tx, ty) = place_tag(b);
+            let tag_text = if is_moving {
+                format!("Moving {}", ann.kind_label())
+            } else {
+                format!("{} · Move", ann.kind_label())
+            };
+            root = root.child(floating_shadow(
+                row()
+                    .key("ann-selected-tag")
+                    .pin(Some(tx), Some(ty), None, None)
+                    .h(18.0)
+                    .px(6.0)
+                    .center()
+                    .radius(theme::RADIUS_KEYCAP)
+                    .fill(p.surface)
+                    .border(1.0, p.stormlight)
+                    .child(text(tag_text).font(theme::KEYCAP).color(p.stormlight)),
+                p,
+            ));
+        }
+    }
+
+    // 2. Hovered (unselected) component in Select mode: dashed Stormlight preview + kind pill.
+    if let Some(idx) = hover_idx
+        && Some(idx) != active_idx
+        && let Some(ann) = session.annotations.get(idx)
+    {
+        let raw = annotation_bounds(ann);
+        let pad = 4.0;
+        let b = RectF::new(raw.x - pad, raw.y - pad, raw.w + pad * 2.0, raw.h + pad * 2.0);
+        root = root.child(
+            el().key("ann-hover-outline")
+                .pin(Some(b.x), Some(b.y), None, None)
+                .size(b.w.max(1.0), b.h.max(1.0))
+                .radius(2.0)
+                .fill(Color {
+                    r: p.stormlight.r,
+                    g: p.stormlight.g,
+                    b: p.stormlight.b,
+                    a: 0.08,
+                })
+                .border(1.5, p.stormlight)
+                .border_dash(5.0, 3.0),
+        );
+        let (tx, ty) = place_tag(b);
+        root = root.child(floating_shadow(
+            row()
+                .key("ann-hover-tag")
+                .pin(Some(tx), Some(ty), None, None)
+                .h(18.0)
+                .px(6.0)
+                .center()
+                .radius(theme::RADIUS_KEYCAP)
+                .fill(p.surface)
+                .border(1.0, p.stormlight)
+                .child(
+                    text(format!("{} · Move", ann.kind_label()))
+                        .font(theme::KEYCAP)
+                        .color(p.stormlight),
+                ),
+            p,
+        ));
     }
 
     root
@@ -1150,12 +1298,26 @@ fn add_crop_chrome(
         );
     }
 
-    // Crisp 1 px Stormlight selection frame on the active crop.
+    // Determine whether Select mode is currently targeting the crop region (vs a component).
+    let active_region_handle = if session.active_tool == Tool::Select {
+        match session.phase {
+            SelectionPhase::Adjusting { handle, .. } => Some(handle),
+            SelectionPhase::Selected if session.hovered_annotation().is_none() => {
+                session.hovered_handle()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // Crisp 1 px Stormlight selection frame on the active crop (1.5 px when targeting region).
+    let crop_border_w = if active_region_handle.is_some() { 1.5 } else { 1.0 };
     root = root.child(
         el().key("crop-frame")
             .pin(Some(crop.x), Some(crop.y), None, None)
             .size(crop.w.max(1.0), crop.h.max(1.0))
-            .border(1.0, p.stormlight),
+            .border(crop_border_w, p.stormlight),
     );
     if multi {
         let active_num = session.extra_crops.len() + 1;
@@ -1185,18 +1347,19 @@ fn add_crop_chrome(
         let half = HANDLE_SIZE * 0.5;
         for (i, handle) in Handle::PERIMETER.iter().enumerate() {
             let c = handle.center(crop);
+            let lit = active_region_handle == Some(*handle);
             root = root.child(
                 el().key(format!("handle-{i}"))
                     .pin(Some(c.x - half), Some(c.y - half), None, None)
                     .size(HANDLE_SIZE, HANDLE_SIZE)
                     .radius(1.5)
-                    .fill(p.surface)
+                    .fill(if lit { p.stormlight } else { p.surface })
                     .border(1.0, p.stormlight),
             );
         }
     }
 
-    // Tabular mono physical `W x H` dimension badge (+ multi/aspect/scale/clean-frame hints).
+    // Tabular mono physical `W x H` dimension badge (+ multi/aspect/scale/clean-frame/region hints).
     let display_rect = if multi && session.multi_layout == MultiLayout::Spatial {
         union
     } else {
@@ -1221,6 +1384,13 @@ fn add_crop_chrome(
     }
     if session.clean_frame {
         label.push_str(" · FRAME");
+    }
+    if let Some(h) = active_region_handle {
+        if h == Handle::Move {
+            label.push_str(" · Region");
+        } else {
+            label.push_str(" · Resize");
+        }
     }
     root = root.child(floating_shadow(
         row()
@@ -1273,6 +1443,8 @@ fn tool_button(tool: Tool, active: bool, p: Palette) -> El {
         .key(format!("tool-{}", tool.label()))
         .role("button")
         .label(tool.label())
+        .help(tool.tooltip())
+        .help_keys([tool.key_hint()])
         .h(28.0)
         .px(6.0)
         .gap(4.0)
@@ -1292,9 +1464,12 @@ fn tool_button(tool: Tool, active: bool, p: Palette) -> El {
         .child(text(tool.key_hint()).font(theme::KEYCAP).color(p.ink_muted))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn small_icon_btn(
     key: &'static str,
     label: &'static str,
+    help: &'static str,
+    help_keys: &[&'static str],
     ic: &'static Icon,
     active: bool,
     disabled: bool,
@@ -1310,10 +1485,11 @@ fn small_icon_btn(
     } else {
         p.ink
     };
-    row()
+    let mut btn = row()
         .key(key)
         .role("button")
         .label(label)
+        .help(help)
         .size(28.0, 28.0)
         .center()
         .radius(theme::RADIUS_CONTROL)
@@ -1326,14 +1502,21 @@ fn small_icon_btn(
             Cursor::Pointer
         })
         .on_press_tx(on_press)
-        .child(icon(ic, 14.0).color(fg))
+        .child(icon(ic, 14.0).color(fg));
+    if !help_keys.is_empty() {
+        btn = btn.help_keys(help_keys.iter().copied());
+    }
+    btn
 }
 
+#[allow(clippy::too_many_arguments)]
 fn action_button(
     key: &'static str,
     ic: &'static Icon,
     label: &'static str,
     hint: &'static str,
+    help: &'static str,
+    help_keys: &[&'static str],
     primary: bool,
     p: Palette,
     on_press: impl Fn(&mut OverlayState, &mut Tx) + 'static,
@@ -1345,6 +1528,7 @@ fn action_button(
         .key(key)
         .role("button")
         .label(label)
+        .help(help)
         .h(26.0)
         .px(7.0)
         .gap(5.0)
@@ -1356,6 +1540,9 @@ fn action_button(
         .on_press_tx(on_press)
         .child(icon(ic, 13.0).color(fg))
         .child(text(label).font(theme::LABEL).color(fg));
+    if !help_keys.is_empty() {
+        btn = btn.help_keys(help_keys.iter().copied());
+    }
 
     if primary {
         btn = btn.child(
@@ -1413,6 +1600,9 @@ fn floating_toolbar(
             row()
                 .key("btn-redact-mode")
                 .role("button")
+                .label("Redact mode")
+                .help("Toggle Pixelate / Gaussian Blur redaction")
+                .help_keys(["Tab"])
                 .h(22.0)
                 .px(6.0)
                 .gap(4.0)
@@ -1436,7 +1626,9 @@ fn floating_toolbar(
         .child(el().w(1.0).h(18.0).fill(p.separator))
         .child(small_icon_btn(
             "btn-multi",
-            "Multi-region (M or Shift+drag)",
+            "Multi-region",
+            "Add multiple capture regions (or Shift+drag)",
+            &["M"],
             &theme::ICON_MULTI,
             session.multi_region_mode || session.region_count() > 1,
             false,
@@ -1455,6 +1647,9 @@ fn floating_toolbar(
             row()
                 .key("btn-multi-layout")
                 .role("button")
+                .label("Multi-region layout")
+                .help("Cycle Spatial / Row / Column layout")
+                .help_keys(["Tab"])
                 .h(22.0)
                 .px(6.0)
                 .gap(4.0)
@@ -1478,6 +1673,8 @@ fn floating_toolbar(
         .child(small_icon_btn(
             "btn-undo",
             "Undo",
+            "Undo last annotation",
+            &["Ctrl", "Z"],
             &theme::ICON_UNDO,
             false,
             session.undo_stack.is_empty(),
@@ -1493,6 +1690,8 @@ fn floating_toolbar(
         .child(small_icon_btn(
             "btn-redo",
             "Redo",
+            "Redo annotation",
+            &["Ctrl", "Y"],
             &theme::ICON_REDO,
             false,
             session.redo_stack.is_empty(),
@@ -1507,7 +1706,9 @@ fn floating_toolbar(
         ))
         .child(small_icon_btn(
             "btn-clean-frame",
-            "Clean Frame (K)",
+            "Clean Frame",
+            "Wrap screenshot in padded card with shadow",
+            &["K"],
             &theme::ICON_FRAME,
             session.clean_frame,
             false,
@@ -1522,6 +1723,8 @@ fn floating_toolbar(
         .child(small_icon_btn(
             "btn-scroll",
             "Scrolling Capture",
+            "Capture long scrollable content inside region",
+            &[],
             &theme::ICON_SCROLL,
             false,
             false,
@@ -1535,7 +1738,9 @@ fn floating_toolbar(
         ))
         .child(small_icon_btn(
             "btn-rec-video",
-            "Record Video MP4 (Ctrl+R)",
+            "Record Video",
+            "Record selected region as MP4 video",
+            &["Ctrl", "R"],
             &theme::ICON_VIDEO,
             false,
             false,
@@ -1555,7 +1760,9 @@ fn floating_toolbar(
             row()
                 .key("btn-rec-gif")
                 .role("button")
-                .label("Record GIF (Ctrl+G)")
+                .label("Record GIF")
+                .help("Record selected region as animated GIF")
+                .help_keys(["Ctrl", "G"])
                 .h(22.0)
                 .px(6.0)
                 .center()
@@ -1586,11 +1793,22 @@ fn floating_toolbar(
         .gap(5.0)
         .center_y();
 
+    const COLOR_NAMES: [&str; 6] = [
+        "Garnet Red",
+        "Amber",
+        "Yellow",
+        "Verdigris Green",
+        "Stormlight Blue",
+        "Ink White",
+    ];
     for (i, swatch) in PALETTE_6.iter().copied().enumerate() {
         let active = session.active_color == swatch;
+        let name = COLOR_NAMES.get(i).copied().unwrap_or("Color");
         style_row = style_row.child(
             el().key(format!("color-{i}"))
                 .role("button")
+                .label(name)
+                .help(format!("Color: {name}"))
                 .size(16.0, 16.0)
                 .radius(3.0)
                 .fill(theme::rgba8_to_color(swatch))
@@ -1609,12 +1827,20 @@ fn floating_toolbar(
     }
 
     style_row = style_row.child(el().w(1.0).h(16.0).fill(p.separator));
+    const STROKE_TIPS: [&str; 3] = [
+        "Small stroke (or scroll wheel)",
+        "Medium stroke (or scroll wheel)",
+        "Large stroke (or scroll wheel)",
+    ];
     for (idx, (&preset, label)) in STROKE_PRESETS.iter().zip(["S", "M", "L"]).enumerate() {
         let active = (session.stroke_width - preset).abs() < 0.8;
+        let tip = STROKE_TIPS.get(idx).copied().unwrap_or("Stroke width");
         style_row = style_row.child(
             row()
                 .key(format!("stroke-{idx}"))
                 .role("button")
+                .label(format!("Stroke {label}"))
+                .help(tip)
                 .size(20.0, 20.0)
                 .center()
                 .radius(theme::RADIUS_CONTROL)
@@ -1643,6 +1869,8 @@ fn floating_toolbar(
             &theme::ICON_QR,
             "QR",
             "Q",
+            "Copy decoded QR code text",
+            &["Q"],
             false,
             p,
             |s, tx| {
@@ -1660,6 +1888,8 @@ fn floating_toolbar(
             &theme::ICON_COPY,
             "Copy",
             "Enter",
+            "Copy screenshot to clipboard",
+            &["Enter"],
             true,
             p,
             |s, tx| {
@@ -1675,6 +1905,8 @@ fn floating_toolbar(
             &theme::ICON_SAVE,
             "Save",
             "^S",
+            "Save screenshot to file",
+            &["Ctrl", "S"],
             false,
             p,
             |s, tx| {
@@ -1690,6 +1922,8 @@ fn floating_toolbar(
             &theme::ICON_PIN,
             "Pin",
             "^P",
+            "Pin as floating always-on-top window",
+            &["Ctrl", "P"],
             false,
             p,
             |s, tx| {
@@ -1707,6 +1941,8 @@ fn floating_toolbar(
             &theme::ICON_SYL,
             "Syl",
             "^I",
+            "Send screenshot to Syl AI",
+            &["Ctrl", "I"],
             false,
             p,
             |s, tx| {
@@ -1725,6 +1961,8 @@ fn floating_toolbar(
             &theme::ICON_OCR,
             "OCR",
             "^O",
+            "Extract text from screenshot via OCR",
+            &["Ctrl", "O"],
             false,
             p,
             |s, tx| {
@@ -1743,6 +1981,8 @@ fn floating_toolbar(
             &theme::ICON_UPLOAD,
             "Up",
             "^U",
+            "Upload screenshot and copy URL",
+            &["Ctrl", "U"],
             false,
             p,
             |s, tx| {
@@ -1760,6 +2000,8 @@ fn floating_toolbar(
             .key("btn-cancel")
             .role("button")
             .label("Cancel")
+            .help("Cancel capture")
+            .help_keys(["Esc"])
             .size(26.0, 26.0)
             .center()
             .radius(theme::RADIUS_CONTROL)
@@ -2344,5 +2586,65 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.redact_patches.len(), 1);
         assert!(rt.find("redact-patch-0").is_some());
+    }
+
+    #[test]
+    fn select_mode_shows_component_hover_and_selection_outlines_and_toolbar_buttons() {
+        let mut rt = make_runtime();
+        // Select a region.
+        rt.pointer_down(100.0, 80.0);
+        rt.pointer_move(760.0, 520.0);
+        rt.pointer_up(760.0, 520.0);
+        rt.frame(0.0);
+
+        // Draw an Arrow (`1`) from (220, 200) -> (380, 200).
+        rt.key(KeyEvent {
+            key: Key::Text("1".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(220.0, 200.0);
+        rt.pointer_move(380.0, 200.0);
+        rt.pointer_up(380.0, 200.0);
+        rt.frame(0.0);
+
+        // Switch to Select mode (`V`).
+        rt.key(KeyEvent {
+            key: Key::Text("v".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        // Hover directly over the arrow -> dashed hover outline + tag appear.
+        rt.pointer_move(300.0, 200.0);
+        rt.frame(0.0);
+        assert!(
+            rt.find("ann-hover-outline").is_some(),
+            "hovering component in Select mode must render hover outline"
+        );
+        assert!(rt.find("ann-hover-tag").is_some());
+
+        // Move off the arrow into empty crop area -> hover outline clears.
+        rt.pointer_move(520.0, 380.0);
+        rt.frame(0.0);
+        assert!(rt.find("ann-hover-outline").is_none());
+
+        // Click and drag the arrow -> solid selection outline + 4 corner anchors appear.
+        rt.pointer_down(300.0, 200.0);
+        rt.pointer_move(340.0, 230.0);
+        rt.frame(0.0);
+        assert!(rt.find("ann-selected-outline").is_some());
+        assert!(rt.find("ann-sel-corner-0").is_some());
+        assert!(rt.find("ann-selected-tag").is_some());
+        rt.pointer_up(340.0, 230.0);
+        rt.frame(0.0);
+        assert!(rt.find("ann-selected-outline").is_some());
+
+        // All tools + key actions present in the floating toolbar and zero live_only warnings.
+        assert!(rt.find("tool-Select").is_some());
+        assert!(rt.find("tool-Pen").is_some());
+        assert!(rt.find("tool-Highlight").is_some());
+        assert!(rt.find("btn-copy").is_some());
+        assert!(rt.live_only_warnings().is_empty());
     }
 }

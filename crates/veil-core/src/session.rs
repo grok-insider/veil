@@ -467,6 +467,21 @@ impl SelectionSession {
         }
     }
 
+    /// Top-most annotation under the cursor when in `Tool::Select` and `Selected`
+    /// (matches the exact priority of `on_drag_down` so hover outlines match what clicking grabs).
+    pub fn hovered_annotation(&self) -> Option<usize> {
+        if self.active_tool != Tool::Select || self.phase != SelectionPhase::Selected {
+            return None;
+        }
+        let pt = self.cursor?;
+        self.annotations
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, ann)| hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE))
+            .map(|(i, _)| i)
+    }
+
     /// Current hovered handle (only when in `Tool::Select` and `Selected`).
     pub fn hovered_handle(&self) -> Option<Handle> {
         if self.active_tool != Tool::Select || self.phase != SelectionPhase::Selected {
@@ -903,7 +918,12 @@ impl SelectionSession {
                         }
                         Annotation::Freehand { points, .. }
                         | Annotation::Highlighter { points, .. } => {
-                            if points.last().is_none_or(|last| last.dist(clamped) >= 2.0) {
+                            if self.shift_held {
+                                let snapped = constrain_angle_45(anchor, clamped);
+                                points.clear();
+                                points.push(anchor);
+                                points.push(snapped);
+                            } else if points.last().is_none_or(|last| last.dist(clamped) >= 1.5) {
                                 points.push(clamped);
                             }
                         }
