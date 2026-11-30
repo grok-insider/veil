@@ -70,11 +70,14 @@ impl ToastState {
     }
 
     pub fn clear(&mut self) {
-        self.frame = None;
+        let had_frame = self.frame.take().is_some();
         self.thumb = Pixels::new();
         self.expires_at = None;
         self.on_pin = None;
         self.on_hide = None;
+        if had_frame {
+            crate::startup::trim_heap();
+        }
     }
 }
 

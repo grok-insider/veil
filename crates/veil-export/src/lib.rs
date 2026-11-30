@@ -22,7 +22,8 @@ use veil_core::{
     RedactKind, RectF, Rgba8,
 };
 
-const FONT_SEMIBOLD: &[u8] = include_bytes!("../../veil/assets/fonts/IBMPlexSans-SemiBold.ttf");
+/// Embedded IBM Plex Sans SemiBold shared with `veil::theme` so the 198 KB font is linked once.
+pub const FONT_SEMIBOLD: &[u8] = include_bytes!("../../veil/assets/fonts/IBMPlexSans-SemiBold.ttf");
 static CACHED_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

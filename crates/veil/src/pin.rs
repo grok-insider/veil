@@ -129,10 +129,13 @@ impl PinState {
     }
 
     pub fn clear(&mut self) {
-        self.frame = None;
+        let had_frame = self.frame.take().is_some();
         self.pixels = Pixels::new();
         self.click_through = false;
         self.drag = None;
+        if had_frame {
+            crate::startup::trim_heap();
+        }
         self.last_sent_placement = None;
         self.on_place = None;
         self.on_copy = None;

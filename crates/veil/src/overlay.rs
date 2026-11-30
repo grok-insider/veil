@@ -10,18 +10,18 @@
 //! 4. 1 px Stormlight border, 8 resize handles, tabular mono `W x H` dimension badge,
 //!    pixel-perfect 11x11 magnifying loupe, and contextual two-row floating toolbar.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rune::tok::TextStyle;
 use rune::{
-    Color, Cursor, Cx, El, HelpLook, Icon, ImageFilter, Key, KeyEvent, LineCap, Path, Phase,
-    Pixels, Shape, Side, SurfaceFit, TextEdit, Tx, WheelEvent, canvas, col, el, icon, memo, row,
-    spacer, text, text_input,
+    Area, Color, Cursor, Cx, El, FillRule, HelpLook, Icon, ImageFilter, Key, KeyEvent, LineCap,
+    Path, Phase, Pixels, Shape, Side, SurfaceFit, TextEdit, Tx, WheelEvent, canvas, col, el, icon,
+    memo, row, spacer, text, text_input,
 };
 use veil_core::geometry::{
-    Handle, Pt, RectF, annotation_bounds, arrow_geometry, compute_veil_quads, freehand_outline,
-    highlighter_outline, place_dimension_badge, place_loupe, place_toolbar,
-    scale_annotation_to_physical,
+    AnnotationHandle, Handle, Pt, RectF, annotation_bounds, annotation_handles, arrow_geometry,
+    compute_veil_quads, freehand_outline, highlighter_outline, place_dimension_badge, place_loupe,
+    place_toolbar, scale_annotation_to_physical,
 };
 use veil_core::pixel::build_loupe_raw_11x11_into;
 use veil_core::{
@@ -56,17 +56,85 @@ const BADGE_W: f32 = 112.0;
 const BADGE_H: f32 = 24.0;
 const HANDLE_SIZE: f32 = 7.0;
 
+/// Pre-triangulated GPU [`rune::Area`] cache for committed `Freehand` / `Highlighter` strokes.
+/// Eliminates per-frame `freehand_outline` + Bézier tessellation + `triangulate_compound` on
+/// already-committed strokes so drawing/moving stays O(1) even with dozens of strokes on canvas.
+#[derive(Default)]
+struct StrokeAreaCache {
+    key: (u64, u32, u32),
+    entries: Vec<(usize, Area, Color)>,
+}
+
+impl StrokeAreaCache {
+    fn clear(&mut self) {
+        self.key = (u64::MAX, 0, 0);
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    fn ensure(&mut self, session: &SelectionSession, crop: RectF) {
+        let key = (session.annotations_rev, crop.x.to_bits(), crop.y.to_bits());
+        if self.key == key {
+            return;
+        }
+        self.entries.clear();
+        let local = |p: Pt| [p.x - crop.x, p.y - crop.y];
+        for (idx, ann) in session.annotations.iter().enumerate() {
+            match ann {
+                Annotation::Freehand {
+                    points,
+                    color,
+                    width,
+                } => {
+                    let outline = freehand_outline(points, *width, true);
+                    if outline.len() >= 3 {
+                        let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
+                        let path = Path::new().polygon(mapped);
+                        let area = Area::new(&path, FillRule::NonZero);
+                        self.entries.push((idx, area, theme::rgba8_to_color(*color)));
+                    }
+                }
+                Annotation::Highlighter {
+                    points,
+                    color,
+                    width,
+                } => {
+                    let outline = highlighter_outline(points, *width, true);
+                    if outline.len() >= 3 {
+                        let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
+                        let path = Path::new().polygon(mapped);
+                        let area = Area::new(&path, FillRule::NonZero);
+                        let base = theme::rgba8_to_color(*color);
+                        let c = Color {
+                            r: base.r,
+                            g: base.g,
+                            b: base.b,
+                            a: 0.34,
+                        };
+                        self.entries.push((idx, area, c));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.key = key;
+    }
+}
+
 pub type ActionCallback = Arc<dyn Fn(SessionAction) + Send + Sync>;
 pub type FocusCallback = Arc<dyn Fn() + Send + Sync>;
 pub type SelectionChangeCallback = Arc<dyn Fn(bool) + Send + Sync>;
 /// Optional multi-monitor key router: returns `true` if another monitor owns focus/selection
 /// and handled the key event instead of this overlay.
 pub type KeyRedirectCallback = Arc<dyn Fn(&KeyEvent) -> bool + Send + Sync>;
+/// Optional background QR scanner hook so `Phase::Up` never stalls the UI thread.
+pub type QrScanCallback = Arc<dyn Fn(Arc<CaptureFrame>, PhysicalRect) + Send + Sync>;
 
 pub struct OverlayState {
     pub session: Option<SelectionSession>,
     pub screen_pixels: Pixels,
     pub redact_patches: Vec<RedactPatch>,
+    stroke_cache: Mutex<StrokeAreaCache>,
     pub loupe_pixels: Pixels,
     loupe_spare: Vec<u8>,
     last_loupe_px: Option<(u32, u32)>,
@@ -84,6 +152,7 @@ pub struct OverlayState {
     pub on_focus: Option<FocusCallback>,
     pub on_selection_change: Option<SelectionChangeCallback>,
     pub on_key_redirect: Option<KeyRedirectCallback>,
+    pub on_qr_scan: Option<QrScanCallback>,
     /// Last action emitted (observed by headless `Runtime` tests).
     pub last_action: Option<SessionAction>,
 }
@@ -94,6 +163,7 @@ impl Default for OverlayState {
             session: None,
             screen_pixels: Pixels::new(),
             redact_patches: Vec::new(),
+            stroke_cache: Mutex::new(StrokeAreaCache::default()),
             loupe_pixels: Pixels::new(),
             loupe_spare: Vec::new(),
             last_loupe_px: None,
@@ -111,6 +181,7 @@ impl Default for OverlayState {
             on_focus: None,
             on_selection_change: None,
             on_key_redirect: None,
+            on_qr_scan: None,
             last_action: None,
         }
     }
@@ -155,6 +226,9 @@ impl OverlayState {
         session.set_windows(windows);
         self.session = Some(session);
         self.redact_patches.clear();
+        if let Ok(mut cache) = self.stroke_cache.lock() {
+            cache.clear();
+        }
         self.last_loupe_px = None;
         self.rendered_redact_rev = 0;
         self.rendered_redact_exclude = None;
@@ -164,8 +238,12 @@ impl OverlayState {
     }
 
     pub fn clear(&mut self) {
-        self.session = None;
+        let had_session = self.session.take().is_some();
         self.redact_patches.clear();
+        self.redact_patches.shrink_to_fit();
+        if let Ok(mut cache) = self.stroke_cache.lock() {
+            cache.clear();
+        }
         self.last_loupe_px = None;
         self.rendered_redact_rev = 0;
         self.rendered_redact_exclude = None;
@@ -175,20 +253,33 @@ impl OverlayState {
         self.on_focus = None;
         self.on_selection_change = None;
         self.on_key_redirect = None;
+        self.on_qr_scan = None;
         self.screen_pixels = Pixels::new();
         self.loupe_pixels = Pixels::new();
         self.loupe_spare.clear();
         self.loupe_spare.shrink_to_fit();
+        if had_session {
+            crate::startup::trim_heap();
+        }
     }
 
-    /// Scan the active crop for a QR code (`< 3 ms`) so a quick-copy `QR` pill appears when present.
+    /// Scan the active crop for a QR code so a quick-copy `QR` pill appears when present.
+    /// Uses the background `on_qr_scan` worker when wired (daemon) so `Phase::Up` never stalls
+    /// the UI thread, falling back to synchronous scanning in headless tests.
     pub fn scan_qr_in_crop(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };
-        session.detected_qr = session
-            .physical_crop()
-            .and_then(|phys| veil_export::detect_qr_in_crop(&session.frame, phys));
+        let Some(phys) = session.physical_crop() else {
+            session.detected_qr = None;
+            return;
+        };
+        if let Some(cb) = &self.on_qr_scan {
+            session.detected_qr = None;
+            cb(session.frame.clone(), phys);
+        } else {
+            session.detected_qr = veil_export::detect_qr_in_crop(&session.frame, phys);
+        }
     }
 
     pub fn refresh_loupe(&mut self) {
@@ -228,6 +319,7 @@ impl OverlayState {
         };
         let exclude = match session.phase {
             SelectionPhase::MovingAnnotation { index, .. }
+            | SelectionPhase::ResizingAnnotation { index, .. }
                 if matches!(
                     session.annotations.get(index),
                     Some(Annotation::Redact { .. } | Annotation::SmartErase { .. })
@@ -450,6 +542,7 @@ fn cursor_for(state: &OverlayState) -> Cursor {
     match session.phase {
         SelectionPhase::Adjusting { handle, .. } => handle_cursor(handle),
         SelectionPhase::MovingAnnotation { .. } => Cursor::Grabbing,
+        SelectionPhase::ResizingAnnotation { handle, .. } => annotation_handle_cursor(handle, true),
         SelectionPhase::Drawing { .. } | SelectionPhase::Erasing { .. } => Cursor::Crosshair,
         SelectionPhase::Selected => {
             if session.active_tool == Tool::Text {
@@ -462,6 +555,12 @@ fn cursor_for(state: &OverlayState) -> Cursor {
                 }
             } else if session.active_tool != Tool::Select {
                 Cursor::Crosshair
+            } else if let Some((_, h)) = session.hovered_annotation_handle() {
+                annotation_handle_cursor(h, false)
+            } else if let Some(h) = session.hovered_handle()
+                && h != Handle::Move
+            {
+                handle_cursor(h)
             } else if session.hovered_annotation().is_some() {
                 Cursor::Grab
             } else {
@@ -472,6 +571,19 @@ fn cursor_for(state: &OverlayState) -> Cursor {
             }
         }
         SelectionPhase::Idle | SelectionPhase::DraggingNew { .. } => Cursor::Crosshair,
+    }
+}
+
+fn annotation_handle_cursor(handle: AnnotationHandle, active: bool) -> Cursor {
+    match handle {
+        AnnotationHandle::ArrowStart | AnnotationHandle::ArrowEnd => {
+            if active {
+                Cursor::Grabbing
+            } else {
+                Cursor::Grab
+            }
+        }
+        AnnotationHandle::Box(h) => handle_cursor(h),
     }
 }
 
@@ -493,11 +605,35 @@ fn floating_shadow(mut elem: El, p: Palette) -> El {
     elem
 }
 
-fn build_vector_shape(session: &SelectionSession, crop: RectF) -> Shape {
+fn build_vector_shape(
+    session: &SelectionSession,
+    crop: RectF,
+    stroke_cache: &Mutex<StrokeAreaCache>,
+) -> Shape {
     let mut shape = Shape::new();
-    for ann in &session.annotations {
+    let mut guard = stroke_cache.lock().ok();
+    if let Some(cache) = guard.as_deref_mut() {
+        cache.ensure(session, crop);
+    }
+    let mut cache_cursor = 0usize;
+    for (idx, ann) in session.annotations.iter().enumerate() {
+        if matches!(ann, Annotation::Freehand { .. } | Annotation::Highlighter { .. })
+            && let Some(cache) = guard.as_deref()
+        {
+            while cache_cursor < cache.entries.len() && cache.entries[cache_cursor].0 < idx {
+                cache_cursor += 1;
+            }
+            if let Some((cidx, area, color)) = cache.entries.get(cache_cursor)
+                && *cidx == idx
+            {
+                shape = shape.fill_area(area, *color);
+                cache_cursor += 1;
+                continue;
+            }
+        }
         shape = push_annotation_shape(shape, ann, crop, true);
     }
+    drop(guard);
     if let Some(draft) = &session.draft {
         shape = push_annotation_shape(shape, draft, crop, false);
     }
@@ -677,6 +813,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                         | SelectionPhase::Adjusting { .. }
                         | SelectionPhase::Drawing { .. }
                         | SelectionPhase::MovingAnnotation { .. }
+                        | SelectionPhase::ResizingAnnotation { .. }
                         | SelectionPhase::Erasing { .. }
                 )
             {
@@ -687,6 +824,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 let prev_cursor = cursor_for(s);
                 let prev_hover = s.session.as_ref().map(|sess| {
                     (
+                        sess.hovered_annotation_handle(),
                         sess.hovered_annotation(),
                         sess.hovered_erasable(),
                         sess.hovered_handle(),
@@ -697,6 +835,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 }
                 let next_hover = s.session.as_ref().map(|sess| {
                     (
+                        sess.hovered_annotation_handle(),
                         sess.hovered_annotation(),
                         sess.hovered_erasable(),
                         sess.hovered_handle(),
@@ -787,10 +926,15 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         })
         .on_double_press(|s: &mut OverlayState| {
             s.notify_focus();
-            if let Some(session) = &mut s.session
-                && session.crop.is_none()
-            {
-                session.select_fullscreen();
+            if let Some(session) = &mut s.session {
+                if session.crop.is_none() {
+                    session.select_fullscreen();
+                } else if let Some(pt) = session.cursor
+                    && let Some(existing) = session.try_begin_edit_text_at(pt)
+                {
+                    s.text_edit = TextEdit::new(existing);
+                    s.text_edit.focused = true;
+                }
             }
             s.notify_selection_state();
         })
@@ -829,13 +973,14 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         let union = session.union_crop().unwrap_or(crop);
         root = add_spotlight_layer(root, union, session);
         root = add_veil_cutout_multi(root, &all_crops, vw, vh, veil);
-        root = add_annotation_layer(root, union, session, &state.text_edit, p);
+        root = add_annotation_layer(root, union, session, &state.stroke_cache, &state.text_edit, p);
         root = add_crop_chrome(root, crop, union, &all_crops, session, p);
         if matches!(
             session.phase,
             SelectionPhase::Selected
                 | SelectionPhase::Drawing { .. }
                 | SelectionPhase::MovingAnnotation { .. }
+                | SelectionPhase::ResizingAnnotation { .. }
                 | SelectionPhase::Erasing { .. }
         ) {
             let extra_w = (if state.ocr_enabled { 66.0 } else { 0.0 })
@@ -982,10 +1127,11 @@ fn add_annotation_layer(
     mut root: El,
     crop: RectF,
     session: &SelectionSession,
+    stroke_cache: &Mutex<StrokeAreaCache>,
     text_edit: &TextEdit,
     p: Palette,
 ) -> El {
-    let shape = build_vector_shape(session, crop);
+    let shape = build_vector_shape(session, crop, stroke_cache);
     if !shape.is_empty() {
         root = root.child(
             canvas(shape)
@@ -1019,9 +1165,14 @@ fn add_annotation_layer(
         );
     }
 
-    // Live lightweight dashed preview while moving a Redact or SmartErase annotation so
-    // dragging runs at full refresh rate and re-bakes its local patch once on release.
-    if let SelectionPhase::MovingAnnotation { index, .. } = session.phase
+    // Live lightweight dashed preview while moving or resizing a Redact / SmartErase annotation
+    // so dragging runs at full refresh rate and re-bakes its local patch once on release.
+    let active_px_idx = match session.phase {
+        SelectionPhase::MovingAnnotation { index, .. }
+        | SelectionPhase::ResizingAnnotation { index, .. } => Some(index),
+        _ => None,
+    };
+    if let Some(index) = active_px_idx
         && let Some(Annotation::Redact { rect, .. } | Annotation::SmartErase { rect }) =
             session.annotations.get(index)
         && !rect.is_empty()
@@ -1041,8 +1192,18 @@ fn add_annotation_layer(
         );
     }
 
-    // Step numbers & Text annotations pinned over the vector canvas.
+    // Step numbers & Text annotations pinned inside a crop-clipped container so elements
+    // dragged past the crop edge clip visually 1:1 with the exported PNG.
+    let mut overlay_texts = el()
+        .key("annotations-text-layer")
+        .pin(Some(crop.x), Some(crop.y), None, None)
+        .size(crop.w.max(1.0), crop.h.max(1.0))
+        .clip_rounded(0.0);
+    let mut has_overlay_texts = false;
     for (idx, ann) in session.annotations.iter().enumerate() {
+        if session.editing_text_index == Some(idx) {
+            continue;
+        }
         match ann {
             Annotation::Step {
                 pos,
@@ -1050,11 +1211,17 @@ fn add_annotation_layer(
                 color,
                 radius,
             } => {
+                has_overlay_texts = true;
                 let d = *radius * 2.0;
                 let style = TextStyle::new((*radius * 1.05).clamp(11.0, 24.0), 600.0).lh(d);
                 let badge = row()
                     .key(format!("step-num-{idx}"))
-                    .pin(Some(pos.x - *radius), Some(pos.y - *radius), None, None)
+                    .pin(
+                        Some(pos.x - crop.x - *radius),
+                        Some(pos.y - crop.y - *radius),
+                        None,
+                        None,
+                    )
                     .size(d, d)
                     .center()
                     .child(
@@ -1062,7 +1229,7 @@ fn add_annotation_layer(
                             .font(style)
                             .color(theme::contrasting_ink(*color)),
                     );
-                root = root.child(badge);
+                overlay_texts = overlay_texts.child(badge);
             }
             Annotation::Text {
                 pos,
@@ -1071,12 +1238,13 @@ fn add_annotation_layer(
                 size,
                 bg,
             } => {
+                has_overlay_texts = true;
                 let style = TextStyle::new(*size, 600.0).lh((*size * 1.25).round());
                 let mut label = el()
                     .key(format!("ann-text-{idx}"))
                     .pin(
-                        Some(pos.x - if *bg { 8.0 } else { 0.0 }),
-                        Some(pos.y - if *bg { 5.0 } else { 0.0 }),
+                        Some(pos.x - crop.x - if *bg { 8.0 } else { 0.0 }),
+                        Some(pos.y - crop.y - if *bg { 5.0 } else { 0.0 }),
                         None,
                         None,
                     )
@@ -1096,18 +1264,33 @@ fn add_annotation_layer(
                         a: 0.82,
                     });
                 }
-                root = root.child(label);
+                overlay_texts = overlay_texts.child(label);
             }
             _ => {}
         }
     }
+    if has_overlay_texts {
+        root = root.child(overlay_texts);
+    }
 
-    // Unified Select-mode hover / selection / drag preview outlines for all component types.
+    // Unified Select-mode hover / selection / resize / drag preview outlines for all component types.
     root = add_component_outlines(root, session, p);
 
-    // Inline TextEdit directly on the canvas (zero modal dialogs).
+    // Inline TextEdit directly on the canvas (new placement or double-click in-place edit).
     if let Some(pos) = session.editing_text_pos {
-        let size = (session.stroke_width * 3.8 + 6.0).clamp(14.0, 40.0);
+        let (size, edit_color) = session
+            .editing_text_index
+            .and_then(|idx| session.annotations.get(idx))
+            .and_then(|ann| match ann {
+                Annotation::Text { size, color, .. } => Some((*size, *color)),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                (
+                    (session.stroke_width * 3.8 + 6.0).clamp(14.0, 40.0),
+                    session.active_color,
+                )
+            });
         let style = TextStyle::new(size, 600.0).lh((size * 1.25).round());
         root = root.child(
             el().key("inline-text-box")
@@ -1127,7 +1310,7 @@ fn add_annotation_layer(
                     text_input(text_edit, style)
                         .key("inline-text-input")
                         .label("Annotation text")
-                        .color(theme::rgba8_to_color(session.active_color))
+                        .color(theme::rgba8_to_color(edit_color))
                         .on_edit(|s: &mut OverlayState| &mut s.text_edit)
                         .on_submit(|s: &mut OverlayState, tx| {
                             tx.instant();
@@ -1148,6 +1331,11 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
         SelectionPhase::MovingAnnotation { index, .. } => Some(index),
         _ => None,
     };
+    let resizing = match session.phase {
+        SelectionPhase::ResizingAnnotation { index, handle, .. } => Some((index, handle)),
+        _ => None,
+    };
+    let hover_handle = session.hovered_annotation_handle();
     let hover_idx = if session.active_tool == Tool::Select
         && session.phase == SelectionPhase::Selected
     {
@@ -1155,10 +1343,12 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
     } else {
         None
     };
-    let active_idx = moving_idx.or(session.selected_annotation);
+    let active_idx = moving_idx
+        .or_else(|| resizing.map(|(i, _)| i))
+        .or(session.selected_annotation);
 
     let place_tag = |b: RectF| -> (f32, f32) {
-        let tx = b.x.clamp(8.0, (vw - 120.0).max(8.0));
+        let tx = b.x.clamp(8.0, (vw - 130.0).max(8.0));
         let ty = if b.y >= 26.0 {
             b.y - 22.0
         } else {
@@ -1167,20 +1357,29 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
         (tx, ty)
     };
 
-    // 1. Selected / actively moving component: solid Stormlight frame + 4 corner anchor squares.
+    // 1. Selected / actively moving / resizing component: solid Stormlight frame + interactive handles.
     if let Some(idx) = active_idx
+        && session.editing_text_index != Some(idx)
         && let Some(ann) = session.annotations.get(idx)
     {
+        let is_arrow = matches!(ann, Annotation::Arrow { .. });
         let raw = annotation_bounds(ann);
-        let pad = 4.0;
+        let pad = if is_arrow { 4.0 } else { 0.0 };
         let b = RectF::new(raw.x - pad, raw.y - pad, raw.w + pad * 2.0, raw.h + pad * 2.0);
         let is_moving = moving_idx == Some(idx);
+        let is_resizing = resizing.is_some_and(|(i, _)| i == idx);
         let mut frame = el()
             .key("ann-selected-outline")
             .pin(Some(b.x), Some(b.y), None, None)
             .size(b.w.max(1.0), b.h.max(1.0))
-            .radius(2.0)
-            .border(1.5, p.stormlight);
+            .radius(2.0);
+        if is_arrow {
+            frame = frame
+                .border(1.0, p.stormlight.alpha(0.55))
+                .border_dash(4.0, 3.0);
+        } else {
+            frame = frame.border(1.5, p.stormlight);
+        }
         if is_moving {
             frame = frame.fill(Color {
                 r: p.stormlight.r,
@@ -1191,31 +1390,43 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
         }
         root = root.child(frame);
 
-        let anchor = 5.0;
-        let half = anchor * 0.5;
-        let corners = [
-            (b.x, b.y),
-            (b.right(), b.y),
-            (b.right(), b.bottom()),
-            (b.x, b.bottom()),
-        ];
-        for (ci, (cx_pt, cy_pt)) in corners.into_iter().enumerate() {
+        let handles = annotation_handles(ann);
+        let active_h = resizing
+            .filter(|(i, _)| *i == idx)
+            .map(|(_, h)| h)
+            .or_else(|| hover_handle.filter(|(i, _)| *i == idx).map(|(_, h)| h));
+        for (hi, (h, pos)) in handles.into_iter().enumerate() {
+            let is_endpoint = matches!(
+                h,
+                AnnotationHandle::ArrowStart | AnnotationHandle::ArrowEnd
+            );
+            let sz = if is_endpoint { 8.0 } else { 6.5 };
+            let half = sz * 0.5;
+            let lit = active_h == Some(h);
             root = root.child(
-                el().key(format!("ann-sel-corner-{ci}"))
-                    .pin(Some(cx_pt - half), Some(cy_pt - half), None, None)
-                    .size(anchor, anchor)
-                    .radius(1.0)
-                    .fill(p.surface)
-                    .border(1.0, p.stormlight),
+                el().key(format!("ann-sel-corner-{hi}"))
+                    .pin(Some(pos.x - half), Some(pos.y - half), None, None)
+                    .size(sz, sz)
+                    .radius(if is_endpoint { sz * 0.5 } else { 1.5 })
+                    .fill(if lit { p.stormlight } else { p.surface })
+                    .border(1.2, p.stormlight),
             );
         }
 
-        if is_moving || hover_idx == Some(idx) {
+        if is_moving || is_resizing || hover_idx == Some(idx) {
             let (tx, ty) = place_tag(b);
             let tag_text = if is_moving {
                 format!("Moving {}", ann.kind_label())
+            } else if is_resizing {
+                if is_arrow {
+                    "Aiming Arrow".to_string()
+                } else {
+                    format!("Resizing {}", ann.kind_label())
+                }
+            } else if matches!(ann, Annotation::Text { .. }) {
+                "Text · Drag / Dbl-click".to_string()
             } else {
-                format!("{} · Move", ann.kind_label())
+                format!("{} · Move / Resize", ann.kind_label())
             };
             root = root.child(floating_shadow(
                 row()
@@ -1655,6 +1866,7 @@ fn tool_button(tool: Tool, active: bool, p: Palette) -> El {
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut OverlayState, tx| {
             tx.instant();
+            s.commit_inline_text();
             if let Some(session) = &mut s.session {
                 session.select_tool(tool);
             }
@@ -2312,21 +2524,29 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
     session.alt_held = ev.mods.alt;
     tx.instant();
 
-    // While inline text input is active, only Esc and Enter intercept; typing goes to TextEdit.
+    // While inline text input is active: Esc cancels cleanly, Enter commits, and export commands
+    // (`Ctrl+C/S/P/O/U/I`) commit the typed text before executing so nothing is ever lost.
     if session.editing_text_pos.is_some() {
-        return match &ev.key {
+        match &ev.key {
             Key::Escape => {
                 session.editing_text_pos = None;
+                session.editing_text_index = None;
                 state.text_edit = TextEdit::new("");
-                true
+                return true;
             }
             Key::Enter if !ev.mods.shift => {
                 state.commit_inline_text();
-                true
+                return true;
             }
-            _ => false,
-        };
+            Key::Command('c' | 's' | 'p' | 'o' | 'u' | 'i') => {
+                state.commit_inline_text();
+            }
+            _ => return false,
+        }
     }
+    let Some(session) = &mut state.session else {
+        return false;
+    };
 
     let step = if ev.mods.shift { 10.0 } else { 1.0 };
     match &ev.key {
@@ -2389,6 +2609,13 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
             state.sync_redacts();
             changed
         }
+        Key::Command('d') => {
+            let duplicated = session.duplicate_selected_annotation();
+            if duplicated {
+                state.sync_redacts();
+            }
+            duplicated
+        }
         Key::Command('r') => {
             let action = session.confirm_record(RecordKind::Video);
             state.emit(action);
@@ -2400,7 +2627,10 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
             true
         }
         Key::Tab => {
-            if session.active_tool == Tool::Redact {
+            if session.toggle_selected_style() {
+                state.sync_redacts();
+                true
+            } else if session.active_tool == Tool::Redact {
                 session.toggle_redact_mode();
                 true
             } else if session.active_tool == Tool::Rect {
@@ -2421,10 +2651,26 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
             state.sync_redacts();
             removed
         }
-        Key::Left => session.nudge(-step, 0.0),
-        Key::Right => session.nudge(step, 0.0),
-        Key::Up => session.nudge(0.0, -step),
-        Key::Down => session.nudge(0.0, step),
+        Key::Left => {
+            let moved = session.nudge(-step, 0.0);
+            state.sync_redacts();
+            moved
+        }
+        Key::Right => {
+            let moved = session.nudge(step, 0.0);
+            state.sync_redacts();
+            moved
+        }
+        Key::Up => {
+            let moved = session.nudge(0.0, -step);
+            state.sync_redacts();
+            moved
+        }
+        Key::Down => {
+            let moved = session.nudge(0.0, step);
+            state.sync_redacts();
+            moved
+        }
         Key::Text(ch) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match ch.as_str() {
             " " => {
                 session.toggle_window_snap();
@@ -2939,5 +3185,205 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 4);
         assert!(rt.live_only_warnings().is_empty());
+    }
+
+    #[test]
+    fn select_mode_resizes_annotations_reedits_text_duplicates_and_nudges() {
+        let mut rt = make_runtime();
+        // Select a region.
+        rt.pointer_down(80.0, 60.0);
+        rt.pointer_move(820.0, 540.0);
+        rt.pointer_up(820.0, 540.0);
+        rt.frame(0.0);
+
+        // 1. Draw a Rect (200, 160) -> (320, 240).
+        rt.key(KeyEvent {
+            key: Key::Text("2".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(200.0, 160.0);
+        rt.pointer_move(320.0, 240.0);
+        rt.pointer_up(320.0, 240.0);
+        rt.frame(0.0);
+
+        // 2. Switch to Select (`V`), click the Rect border to select it.
+        rt.key(KeyEvent {
+            key: Key::Text("v".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(200.0, 200.0);
+        rt.pointer_up(200.0, 200.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().selected_annotation, Some(0));
+
+        // Drag bottom-right handle (320, 240) -> (420, 300) to resize the existing Rect!
+        rt.pointer_down(320.0, 240.0);
+        rt.pointer_move(420.0, 300.0);
+        rt.pointer_up(420.0, 300.0);
+        rt.frame(0.0);
+        match &rt.state.session.as_ref().unwrap().annotations[0] {
+            Annotation::Rect { rect, .. } => {
+                assert!((rect.w - 220.0).abs() < 1.5 && (rect.h - 140.0).abs() < 1.5, "{rect:?}");
+            }
+            other => panic!("expected resized Rect, got {other:?}"),
+        }
+
+        // Tab toggles filled on the selected Rect.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.session.as_ref().unwrap().annotations[0],
+            Annotation::Rect { filled: true, .. }
+        ));
+
+        // Arrow key nudges the selected Rect (not the crop!).
+        let crop_before = rt.state.session.as_ref().unwrap().crop;
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().crop, crop_before);
+        match &rt.state.session.as_ref().unwrap().annotations[0] {
+            Annotation::Rect { rect, .. } => assert!((rect.x - 210.0).abs() < 1.0),
+            _ => unreachable!(),
+        }
+
+        // Ctrl+D duplicates the selected Rect.
+        rt.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+
+        // 3. Place Text ("Before"), commit by switching tool (must NOT lose text!), then re-edit in-place.
+        rt.key(KeyEvent {
+            key: Key::Text("6".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(500.0, 200.0);
+        rt.pointer_up(500.0, 200.0);
+        rt.frame(0.0);
+        rt.state.text_edit = TextEdit::new("Before");
+        // Clicking Select tool button commits inline text before switching.
+        rt.state.commit_inline_text();
+        rt.state.session.as_mut().unwrap().select_tool(Tool::Select);
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+
+        // Re-edit existing Text via `try_begin_edit_text_at` (invoked by double-click).
+        let existing = rt
+            .state
+            .session
+            .as_mut()
+            .unwrap()
+            .try_begin_edit_text_at(Pt::new(515.0, 210.0))
+            .expect("double-click hit on existing text");
+        assert_eq!(existing, "Before");
+        rt.state.text_edit = TextEdit::new("After");
+        rt.state.commit_inline_text();
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+        assert!(matches!(
+            &rt.state.session.as_ref().unwrap().annotations[2],
+            Annotation::Text { text, .. } if text == "After"
+        ));
+
+        // 4. Esc during active Drawing reverts cleanly without adding a stale annotation.
+        rt.key(KeyEvent {
+            key: Key::Text("1".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(200.0, 350.0);
+        rt.pointer_move(360.0, 350.0);
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().phase, SelectionPhase::Selected);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+        assert!(rt.live_only_warnings().is_empty());
+    }
+
+    #[test]
+    fn bench_stroke_area_cache_accelerates_vector_rebuild() {
+        let mut rt = make_runtime();
+        let session = rt.state.session.as_mut().unwrap();
+        let crop = RectF::new(40.0, 40.0, 1100.0, 620.0);
+        session.crop = Some(crop);
+        session.phase = SelectionPhase::Selected;
+
+        // Populate 20 rich 80-point Freehand & Highlighter strokes.
+        for s in 0..20usize {
+            let y0 = 70.0 + (s as f32) * 26.0;
+            let pts: Vec<Pt> = (0..80)
+                .map(|i| {
+                    let x = 80.0 + (i as f32) * 11.0;
+                    let y = y0 + ((i as f32) * 0.25 + s as f32).sin() * 9.0;
+                    Pt::new(x, y)
+                })
+                .collect();
+            if s % 2 == 0 {
+                session.push_annotation(Annotation::Freehand {
+                    points: pts,
+                    color: PALETTE_6[s % PALETTE_6.len()],
+                    width: 3.5,
+                });
+            } else {
+                session.push_annotation(Annotation::Highlighter {
+                    points: pts,
+                    color: PALETTE_6[2],
+                    width: 16.0,
+                });
+            }
+        }
+        let session = rt.state.session.as_ref().unwrap();
+        let cache = Mutex::new(StrokeAreaCache::default());
+        // Warm cache once (1st frame).
+        let _ = build_vector_shape(session, crop, &cache);
+
+        const FRAMES: usize = 60;
+        let t_uncached = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            let mut sh = Shape::new();
+            for ann in &session.annotations {
+                sh = push_annotation_shape(sh, ann, crop, true);
+            }
+            std::hint::black_box(sh);
+        }
+        let uncached_us = t_uncached.elapsed().as_micros();
+
+        let t_cached = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            let sh = build_vector_shape(session, crop, &cache);
+            std::hint::black_box(sh);
+        }
+        let cached_us = t_cached.elapsed().as_micros();
+
+        eprintln!(
+            "bench_stroke_area_cache ({FRAMES} frames, 20x80pt strokes): uncached={:.2} ms ({:.3} ms/f) vs cached={:.2} ms ({:.3} ms/f), speedup={:.1}x",
+            uncached_us as f64 / 1000.0,
+            uncached_us as f64 / 1000.0 / FRAMES as f64,
+            cached_us as f64 / 1000.0,
+            cached_us as f64 / 1000.0 / FRAMES as f64,
+            uncached_us as f64 / (cached_us.max(1) as f64),
+        );
+        assert!(
+            cached_us * 5 < uncached_us,
+            "expected StrokeAreaCache to be >5x faster: uncached={uncached_us}us cached={cached_us}us"
+        );
     }
 }

@@ -1058,10 +1058,13 @@ pub fn annotation_bounds(ann: &Annotation) -> RectF {
             ..
         } => {
             let lines = text.lines().count().max(1) as f32;
-            let max_cols = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+            let max_w = text
+                .lines()
+                .map(|l| estimate_text_line_width(l, *size))
+                .fold(0.0f32, f32::max);
             let pad_x = if *bg { 8.0 } else { 2.0 };
             let pad_y = if *bg { 5.0 } else { 2.0 };
-            let w = (max_cols * (*size * 0.60)).max(36.0) + pad_x * 2.0;
+            let w = max_w.max(24.0) + pad_x * 2.0;
             let h = lines * (*size * 1.25).round() + pad_y * 2.0;
             RectF::new(pos.x - pad_x, pos.y - pad_y, w, h)
         }
@@ -1069,6 +1072,347 @@ pub fn annotation_bounds(ann: &Annotation) -> RectF {
             RectF::new(pos.x - *radius, pos.y - *radius, *radius * 2.0, *radius * 2.0)
         }
     }
+}
+
+/// Proportional glyph width estimate tuned to IBM Plex Sans SemiBold so `Text` hit-testing
+/// and selection boxes match rendered text tightly without depending on a font rasterizer.
+fn estimate_text_line_width(line: &str, size: f32) -> f32 {
+    let ems: f32 = line
+        .chars()
+        .map(|c| match c {
+            ' ' | '\t' => 0.28,
+            'i' | 'l' | 'j' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.30,
+            'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-' | '"' => 0.39,
+            'W' | 'M' => 0.90,
+            'm' | 'w' => 0.83,
+            'A'..='Z' => 0.68,
+            '0'..='9' => 0.60,
+            'a'..='z' => 0.56,
+            _ => 0.66,
+        })
+        .sum();
+    ems * size
+}
+
+/// Interactive resize / endpoint handle on a selected annotation in `Select` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnotationHandle {
+    /// Box resize handle (8-way for Rect/Redact/Spotlight/SmartErase; 4 corners for Text/Freehand/Highlighter/Step).
+    Box(Handle),
+    /// Tail endpoint (`from`) of an `Annotation::Arrow`.
+    ArrowStart,
+    /// Tip endpoint (`to`) of an `Annotation::Arrow`.
+    ArrowEnd,
+}
+
+/// Corner-only handles used for proportional scaling (`Text`, `Freehand`, `Highlighter`, `Step`).
+pub const CORNER_HANDLES: [Handle; 4] = [
+    Handle::NorthWest,
+    Handle::NorthEast,
+    Handle::SouthEast,
+    Handle::SouthWest,
+];
+
+/// Return the interactive handles and their logical coordinates for `ann`.
+pub fn annotation_handles(ann: &Annotation) -> Vec<(AnnotationHandle, Pt)> {
+    match ann {
+        Annotation::Arrow { from, to, .. } => vec![
+            (AnnotationHandle::ArrowStart, *from),
+            (AnnotationHandle::ArrowEnd, *to),
+        ],
+        Annotation::Rect { rect, .. }
+        | Annotation::Redact { rect, .. }
+        | Annotation::Spotlight { rect }
+        | Annotation::SmartErase { rect } => Handle::PERIMETER
+            .iter()
+            .map(|&h| (AnnotationHandle::Box(h), h.center(*rect)))
+            .collect(),
+        Annotation::Text { .. }
+        | Annotation::Freehand { .. }
+        | Annotation::Highlighter { .. }
+        | Annotation::Step { .. } => {
+            let b = annotation_bounds(ann);
+            CORNER_HANDLES
+                .iter()
+                .map(|&h| (AnnotationHandle::Box(h), h.center(b)))
+                .collect()
+        }
+    }
+}
+
+/// Hit-test interactive handles on a selected annotation within `radius` logical points.
+pub fn hit_test_annotation_handle(
+    ann: &Annotation,
+    pt: Pt,
+    radius: f32,
+) -> Option<AnnotationHandle> {
+    let mut best: Option<(AnnotationHandle, f32)> = None;
+    for (handle, pos) in annotation_handles(ann) {
+        let d = pt.dist(pos);
+        if d <= radius && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((handle, d));
+        }
+    }
+    best.map(|(h, _)| h)
+}
+
+/// Resize or re-point `original` by dragging `handle` from `start` to `current`.
+/// Pure function so live dragging never accumulates floating-point drift and `Esc` reverts cleanly.
+pub fn resize_annotation(
+    original: &Annotation,
+    handle: AnnotationHandle,
+    start: Pt,
+    current: Pt,
+    keep_aspect: bool,
+    max_w: f32,
+    max_h: f32,
+) -> Annotation {
+    let clamped = Pt::new(current.x.clamp(0.0, max_w), current.y.clamp(0.0, max_h));
+    match (original, handle) {
+        (
+            Annotation::Arrow {
+                to,
+                color,
+                width,
+                ..
+            },
+            AnnotationHandle::ArrowStart,
+        ) => {
+            let new_from = if keep_aspect {
+                constrain_angle_45(*to, clamped)
+            } else {
+                clamped
+            };
+            Annotation::Arrow {
+                from: new_from,
+                to: *to,
+                color: *color,
+                width: *width,
+            }
+        }
+        (
+            Annotation::Arrow {
+                from,
+                color,
+                width,
+                ..
+            },
+            AnnotationHandle::ArrowEnd,
+        ) => {
+            let new_to = if keep_aspect {
+                constrain_angle_45(*from, clamped)
+            } else {
+                clamped
+            };
+            Annotation::Arrow {
+                from: *from,
+                to: new_to,
+                color: *color,
+                width: *width,
+            }
+        }
+        (
+            Annotation::Rect {
+                rect,
+                color,
+                width,
+                filled,
+            },
+            AnnotationHandle::Box(h),
+        ) => Annotation::Rect {
+            rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
+            color: *color,
+            width: *width,
+            filled: *filled,
+        },
+        (Annotation::Redact { rect, kind }, AnnotationHandle::Box(h)) => Annotation::Redact {
+            rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
+            kind: *kind,
+        },
+        (Annotation::Spotlight { rect }, AnnotationHandle::Box(h)) => Annotation::Spotlight {
+            rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
+        },
+        (Annotation::SmartErase { rect }, AnnotationHandle::Box(h)) => Annotation::SmartErase {
+            rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
+        },
+        (
+            Annotation::Text {
+                pos,
+                text,
+                color,
+                size,
+                bg,
+            },
+            AnnotationHandle::Box(h),
+        ) => {
+            let b = annotation_bounds(original);
+            let anchor = opposite_corner(b, h);
+            let orig_d = start.dist(anchor).max(16.0);
+            let cur_d = clamped.dist(anchor).max(8.0);
+            let scale = (cur_d / orig_d).clamp(0.3, 4.0);
+            let new_size = (*size * scale).clamp(11.0, 72.0);
+            let ratio = new_size / size.max(1.0);
+            // Keep the opposite corner pinned smoothly while scaling font size.
+            let new_pos = Pt::new(
+                (anchor.x + (pos.x - anchor.x) * ratio).clamp(0.0, max_w),
+                (anchor.y + (pos.y - anchor.y) * ratio).clamp(0.0, max_h),
+            );
+            Annotation::Text {
+                pos: new_pos,
+                text: text.clone(),
+                color: *color,
+                size: new_size,
+                bg: *bg,
+            }
+        }
+        (
+            Annotation::Step {
+                pos,
+                number,
+                color,
+                radius,
+            },
+            AnnotationHandle::Box(_),
+        ) => {
+            let start_d = start.dist(*pos).max(8.0);
+            let cur_d = clamped.dist(*pos).max(6.0);
+            let new_radius = (*radius * (cur_d / start_d)).clamp(10.0, 40.0);
+            Annotation::Step {
+                pos: *pos,
+                number: *number,
+                color: *color,
+                radius: new_radius,
+            }
+        }
+        (
+            Annotation::Freehand {
+                points,
+                color,
+                width,
+            },
+            AnnotationHandle::Box(h),
+        ) => Annotation::Freehand {
+            points: scale_stroke_points(points, annotation_bounds(original), h, clamped, keep_aspect),
+            color: *color,
+            width: *width,
+        },
+        (
+            Annotation::Highlighter {
+                points,
+                color,
+                width,
+            },
+            AnnotationHandle::Box(h),
+        ) => Annotation::Highlighter {
+            points: scale_stroke_points(points, annotation_bounds(original), h, clamped, keep_aspect),
+            color: *color,
+            width: *width,
+        },
+        _ => original.clone(),
+    }
+}
+
+fn opposite_corner(b: RectF, h: Handle) -> Pt {
+    match h {
+        Handle::NorthWest => Pt::new(b.right(), b.bottom()),
+        Handle::NorthEast => Pt::new(b.x, b.bottom()),
+        Handle::SouthEast => Pt::new(b.x, b.y),
+        Handle::SouthWest => Pt::new(b.right(), b.y),
+        _ => Pt::new(b.x + b.w * 0.5, b.y + b.h * 0.5),
+    }
+}
+
+fn resize_box_rect(
+    r: RectF,
+    h: Handle,
+    pt: Pt,
+    keep_aspect: bool,
+    max_w: f32,
+    max_h: f32,
+) -> RectF {
+    const MIN_DIM: f32 = 6.0;
+    let out = match h {
+        Handle::NorthWest | Handle::NorthEast | Handle::SouthEast | Handle::SouthWest => {
+            let anchor = opposite_corner(r, h);
+            if keep_aspect && r.w > 1.0 && r.h > 1.0 {
+                let ratio = r.w / r.h;
+                let dx = pt.x - anchor.x;
+                let dy = pt.y - anchor.y;
+                let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+                let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+                let mut w = dx.abs();
+                let mut h_val = dy.abs();
+                if w / ratio > h_val {
+                    h_val = w / ratio;
+                } else {
+                    w = h_val * ratio;
+                }
+                RectF::from_points(anchor, Pt::new(anchor.x + sx * w, anchor.y + sy * h_val))
+            } else {
+                RectF::from_points(anchor, pt)
+            }
+        }
+        Handle::North => {
+            let bot = r.bottom();
+            let (y0, y1) = if pt.y <= bot { (pt.y, bot) } else { (bot, pt.y) };
+            RectF::new(r.x, y0, r.w, y1 - y0)
+        }
+        Handle::South => {
+            let top = r.y;
+            let (y0, y1) = if pt.y >= top { (top, pt.y) } else { (pt.y, top) };
+            RectF::new(r.x, y0, r.w, y1 - y0)
+        }
+        Handle::West => {
+            let right = r.right();
+            let (x0, x1) = if pt.x <= right { (pt.x, right) } else { (right, pt.x) };
+            RectF::new(x0, r.y, x1 - x0, r.h)
+        }
+        Handle::East => {
+            let left = r.x;
+            let (x0, x1) = if pt.x >= left { (left, pt.x) } else { (pt.x, left) };
+            RectF::new(x0, r.y, x1 - x0, r.h)
+        }
+        Handle::Move => r,
+    };
+    let clamped = out.clamped(max_w, max_h);
+    RectF::new(
+        clamped.x,
+        clamped.y,
+        clamped.w.max(MIN_DIM),
+        clamped.h.max(MIN_DIM),
+    )
+}
+
+fn scale_stroke_points(
+    points: &[Pt],
+    orig_bounds: RectF,
+    h: Handle,
+    pt: Pt,
+    keep_aspect: bool,
+) -> Vec<Pt> {
+    if points.is_empty() || orig_bounds.w < 1.0 || orig_bounds.h < 1.0 {
+        return points.to_vec();
+    }
+    let anchor = opposite_corner(orig_bounds, h);
+    let orig_dx = match h {
+        Handle::NorthWest | Handle::SouthWest => -orig_bounds.w,
+        _ => orig_bounds.w,
+    };
+    let orig_dy = match h {
+        Handle::NorthWest | Handle::NorthEast => -orig_bounds.h,
+        _ => orig_bounds.h,
+    };
+    let mut sx = ((pt.x - anchor.x) / orig_dx).clamp(0.15, 6.0);
+    let mut sy = ((pt.y - anchor.y) / orig_dy).clamp(0.15, 6.0);
+    if keep_aspect {
+        let s = (sx + sy) * 0.5;
+        sx = s;
+        sy = s;
+    }
+    points
+        .iter()
+        .map(|p| Pt::new(anchor.x + (p.x - anchor.x) * sx, anchor.y + (p.y - anchor.y) * sy))
+        .collect()
 }
 
 /// Ramer-Douglas-Peucker simplification followed by Catmull-Rom smoothing,
@@ -1183,15 +1527,7 @@ pub fn hit_test_annotation(ann: &Annotation, pt: Pt, tolerance: f32) -> bool {
         Annotation::Redact { rect, .. }
         | Annotation::Spotlight { rect }
         | Annotation::SmartErase { rect } => rect.contains(pt),
-        Annotation::Text {
-            pos, text, size, ..
-        } => {
-            let lines = text.lines().count().max(1) as f32;
-            let max_cols = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
-            let w = (max_cols * (*size * 0.62)).max(40.0) + 16.0;
-            let h = lines * (*size * 1.35) + 10.0;
-            RectF::new(pos.x - 6.0, pos.y - 4.0, w, h).contains(pt)
-        }
+        Annotation::Text { .. } => annotation_bounds(ann).contains(pt),
         Annotation::Step { pos, radius, .. } => pt.dist(*pos) <= *radius + tolerance * 0.5,
     }
 }
@@ -1648,5 +1984,136 @@ mod tests {
         };
         let tb = annotation_bounds(&text);
         assert!(tb.w > 40.0 && tb.h > 20.0);
+
+        // Proportional IBM Plex Sans metrics: "WWW" must be noticeably wider than "iii".
+        let narrow = annotation_bounds(&Annotation::Text {
+            pos: Pt::new(10.0, 10.0),
+            text: "iiiiii".into(),
+            color: Rgba8::rgb(255, 255, 255),
+            size: 20.0,
+            bg: false,
+        });
+        let wide = annotation_bounds(&Annotation::Text {
+            pos: Pt::new(10.0, 10.0),
+            text: "WWWWWW".into(),
+            color: Rgba8::rgb(255, 255, 255),
+            size: 20.0,
+            bg: false,
+        });
+        assert!(wide.w > narrow.w * 2.0);
+    }
+
+    #[test]
+    fn annotation_resize_handles_work_for_boxes_arrows_text_strokes_and_steps() {
+        // 1. Rect 8-way resize including aspect lock and flipping across opposite edge.
+        let rect = Annotation::Rect {
+            rect: RectF::new(100.0, 100.0, 120.0, 80.0),
+            color: Rgba8::rgb(255, 0, 0),
+            width: 3.0,
+            filled: false,
+        };
+        let handles = annotation_handles(&rect);
+        assert_eq!(handles.len(), 8);
+        assert_eq!(
+            hit_test_annotation_handle(&rect, Pt::new(220.0, 180.0), 8.0),
+            Some(AnnotationHandle::Box(Handle::SouthEast))
+        );
+        let resized = resize_annotation(
+            &rect,
+            AnnotationHandle::Box(Handle::SouthEast),
+            Pt::new(220.0, 180.0),
+            Pt::new(300.0, 240.0),
+            false,
+            1280.0,
+            720.0,
+        );
+        let Annotation::Rect { rect: rr, .. } = resized else {
+            panic!("expected Rect");
+        };
+        assert_eq!(rr, RectF::new(100.0, 100.0, 200.0, 140.0));
+
+        // 2. Arrow 2-endpoint handles with 45-degree Shift snap.
+        let arrow = Annotation::Arrow {
+            from: Pt::new(100.0, 100.0),
+            to: Pt::new(200.0, 100.0),
+            color: Rgba8::rgb(255, 0, 0),
+            width: 3.5,
+        };
+        assert_eq!(annotation_handles(&arrow).len(), 2);
+        let aimed = resize_annotation(
+            &arrow,
+            AnnotationHandle::ArrowEnd,
+            Pt::new(200.0, 100.0),
+            Pt::new(300.0, 112.0),
+            true,
+            1280.0,
+            720.0,
+        );
+        let Annotation::Arrow { from, to, .. } = aimed else {
+            panic!("expected Arrow");
+        };
+        assert_eq!(from, Pt::new(100.0, 100.0));
+        assert!((to.y - 100.0).abs() < 1e-3 && to.x > 290.0);
+
+        // 3. Text corner resize scales font size cleanly.
+        let txt = Annotation::Text {
+            pos: Pt::new(100.0, 100.0),
+            text: "Scale me".into(),
+            color: Rgba8::rgb(255, 255, 255),
+            size: 18.0,
+            bg: true,
+        };
+        let tb = annotation_bounds(&txt);
+        let bigger_txt = resize_annotation(
+            &txt,
+            AnnotationHandle::Box(Handle::SouthEast),
+            Pt::new(tb.right(), tb.bottom()),
+            Pt::new(tb.x + tb.w * 2.0, tb.y + tb.h * 2.0),
+            false,
+            1280.0,
+            720.0,
+        );
+        let Annotation::Text { size, .. } = bigger_txt else {
+            panic!("expected Text");
+        };
+        assert!(size > 30.0 && size <= 72.0, "expected scaled text size, got {size}");
+
+        // 4. Freehand & Step corner scaling.
+        let stroke = Annotation::Freehand {
+            points: vec![Pt::new(100.0, 100.0), Pt::new(150.0, 150.0)],
+            color: Rgba8::rgb(0, 255, 0),
+            width: 3.5,
+        };
+        let sb = annotation_bounds(&stroke);
+        let scaled_stroke = resize_annotation(
+            &stroke,
+            AnnotationHandle::Box(Handle::SouthEast),
+            Pt::new(sb.right(), sb.bottom()),
+            Pt::new(sb.x + sb.w * 2.0, sb.y + sb.h * 2.0),
+            true,
+            1280.0,
+            720.0,
+        );
+        assert!(annotation_bounds(&scaled_stroke).w > sb.w * 1.5);
+
+        let step = Annotation::Step {
+            pos: Pt::new(200.0, 200.0),
+            number: 1,
+            color: Rgba8::rgb(255, 0, 0),
+            radius: 14.0,
+        };
+        let big_step = resize_annotation(
+            &step,
+            AnnotationHandle::Box(Handle::SouthEast),
+            Pt::new(214.0, 214.0),
+            Pt::new(228.0, 228.0),
+            false,
+            1280.0,
+            720.0,
+        );
+        let Annotation::Step { radius, .. } = big_step else {
+            panic!("expected Step");
+        };
+        assert!((radius - 28.0).abs() < 1.0);
     }
 }

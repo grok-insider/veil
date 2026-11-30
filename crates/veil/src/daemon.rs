@@ -513,6 +513,7 @@ impl DaemonContext {
         });
         if cancelled {
             let _ = session.stitcher.lock().unwrap().take();
+            crate::startup::trim_heap();
             return;
         }
         let ctx = self.clone();
@@ -540,6 +541,7 @@ impl DaemonContext {
                 Ok(None) => {}
                 Err(err) => ctx.show_toast("Scrolling export failed", err, None, true),
             }
+            crate::startup::trim_heap();
         });
     }
 
@@ -1357,6 +1359,30 @@ fn present_captures(
             false
         });
 
+        let h_qr = handle.clone();
+        let qr_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let on_qr_scan: overlay::QrScanCallback = Arc::new(move |frame, phys| {
+            let seq = qr_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let qr_seq_bg = qr_seq.clone();
+            let h_bg = h_qr.clone();
+            std::thread::spawn(move || {
+                let detected = veil_export::detect_qr_in_crop(&frame, phys);
+                if qr_seq_bg.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                if let Some(payload) = detected {
+                    h_bg.update(move |st, tx| {
+                        if let Some(sess) = &mut st.session
+                            && sess.physical_crop() == Some(phys)
+                        {
+                            tx.instant();
+                            sess.detected_qr = Some(payload);
+                        }
+                    });
+                }
+            });
+        });
+
         handle.set_display(display);
         handle.set_placement(Some(OverlayPlacement::FullScreen));
         handle.update(move |st, tx| {
@@ -1366,6 +1392,7 @@ fn present_captures(
             st.on_focus = Some(on_focus);
             st.on_selection_change = Some(on_selection_change);
             st.on_key_redirect = Some(on_key_redirect);
+            st.on_qr_scan = Some(on_qr_scan);
         });
         handle.show();
         if slot == focused_slot {

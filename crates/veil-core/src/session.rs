@@ -11,9 +11,10 @@ use crate::document::{
     Tool,
 };
 use crate::geometry::{
-    Handle, LogicalRect, MonitorGeometry, PhysicalRect, Pt, RectF, WindowCandidate,
-    apply_handle_drag, constrain_angle_45, constrain_aspect, constrain_square, hit_test_annotation,
-    hit_test_crop, scale_annotation_to_physical, translate_annotation,
+    AnnotationHandle, Handle, LogicalRect, MonitorGeometry, PhysicalRect, Pt, RectF,
+    WindowCandidate, apply_handle_drag, constrain_angle_45, constrain_aspect, constrain_square,
+    hit_test_annotation, hit_test_annotation_handle, hit_test_crop, resize_annotation,
+    scale_annotation_to_physical, translate_annotation,
 };
 use crate::pixel::{
     CaptureFrame, PixelRuler, Rgba8, detect_visual_boxes, measure_pixel_ruler,
@@ -45,6 +46,13 @@ pub enum SelectionPhase {
     /// Moving an existing selected annotation via `Select` tool.
     MovingAnnotation {
         index: usize,
+        original: Annotation,
+        start: Pt,
+    },
+    /// Resizing or re-pointing an existing selected annotation via its interactive handles.
+    ResizingAnnotation {
+        index: usize,
+        handle: AnnotationHandle,
         original: Annotation,
         start: Pt,
     },
@@ -170,8 +178,12 @@ pub struct SelectionSession {
     pub selected_annotation: Option<usize>,
     /// Active inline text placement point (while user types into Rune `TextEdit`).
     pub editing_text_pos: Option<Pt>,
+    /// When `Some(idx)`, the active inline `TextEdit` is re-editing an existing `Annotation::Text`.
+    pub editing_text_index: Option<usize>,
     /// Incremented whenever pixel-modifying annotations (`Redact`, `Spotlight`, `SmartErase`) change.
     pub redact_revision: u64,
+    /// Incremented whenever `annotations` mutates (drives pre-triangulated GPU `Area` cache).
+    pub annotations_rev: u64,
     /// Cached snap hierarchy candidates for the last physical cursor position in `Idle`
     /// so high-refresh-rate redraws do not re-run 2D edge projection every frame.
     cached_snap: Option<SnapCache>,
@@ -217,7 +229,9 @@ impl SelectionSession {
             draft: None,
             selected_annotation: None,
             editing_text_pos: None,
+            editing_text_index: None,
             redact_revision: 0,
+            annotations_rev: 0,
             cached_snap: None,
         }
     }
@@ -473,6 +487,17 @@ impl SelectionSession {
         }
     }
 
+    /// Interactive handle currently hovered on the selected annotation (`Tool::Select`, `Selected`).
+    pub fn hovered_annotation_handle(&self) -> Option<(usize, AnnotationHandle)> {
+        if self.active_tool != Tool::Select || self.phase != SelectionPhase::Selected {
+            return None;
+        }
+        let idx = self.selected_annotation?;
+        let ann = self.annotations.get(idx)?;
+        let pt = self.cursor?;
+        hit_test_annotation_handle(ann, pt, HANDLE_HIT_RADIUS).map(|h| (idx, h))
+    }
+
     /// Top-most annotation under the cursor when in `Tool::Select` and `Selected`
     /// (matches the exact priority of `on_drag_down` so hover outlines match what clicking grabs).
     pub fn hovered_annotation(&self) -> Option<usize> {
@@ -480,6 +505,15 @@ impl SelectionSession {
             return None;
         }
         let pt = self.cursor?;
+        if self.hovered_annotation_handle().is_some() {
+            return self.selected_annotation;
+        }
+        // Perimeter crop resize handles win over annotations touching the crop border.
+        if let Some(crop) = self.crop
+            && matches!(hit_test_crop(crop, pt, HANDLE_HIT_RADIUS), Some(h) if h != Handle::Move)
+        {
+            return None;
+        }
         self.annotations
             .iter()
             .enumerate()
@@ -540,6 +574,7 @@ impl SelectionSession {
         }
         if tool != Tool::Text {
             self.editing_text_pos = None;
+            self.editing_text_index = None;
         }
     }
 
@@ -557,16 +592,198 @@ impl SelectionSession {
                     new: updated,
                 });
                 self.redo_stack.clear();
+                self.annotations_rev += 1;
             }
         }
     }
 
     pub fn set_stroke_width(&mut self, width: f32) {
-        self.stroke_width = width.clamp(1.5, 24.0);
+        let w = width.clamp(1.5, 24.0);
+        self.stroke_width = w;
+        if let Some(idx) = self.selected_annotation
+            && let Some(existing) = self.annotations.get(idx).cloned()
+        {
+            let mut updated = existing.clone();
+            let changed = match &mut updated {
+                Annotation::Arrow { width: aw, .. }
+                | Annotation::Rect { width: aw, .. }
+                | Annotation::Freehand { width: aw, .. } => {
+                    *aw = w;
+                    true
+                }
+                Annotation::Highlighter { width: hw, .. } => {
+                    *hw = (w * 4.2).clamp(12.0, 40.0);
+                    true
+                }
+                Annotation::Text { size, .. } => {
+                    *size = (w * 3.8 + 6.0).clamp(11.0, 72.0);
+                    true
+                }
+                Annotation::Step { radius, .. } => {
+                    *radius = (w * 2.2 + 8.0).clamp(10.0, 40.0);
+                    true
+                }
+                Annotation::Redact { .. }
+                | Annotation::Spotlight { .. }
+                | Annotation::SmartErase { .. } => false,
+            };
+            if changed && updated != existing {
+                self.annotations[idx] = updated.clone();
+                self.undo_stack.push(Command::Replace {
+                    index: idx,
+                    old: existing,
+                    new: updated,
+                });
+                self.redo_stack.clear();
+                self.annotations_rev += 1;
+            }
+        }
     }
 
     pub fn adjust_stroke_width(&mut self, delta: f32) {
-        self.set_stroke_width(self.stroke_width + delta);
+        if let Some(idx) = self.selected_annotation
+            && let Some(existing) = self.annotations.get(idx).cloned()
+        {
+            let mut updated = existing.clone();
+            let changed = match &mut updated {
+                Annotation::Arrow { width, .. }
+                | Annotation::Rect { width, .. }
+                | Annotation::Freehand { width, .. } => {
+                    *width = (*width + delta).clamp(1.5, 24.0);
+                    true
+                }
+                Annotation::Highlighter { width, .. } => {
+                    *width = (*width + delta * 3.0).clamp(10.0, 48.0);
+                    true
+                }
+                Annotation::Text { size, .. } => {
+                    *size = (*size + delta * 3.0).clamp(11.0, 72.0);
+                    true
+                }
+                Annotation::Step { radius, .. } => {
+                    *radius = (*radius + delta * 2.0).clamp(10.0, 40.0);
+                    true
+                }
+                Annotation::Redact { .. }
+                | Annotation::Spotlight { .. }
+                | Annotation::SmartErase { .. } => false,
+            };
+            if changed && updated != existing {
+                self.annotations[idx] = updated.clone();
+                // Coalesce consecutive wheel ticks on the same selected annotation into one undo entry.
+                if let Some(Command::Replace { index, new, .. }) = self.undo_stack.last_mut()
+                    && *index == idx
+                {
+                    *new = updated;
+                } else {
+                    self.undo_stack.push(Command::Replace {
+                        index: idx,
+                        old: existing,
+                        new: updated,
+                    });
+                }
+                self.redo_stack.clear();
+                self.annotations_rev += 1;
+                return;
+            }
+        }
+        self.stroke_width = (self.stroke_width + delta).clamp(1.5, 24.0);
+    }
+
+    /// Toggle style (`Tab`) on the currently selected annotation (`Rect` fill, `Text` pill,
+    /// `Redact` Pixelate/Blur). Returns `true` if a selected annotation was toggled.
+    pub fn toggle_selected_style(&mut self) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        let Some(existing) = self.annotations.get(idx).cloned() else {
+            return false;
+        };
+        let mut updated = existing.clone();
+        let mut touched_px = false;
+        let changed = match &mut updated {
+            Annotation::Rect { filled, .. } => {
+                *filled = !*filled;
+                true
+            }
+            Annotation::Text { bg, .. } => {
+                *bg = !*bg;
+                true
+            }
+            Annotation::Redact { kind, .. } => {
+                *kind = match kind {
+                    RedactKind::Pixelate { .. } => RedactKind::Blur {
+                        radius: self.blur_radius,
+                    },
+                    RedactKind::Blur { .. } => RedactKind::Pixelate {
+                        block_px: self.pixelate_block_px,
+                    },
+                };
+                touched_px = true;
+                true
+            }
+            _ => false,
+        };
+        if changed && updated != existing {
+            self.annotations[idx] = updated.clone();
+            self.undo_stack.push(Command::Replace {
+                index: idx,
+                old: existing,
+                new: updated,
+            });
+            self.redo_stack.clear();
+            self.annotations_rev += 1;
+            if touched_px {
+                self.redact_revision += 1;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Duplicate the currently selected annotation (`Ctrl+D`) with a slight offset (+16, +16),
+    /// auto-incrementing `Step` numbers, and select the new copy.
+    pub fn duplicate_selected_annotation(&mut self) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        let Some(mut copy) = self.annotations.get(idx).cloned() else {
+            return false;
+        };
+        translate_annotation(&mut copy, 16.0, 16.0);
+        if let Annotation::Step { number, .. } = &mut copy {
+            *number = self.next_step_number();
+        }
+        self.push_annotation(copy);
+        self.selected_annotation = Some(self.annotations.len().saturating_sub(1));
+        true
+    }
+
+    /// Re-open inline editing for an existing `Annotation::Text` at `pt` (e.g. on double-click).
+    /// Returns the existing text string so the UI can pre-fill `TextEdit`.
+    pub fn try_begin_edit_text_at(&mut self, pt: Pt) -> Option<String> {
+        if self.crop.is_none() || !matches!(self.active_tool, Tool::Select | Tool::Text) {
+            return None;
+        }
+        let idx = self
+            .annotations
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, ann)| {
+                matches!(ann, Annotation::Text { .. })
+                    && hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE)
+            })
+            .map(|(i, _)| i)?;
+        let Annotation::Text { pos, text, .. } = self.annotations.get(idx)? else {
+            return None;
+        };
+        let existing = text.clone();
+        self.editing_text_pos = Some(*pos);
+        self.editing_text_index = Some(idx);
+        self.selected_annotation = Some(idx);
+        self.phase = SelectionPhase::Selected;
+        Some(existing)
     }
 
     pub fn toggle_redact_mode(&mut self) {
@@ -595,6 +812,7 @@ impl SelectionSession {
         self.annotations.push(ann.clone());
         self.undo_stack.push(Command::Push(ann));
         self.redo_stack.clear();
+        self.annotations_rev += 1;
         if affects_px {
             self.redact_revision += 1;
         }
@@ -612,6 +830,7 @@ impl SelectionSession {
                 annotation: removed,
             });
             self.redo_stack.clear();
+            self.annotations_rev += 1;
             if affects_px {
                 self.redact_revision += 1;
             }
@@ -660,6 +879,7 @@ impl SelectionSession {
         };
         self.selected_annotation = None;
         self.redo_stack.push(cmd);
+        self.annotations_rev += 1;
         if touched_px {
             self.redact_revision += 1;
         }
@@ -700,18 +920,52 @@ impl SelectionSession {
         };
         self.selected_annotation = None;
         self.undo_stack.push(cmd);
+        self.annotations_rev += 1;
         if touched_px {
             self.redact_revision += 1;
         }
         true
     }
 
-    /// Commit inline text currently being edited at `editing_text_pos`.
+    /// Commit inline text currently being edited (either new placement or re-editing an existing
+    /// `Annotation::Text` when `editing_text_index` is `Some`).
     pub fn commit_text(&mut self, content: &str) -> bool {
         let Some(pos) = self.editing_text_pos.take() else {
+            self.editing_text_index = None;
             return false;
         };
         let trimmed = content.trim();
+        if let Some(idx) = self.editing_text_index.take() {
+            let Some(existing) = self.annotations.get(idx).cloned() else {
+                return false;
+            };
+            if trimmed.is_empty() {
+                let removed = self.annotations.remove(idx);
+                self.undo_stack.push(Command::Remove {
+                    index: idx,
+                    annotation: removed,
+                });
+                self.redo_stack.clear();
+                self.selected_annotation = None;
+                self.annotations_rev += 1;
+                return true;
+            }
+            let mut updated = existing.clone();
+            if let Annotation::Text { text, .. } = &mut updated {
+                *text = trimmed.to_string();
+            }
+            if updated != existing {
+                self.annotations[idx] = updated.clone();
+                self.undo_stack.push(Command::Replace {
+                    index: idx,
+                    old: existing,
+                    new: updated,
+                });
+                self.redo_stack.clear();
+                self.annotations_rev += 1;
+            }
+            return true;
+        }
         if trimmed.is_empty() {
             return false;
         }
@@ -865,7 +1119,37 @@ impl SelectionSession {
                 }
             }
 
-            // Tool::Select: check existing annotations (top-most first) before crop Move.
+            // Tool::Select priority:
+            // 1. Selected annotation's interactive resize / endpoint handles.
+            if let Some(idx) = self.selected_annotation
+                && let Some(ann) = self.annotations.get(idx)
+                && let Some(handle) = hit_test_annotation_handle(ann, pt, HANDLE_HIT_RADIUS)
+            {
+                let original = ann.clone();
+                self.phase = SelectionPhase::ResizingAnnotation {
+                    index: idx,
+                    handle,
+                    original,
+                    start: pt,
+                };
+                return;
+            }
+
+            // 2. Crop perimeter resize handles (takes precedence over annotations touching the crop border).
+            let crop_handle = hit_test_crop(crop, pt, HANDLE_HIT_RADIUS);
+            if let Some(handle) = crop_handle
+                && handle != Handle::Move
+            {
+                self.selected_annotation = None;
+                self.phase = SelectionPhase::Adjusting {
+                    handle,
+                    origin: crop,
+                    start: pt,
+                };
+                return;
+            }
+
+            // 3. Existing annotation body (top-most first) -> select & move.
             if let Some(idx) = self
                 .annotations
                 .iter()
@@ -885,7 +1169,8 @@ impl SelectionSession {
             }
             self.selected_annotation = None;
 
-            if let Some(handle) = hit_test_crop(crop, pt, HANDLE_HIT_RADIUS) {
+            // 4. Crop interior -> move crop region.
+            if let Some(handle) = crop_handle {
                 self.phase = SelectionPhase::Adjusting {
                     handle,
                     origin: crop,
@@ -1009,6 +1294,22 @@ impl SelectionSession {
                     let mut moved = original.clone();
                     translate_annotation(&mut moved, dx, dy);
                     *slot = moved;
+                    self.annotations_rev += 1;
+                }
+            }
+            SelectionPhase::ResizingAnnotation {
+                index,
+                handle,
+                original,
+                start,
+            } => {
+                let idx = *index;
+                let h = *handle;
+                let orig = original.clone();
+                let st = *start;
+                if let Some(slot) = self.annotations.get_mut(idx) {
+                    *slot = resize_annotation(&orig, h, st, pt, self.shift_held, vw, vh);
+                    self.annotations_rev += 1;
                 }
             }
             SelectionPhase::Erasing { .. } => {
@@ -1068,10 +1369,14 @@ impl SelectionSession {
                 }
                 SelectionPhase::MovingAnnotation {
                     index, original, ..
+                }
+                | SelectionPhase::ResizingAnnotation {
+                    index, original, ..
                 } => {
                     if let Some(slot) = self.annotations.get_mut(index) {
                         let affects_px = original.affects_pixels();
                         *slot = original;
+                        self.annotations_rev += 1;
                         if affects_px {
                             self.redact_revision += 1;
                         }
@@ -1159,6 +1464,12 @@ impl SelectionSession {
                 index,
                 original,
                 start,
+            }
+            | SelectionPhase::ResizingAnnotation {
+                index,
+                original,
+                start,
+                ..
             } => {
                 self.phase = SelectionPhase::Selected;
                 if pt.dist(start) >= 1.0
@@ -1172,6 +1483,7 @@ impl SelectionSession {
                         new: current,
                     });
                     self.redo_stack.clear();
+                    self.annotations_rev += 1;
                     if affects_px {
                         self.redact_revision += 1;
                     }
@@ -1201,6 +1513,7 @@ impl SelectionSession {
                         }
                         self.redo_stack.clear();
                         self.selected_annotation = None;
+                        self.annotations_rev += 1;
                         if touched_px {
                             self.redact_revision += 1;
                         }
@@ -1219,8 +1532,34 @@ impl SelectionSession {
         self.phase = SelectionPhase::Selected;
     }
 
-    /// Nudge selection by `(dx, dy)` logical points (arrows = 1, Shift+arrows = 10).
+    /// Nudge selected annotation (if one is selected) or crop region by `(dx, dy)` logical points
+    /// (arrows = 1, Shift+arrows = 10).
     pub fn nudge(&mut self, dx: f32, dy: f32) -> bool {
+        if let Some(idx) = self.selected_annotation
+            && let Some(existing) = self.annotations.get(idx).cloned()
+        {
+            let mut updated = existing.clone();
+            translate_annotation(&mut updated, dx, dy);
+            let affects_px = updated.affects_pixels();
+            self.annotations[idx] = updated.clone();
+            if let Some(Command::Replace { index, new, .. }) = self.undo_stack.last_mut()
+                && *index == idx
+            {
+                *new = updated;
+            } else {
+                self.undo_stack.push(Command::Replace {
+                    index: idx,
+                    old: existing,
+                    new: updated,
+                });
+            }
+            self.redo_stack.clear();
+            self.annotations_rev += 1;
+            if affects_px {
+                self.redact_revision += 1;
+            }
+            return true;
+        }
         let Some(crop) = self.crop else {
             return false;
         };
@@ -1367,10 +1706,19 @@ impl SelectionSession {
     /// Returns `Some(SessionAction::Cancel)` when the overlay should close.
     pub fn on_escape(&mut self) -> Option<SessionAction> {
         if self.editing_text_pos.take().is_some() {
+            self.editing_text_index = None;
             return None;
         }
-        if matches!(self.phase, SelectionPhase::Erasing { .. }) {
-            self.phase = SelectionPhase::Selected;
+        if matches!(
+            self.phase,
+            SelectionPhase::Drawing { .. }
+                | SelectionPhase::MovingAnnotation { .. }
+                | SelectionPhase::ResizingAnnotation { .. }
+                | SelectionPhase::Adjusting { .. }
+                | SelectionPhase::Erasing { .. }
+        ) {
+            let pt = self.cursor.unwrap_or(Pt::new(0.0, 0.0));
+            self.on_drag_up(pt, true);
             return None;
         }
         if self.escape_always_cancels {
@@ -1395,6 +1743,7 @@ impl SelectionSession {
             self.annotations.clear();
             self.undo_stack.clear();
             self.redo_stack.clear();
+            self.annotations_rev += 1;
             self.redact_revision += 1;
             return None;
         }

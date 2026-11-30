@@ -37,9 +37,6 @@
                 lockFile = ./Cargo.lock;
                 outputHashes = {
                   "fabrials-theme-0.1.0" = "sha256-vSJ869CXUArRlG/NxGwR8wITAYzVJ71gSV7T+L22YNk=";
-                  "accesskit_atspi_common-0.21.1" = runeHash;
-                  "accesskit_macos-0.27.2" = runeHash;
-                  "accesskit_windows-0.35.2" = runeHash;
                   "parley_engine-0.12.0" = runeHash;
                   "rune-0.0.1" = runeHash;
                   "rune-core-0.0.1" = runeHash;
@@ -64,6 +61,9 @@
               wrapProgram "$out/bin/veil" \
                 --suffix PATH : "${runtimePath pkgs}" \
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath windowLibs}"
+            '';
+            postFixup = ''
+              strip --strip-all "$out/bin/.veil-wrapped"
             '';
             meta = {
               description = "Freeze-first native screenshot and annotation tool in Rust + Rune";

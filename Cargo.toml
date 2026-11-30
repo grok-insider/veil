@@ -33,7 +33,7 @@ libc = "0.2.191"
 memmap2 = "0.9.12"
 png = "0.18.1"
 rqrr = "0.11.0"
-rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", default-features = false, features = ["accessibility", "dbus", "svg"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", default-features = false, features = ["dbus"] }
 rustix = { version = "1.1.6", features = ["fs", "mm", "shm"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
@@ -53,9 +53,6 @@ veil-ipc = { path = "crates/veil-ipc" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -71,6 +68,17 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
-strip = true
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.veil-core]
+opt-level = 3
+
+[profile.release.package.veil-export]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
