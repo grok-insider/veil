@@ -48,6 +48,12 @@ pub enum SelectionPhase {
         original: Annotation,
         start: Pt,
     },
+    /// Swiping across annotations with `Tool::Eraser`; `pending` holds indices marked for
+    /// atomic deletion on release (`Esc` or cancelled drag discards without deleting).
+    Erasing {
+        trail: Vec<Pt>,
+        pending: Vec<usize>,
+    },
 }
 
 /// Exact monitor + position metadata for spawning a floating pin right over its captured region.
@@ -482,6 +488,21 @@ impl SelectionSession {
             .map(|(i, _)| i)
     }
 
+    /// Top-most annotation under the cursor when in `Tool::Eraser` and `Selected`
+    /// (shown with a red erase-preview outline before clicking or swiping).
+    pub fn hovered_erasable(&self) -> Option<usize> {
+        if self.active_tool != Tool::Eraser || self.phase != SelectionPhase::Selected {
+            return None;
+        }
+        let pt = self.cursor?;
+        self.annotations
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, ann)| hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE))
+            .map(|(i, _)| i)
+    }
+
     /// Current hovered handle (only when in `Tool::Select` and `Selected`).
     pub fn hovered_handle(&self) -> Option<Handle> {
         if self.active_tool != Tool::Select || self.phase != SelectionPhase::Selected {
@@ -507,6 +528,13 @@ impl SelectionSession {
     pub fn select_tool(&mut self, tool: Tool) {
         self.active_tool = tool;
         self.draft = None;
+        if matches!(self.phase, SelectionPhase::Erasing { .. }) {
+            self.phase = if self.crop.is_some() {
+                SelectionPhase::Selected
+            } else {
+                SelectionPhase::Idle
+            };
+        }
         if tool != Tool::Select {
             self.selected_annotation = None;
         }
@@ -614,6 +642,15 @@ impl SelectionSession {
                 self.annotations.insert(idx, annotation.clone());
                 annotation.affects_pixels()
             }
+            Command::RemoveBatch(items) => {
+                let mut px = false;
+                for (index, annotation) in items {
+                    let idx = (*index).min(self.annotations.len());
+                    self.annotations.insert(idx, annotation.clone());
+                    px |= annotation.affects_pixels();
+                }
+                px
+            }
             Command::Replace { index, old, new } => {
                 if let Some(slot) = self.annotations.get_mut(*index) {
                     *slot = old.clone();
@@ -643,6 +680,16 @@ impl SelectionSession {
                     self.annotations.remove(*index);
                 }
                 annotation.affects_pixels()
+            }
+            Command::RemoveBatch(items) => {
+                let mut px = false;
+                for (index, annotation) in items.iter().rev() {
+                    if *index < self.annotations.len() {
+                        self.annotations.remove(*index);
+                    }
+                    px |= annotation.affects_pixels();
+                }
+                px
             }
             Command::Replace { index, old, new } => {
                 if let Some(slot) = self.annotations.get_mut(*index) {
@@ -713,6 +760,25 @@ impl SelectionSession {
         let pt = self.cursor.unwrap_or(pt);
 
         if let Some(crop) = self.crop {
+            // Canvas element eraser: click or swipe across annotations to delete them atomically.
+            if self.active_tool == Tool::Eraser {
+                let mut pending = Vec::new();
+                if let Some(idx) = self
+                    .annotations
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, ann)| hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE))
+                    .map(|(i, _)| i)
+                {
+                    pending.push(idx);
+                }
+                self.phase = SelectionPhase::Erasing {
+                    trail: vec![pt],
+                    pending,
+                };
+                return;
+            }
             // If an annotation tool is active and click starts inside any selected region:
             if self.active_tool != Tool::Select {
                 let inside_any = crop.contains(pt) || self.extra_crops.iter().any(|r| r.contains(pt));
@@ -795,7 +861,7 @@ impl SelectionSession {
                         });
                         return;
                     }
-                    Tool::Select => unreachable!(),
+                    Tool::Select | Tool::Eraser => unreachable!(),
                 }
             }
 
@@ -945,6 +1011,44 @@ impl SelectionSession {
                     *slot = moved;
                 }
             }
+            SelectionPhase::Erasing { .. } => {
+                let prev = match &self.phase {
+                    SelectionPhase::Erasing { trail, .. } => trail.last().copied().unwrap_or(pt),
+                    _ => pt,
+                };
+                let dist = prev.dist(pt);
+                let steps = (dist / 6.0).ceil().clamp(1.0, 32.0) as usize;
+                let mut hits = Vec::new();
+                for s in 1..=steps {
+                    let u = s as f32 / steps as f32;
+                    let sample = Pt::new(prev.x + (pt.x - prev.x) * u, prev.y + (pt.y - prev.y) * u);
+                    if let Some(idx) = self
+                        .annotations
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, ann)| hit_test_annotation(ann, sample, ANNOTATION_HIT_TOLERANCE))
+                        .map(|(i, _)| i)
+                    {
+                        hits.push(idx);
+                    }
+                }
+                if let SelectionPhase::Erasing { trail, pending } = &mut self.phase {
+                    if dist >= 1.5 {
+                        trail.push(pt);
+                        const MAX_TRAIL: usize = 28;
+                        if trail.len() > MAX_TRAIL {
+                            let drain = trail.len() - MAX_TRAIL;
+                            trail.drain(0..drain);
+                        }
+                    }
+                    for idx in hits {
+                        if !pending.contains(&idx) {
+                            pending.push(idx);
+                        }
+                    }
+                }
+            }
             SelectionPhase::Idle | SelectionPhase::Selected => {}
         }
     }
@@ -972,6 +1076,9 @@ impl SelectionSession {
                             self.redact_revision += 1;
                         }
                     }
+                    self.phase = SelectionPhase::Selected;
+                }
+                SelectionPhase::Erasing { .. } => {
                     self.phase = SelectionPhase::Selected;
                 }
                 _ => {
@@ -1067,6 +1174,36 @@ impl SelectionSession {
                     self.redo_stack.clear();
                     if affects_px {
                         self.redact_revision += 1;
+                    }
+                }
+            }
+            SelectionPhase::Erasing { mut pending, .. } => {
+                self.phase = SelectionPhase::Selected;
+                pending.sort_unstable();
+                pending.dedup();
+                if !pending.is_empty() {
+                    let mut removed: Vec<(usize, Annotation)> = Vec::with_capacity(pending.len());
+                    let mut touched_px = false;
+                    for &idx in pending.iter().rev() {
+                        if idx < self.annotations.len() {
+                            let ann = self.annotations.remove(idx);
+                            touched_px |= ann.affects_pixels();
+                            removed.push((idx, ann));
+                        }
+                    }
+                    removed.reverse();
+                    if !removed.is_empty() {
+                        if removed.len() == 1 {
+                            let (index, annotation) = removed.pop().unwrap();
+                            self.undo_stack.push(Command::Remove { index, annotation });
+                        } else {
+                            self.undo_stack.push(Command::RemoveBatch(removed));
+                        }
+                        self.redo_stack.clear();
+                        self.selected_annotation = None;
+                        if touched_px {
+                            self.redact_revision += 1;
+                        }
                     }
                 }
             }
@@ -1230,6 +1367,10 @@ impl SelectionSession {
     /// Returns `Some(SessionAction::Cancel)` when the overlay should close.
     pub fn on_escape(&mut self) -> Option<SessionAction> {
         if self.editing_text_pos.take().is_some() {
+            return None;
+        }
+        if matches!(self.phase, SelectionPhase::Erasing { .. }) {
+            self.phase = SelectionPhase::Selected;
             return None;
         }
         if self.escape_always_cancels {

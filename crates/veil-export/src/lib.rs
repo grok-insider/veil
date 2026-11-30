@@ -240,20 +240,14 @@ fn render_multi_crop(
 }
 
 fn apply_annotations_onto(out: &mut CaptureFrame, crop: PhysicalRect, annotations: &[Annotation]) {
-    // Step 1: Destructive pixel annotations (Redact & SmartErase).
+    // Step 1: Destructive pixel annotations (Redact & SmartErase) in exact z-order,
+    // merging overlapping/touching SmartErase runs into unified masks.
+    apply_pixel_annotations(out, annotations, crop.x as f32, crop.y as f32);
+
     let mut spotlights: Vec<RectF> = Vec::new();
     for ann in annotations {
-        match ann {
-            Annotation::Redact { rect, kind } => {
-                apply_redact(out, translate_rect(*rect, crop), *kind);
-            }
-            Annotation::SmartErase { rect } => {
-                apply_smart_erase(out, translate_rect(*rect, crop));
-            }
-            Annotation::Spotlight { rect } => {
-                spotlights.push(translate_rect(*rect, crop));
-            }
-            _ => {}
+        if let Annotation::Spotlight { rect } = ann {
+            spotlights.push(translate_rect(*rect, crop));
         }
     }
     if !spotlights.is_empty() {
@@ -481,73 +475,532 @@ pub fn apply_redact(frame: &mut CaptureFrame, rect: RectF, kind: RedactKind) {
     }
 }
 
-/// Seamless border-diffusion fill (`SmartErase`, Shottr-style): interpolates the
-/// 1 px outer perimeter into `rect` via inverse-distance bilinear blending so
-/// flat/gradient UI backgrounds heal cleanly without touching exterior pixels.
-pub fn apply_smart_erase(frame: &mut CaptureFrame, rect: RectF) {
-    let x0 = (rect.x.floor().max(0.0) as u32).min(frame.width);
-    let y0 = (rect.y.floor().max(0.0) as u32).min(frame.height);
-    let x1 = (rect.right().ceil().max(0.0) as u32).clamp(x0, frame.width);
-    let y1 = (rect.bottom().ceil().max(0.0) as u32).clamp(y0, frame.height);
-    if x1 <= x0 || y1 <= y0 {
+/// Apply pixel-modifying annotations (`Redact` and `SmartErase`) onto `frame` in exact z-order,
+/// translating each annotation by `(-offset_x, -offset_y)`.
+///
+/// Consecutive `SmartErase` operations (ignoring non-pixel vector annotations in between) are
+/// grouped into connected components and solved over their unified mask so overlapping or repeated
+/// erasures never sample stale/original pixels or leave seams. Shared 1:1 between live GPU preview
+/// patches and final CPU export.
+pub fn apply_pixel_annotations(
+    frame: &mut CaptureFrame,
+    annotations: &[Annotation],
+    offset_x: f32,
+    offset_y: f32,
+) {
+    let mut pending_erases: Vec<RectF> = Vec::new();
+    for ann in annotations {
+        match ann {
+            Annotation::SmartErase { rect } => {
+                pending_erases.push(RectF::new(
+                    rect.x - offset_x,
+                    rect.y - offset_y,
+                    rect.w,
+                    rect.h,
+                ));
+            }
+            Annotation::Redact { rect, kind } => {
+                if !pending_erases.is_empty() {
+                    flush_smart_erase_components(frame, &pending_erases);
+                    pending_erases.clear();
+                }
+                let local = RectF::new(rect.x - offset_x, rect.y - offset_y, rect.w, rect.h);
+                apply_redact(frame, local, *kind);
+            }
+            _ => {}
+        }
+    }
+    if !pending_erases.is_empty() {
+        flush_smart_erase_components(frame, &pending_erases);
+    }
+}
+
+fn rects_touch_within(a: RectF, b: RectF, margin: f32) -> bool {
+    a.x - margin <= b.right()
+        && a.right() + margin >= b.x
+        && a.y - margin <= b.bottom()
+        && a.bottom() + margin >= b.y
+}
+
+fn flush_smart_erase_components(frame: &mut CaptureFrame, rects: &[RectF]) {
+    let n = rects.len();
+    if n == 0 {
         return;
     }
-    let rw = (x1 - x0) as usize;
-    let rh = (y1 - y0) as usize;
-    let top_y = y0.saturating_sub(1);
-    let bot_y = y1.min(frame.height.saturating_sub(1));
-    let left_x = x0.saturating_sub(1);
-    let right_x = x1.min(frame.width.saturating_sub(1));
+    if n == 1 {
+        apply_smart_erase_union(frame, rects);
+        return;
+    }
+    let mut visited = vec![false; n];
+    let mut queue = Vec::with_capacity(n);
+    let mut comp = Vec::with_capacity(n);
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        queue.clear();
+        comp.clear();
+        queue.push(i);
+        while let Some(cur) = queue.pop() {
+            comp.push(rects[cur]);
+            for j in 0..n {
+                if !visited[j] && rects_touch_within(rects[cur], rects[j], 2.0) {
+                    visited[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        apply_smart_erase_union(frame, &comp);
+    }
+}
 
-    let top: Vec<Rgba8> = (x0..x1).map(|x| frame.sample(x, top_y)).collect();
-    let bot: Vec<Rgba8> = (x0..x1).map(|x| frame.sample(x, bot_y)).collect();
-    let left: Vec<Rgba8> = (y0..y1).map(|y| frame.sample(left_x, y)).collect();
-    let right: Vec<Rgba8> = (y0..y1).map(|y| frame.sample(right_x, y)).collect();
+/// Seamless content-aware background heal (`SmartErase`) for a single rectangle.
+/// Delegates to [`apply_smart_erase_union`] with outlier-filtered boundary + pyramidal harmonic fill.
+pub fn apply_smart_erase(frame: &mut CaptureFrame, rect: RectF) {
+    apply_smart_erase_union(frame, &[rect]);
+}
 
-    let mut buf = vec![0u8; rw * rh * 4];
-    for ly in 0..rh {
-        let dy_t = (ly + 1) as f32;
-        let dy_b = (rh - ly) as f32;
-        let wt = 1.0 / (dy_t * dy_t);
-        let wb = 1.0 / (dy_b * dy_b);
-        let cl = left[ly];
-        let cr = right[ly];
-        for lx in 0..rw {
-            let dx_l = (lx + 1) as f32;
-            let dx_r = (rw - lx) as f32;
-            let wl = 1.0 / (dx_l * dx_l);
-            let wr = 1.0 / (dx_r * dx_r);
-            let ct = top[lx];
-            let cb = bot[lx];
-            let sum_w = wt + wb + wl + wr;
-            let r = (f32::from(ct.r) * wt
-                + f32::from(cb.r) * wb
-                + f32::from(cl.r) * wl
-                + f32::from(cr.r) * wr)
-                / sum_w;
-            let g = (f32::from(ct.g) * wt
-                + f32::from(cb.g) * wb
-                + f32::from(cl.g) * wl
-                + f32::from(cr.g) * wr)
-                / sum_w;
-            let b = (f32::from(ct.b) * wt
-                + f32::from(cb.b) * wb
-                + f32::from(cl.b) * wl
-                + f32::from(cr.b) * wr)
-                / sum_w;
-            let idx = (ly * rw + lx) * 4;
-            buf[idx] = r.round().clamp(0.0, 255.0) as u8;
-            buf[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-            buf[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
-            buf[idx + 3] = 255;
+/// Multi-scale harmonic (Laplace) border-diffusion heal over the union of one or more
+/// `SmartErase` rectangles:
+/// 1. Builds a unified binary mask `M = ⋃ rects` so overlapping/re-erased areas share one clean
+///    exterior contour with zero internal seams or ghost pixels.
+/// 2. Median-filters the 1 px exterior boundary shell (rejecting stray 1–3 px text/line strokes
+///    grazing an edge so they never smear inward).
+/// 3. Solves `∇²u = 0` coarse-to-fine via pyramidal initialization + SOR Gauss-Seidel relaxation,
+///    writing strictly inside `M` without touching any exterior pixel.
+pub fn apply_smart_erase_union(frame: &mut CaptureFrame, rects: &[RectF]) {
+    if rects.is_empty() || frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    let fw = frame.width;
+    let fh = frame.height;
+    let mut clamped: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+    let mut ux0 = fw;
+    let mut uy0 = fh;
+    let mut ux1 = 0u32;
+    let mut uy1 = 0u32;
+    for r in rects {
+        let x0 = (r.x.floor().max(0.0) as u32).min(fw);
+        let y0 = (r.y.floor().max(0.0) as u32).min(fh);
+        let x1 = (r.right().ceil().max(0.0) as u32).clamp(x0, fw);
+        let y1 = (r.bottom().ceil().max(0.0) as u32).clamp(y0, fh);
+        if x1 > x0 && y1 > y0 {
+            ux0 = ux0.min(x0);
+            uy0 = uy0.min(y0);
+            ux1 = ux1.max(x1);
+            uy1 = uy1.max(y1);
+            clamped.push((x0, y0, x1, y1));
+        }
+    }
+    if clamped.is_empty() || ux1 <= ux0 || uy1 <= uy0 {
+        return;
+    }
+
+    // 3 px exterior margin so the boundary median filter can sample clean exterior neighbors.
+    const MARGIN: u32 = 3;
+    let px0 = ux0.saturating_sub(MARGIN);
+    let py0 = uy0.saturating_sub(MARGIN);
+    let px1 = (ux1 + MARGIN).min(fw);
+    let py1 = (uy1 + MARGIN).min(fh);
+    let sw = (px1 - px0) as usize;
+    let sh = (py1 - py0) as usize;
+    let len = sw * sh;
+
+    let mut mask = vec![false; len];
+    for &(rx0, ry0, rx1, ry1) in &clamped {
+        let lx0 = (rx0 - px0) as usize;
+        let ly0 = (ry0 - py0) as usize;
+        let lx1 = (rx1 - px0) as usize;
+        let ly1 = (ry1 - py0) as usize;
+        for y in ly0..ly1 {
+            let row = y * sw;
+            mask[row + lx0..row + lx1].fill(true);
         }
     }
 
-    let fw = frame.width as usize;
-    for row in 0..rh {
-        let dst = ((y0 as usize + row) * fw + x0 as usize) * 4;
-        let src = row * rw * 4;
-        frame.rgba[dst..dst + rw * 4].copy_from_slice(&buf[src..src + rw * 4]);
+    let mut raw_r = vec![0.0f32; len];
+    let mut raw_g = vec![0.0f32; len];
+    let mut raw_b = vec![0.0f32; len];
+    let fwu = fw as usize;
+    for y in 0..sh {
+        let src_row = (py0 as usize + y) * fwu + px0 as usize;
+        let dst_row = y * sw;
+        for x in 0..sw {
+            let off = (src_row + x) * 4;
+            raw_r[dst_row + x] = f32::from(frame.rgba[off]);
+            raw_g[dst_row + x] = f32::from(frame.rgba[off + 1]);
+            raw_b[dst_row + x] = f32::from(frame.rgba[off + 2]);
+        }
+    }
+
+    // Identify 1 px exterior boundary pixels (4-adjacent to the masked region).
+    let mut is_boundary = vec![false; len];
+    let mut boundary_indices: Vec<usize> = Vec::new();
+    for y in 0..sh {
+        for x in 0..sw {
+            let idx = y * sw + x;
+            if mask[idx] {
+                continue;
+            }
+            let touches_mask = (x > 0 && mask[idx - 1])
+                || (x + 1 < sw && mask[idx + 1])
+                || (y > 0 && mask[idx - sw])
+                || (y + 1 < sh && mask[idx + sw]);
+            if touches_mask {
+                is_boundary[idx] = true;
+                boundary_indices.push(idx);
+            }
+        }
+    }
+    if boundary_indices.is_empty() {
+        return;
+    }
+
+    // Outlier-resistant boundary conditioning: channel-wise median across nearby boundary pixels
+    // in a 7x7 window rejects stray 1-3 px text/line strokes grazing an edge while preserving
+    // smooth gradients and flat backgrounds cleanly.
+    let mut r0 = raw_r.clone();
+    let mut g0 = raw_g.clone();
+    let mut b0 = raw_b.clone();
+    let mut win_r: Vec<f32> = Vec::with_capacity(25);
+    let mut win_g: Vec<f32> = Vec::with_capacity(25);
+    let mut win_b: Vec<f32> = Vec::with_capacity(25);
+    let mut min_r = f32::INFINITY;
+    let mut max_r = f32::NEG_INFINITY;
+    let mut min_g = f32::INFINITY;
+    let mut max_g = f32::NEG_INFINITY;
+    let mut min_b = f32::INFINITY;
+    let mut max_b = f32::NEG_INFINITY;
+
+    for &idx in &boundary_indices {
+        let bx = (idx % sw) as isize;
+        let by = (idx / sw) as isize;
+        win_r.clear();
+        win_g.clear();
+        win_b.clear();
+        let y_lo = (by - 3).max(0) as usize;
+        let y_hi = (by + 3).min(sh as isize - 1) as usize;
+        let x_lo = (bx - 3).max(0) as usize;
+        let x_hi = (bx + 3).min(sw as isize - 1) as usize;
+        for ny in y_lo..=y_hi {
+            let row = ny * sw;
+            for nx in x_lo..=x_hi {
+                let nidx = row + nx;
+                if is_boundary[nidx] {
+                    win_r.push(raw_r[nidx]);
+                    win_g.push(raw_g[nidx]);
+                    win_b.push(raw_b[nidx]);
+                }
+            }
+        }
+        let (mr, mg, mb) = if win_r.len() >= 3 {
+            (
+                median_f32(&mut win_r),
+                median_f32(&mut win_g),
+                median_f32(&mut win_b),
+            )
+        } else {
+            (raw_r[idx], raw_g[idx], raw_b[idx])
+        };
+        r0[idx] = mr;
+        g0[idx] = mg;
+        b0[idx] = mb;
+        min_r = min_r.min(mr);
+        max_r = max_r.max(mr);
+        min_g = min_g.min(mg);
+        max_g = max_g.max(mg);
+        min_b = min_b.min(mb);
+        max_b = max_b.max(mb);
+    }
+
+    // Fast path: flat filtered boundary (covers most solid UI backgrounds in ~0.02 ms).
+    if (max_r - min_r) <= 0.5 && (max_g - min_g) <= 0.5 && (max_b - min_b) <= 0.5 {
+        let fr = ((min_r + max_r) * 0.5).round().clamp(0.0, 255.0) as u8;
+        let fg = ((min_g + max_g) * 0.5).round().clamp(0.0, 255.0) as u8;
+        let fb = ((min_b + max_b) * 0.5).round().clamp(0.0, 255.0) as u8;
+        for y in 0..sh {
+            let src_row = y * sw;
+            let dst_row = (py0 as usize + y) * fwu + px0 as usize;
+            for x in 0..sw {
+                if mask[src_row + x] {
+                    let off = (dst_row + x) * 4;
+                    frame.rgba[off] = fr;
+                    frame.rgba[off + 1] = fg;
+                    frame.rgba[off + 2] = fb;
+                    frame.rgba[off + 3] = 255;
+                }
+            }
+        }
+        return;
+    }
+
+    // Multi-scale pyramidal harmonic solver (`∇²u = 0`) over the unified mask.
+    // Only the median-filtered 1 px boundary (`known = is_boundary`) feeds Dirichlet values into
+    // coarse levels so unrelated text 2–3 px outside the mask can never leak into the pyramid.
+    struct PyramidLevel {
+        w: usize,
+        h: usize,
+        mask: Vec<bool>,
+        known: Vec<bool>,
+        r: Vec<f32>,
+        g: Vec<f32>,
+        b: Vec<f32>,
+    }
+
+    let mut levels: Vec<PyramidLevel> = Vec::with_capacity(8);
+    levels.push(PyramidLevel {
+        w: sw,
+        h: sh,
+        mask,
+        known: is_boundary,
+        r: r0,
+        g: g0,
+        b: b0,
+    });
+
+    while levels.len() < 7 {
+        let prev = levels.last().unwrap();
+        if prev.w <= 8 && prev.h <= 8 {
+            break;
+        }
+        let nw = prev.w.div_ceil(2);
+        let nh = prev.h.div_ceil(2);
+        let nlen = nw * nh;
+        let mut nmask = vec![false; nlen];
+        let mut nknown = vec![false; nlen];
+        let mut nr = vec![0.0f32; nlen];
+        let mut ng = vec![0.0f32; nlen];
+        let mut nb = vec![0.0f32; nlen];
+        for cy in 0..nh {
+            let y0 = cy * 2;
+            let y1 = (y0 + 1).min(prev.h - 1);
+            for cx in 0..nw {
+                let x0 = cx * 2;
+                let x1 = (x0 + 1).min(prev.w - 1);
+                let coords = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+                let mut sum_r = 0.0f32;
+                let mut sum_g = 0.0f32;
+                let mut sum_b = 0.0f32;
+                let mut known_count = 0u32;
+                let mut has_mask = false;
+                for &(fx, fy) in &coords {
+                    let fi = fy * prev.w + fx;
+                    if prev.known[fi] {
+                        sum_r += prev.r[fi];
+                        sum_g += prev.g[fi];
+                        sum_b += prev.b[fi];
+                        known_count += 1;
+                    }
+                    if prev.mask[fi] {
+                        has_mask = true;
+                    }
+                }
+                let ci = cy * nw + cx;
+                if known_count > 0 {
+                    let inv = 1.0 / known_count as f32;
+                    nknown[ci] = true;
+                    nr[ci] = sum_r * inv;
+                    ng[ci] = sum_g * inv;
+                    nb[ci] = sum_b * inv;
+                } else if has_mask {
+                    nmask[ci] = true;
+                }
+            }
+        }
+        levels.push(PyramidLevel {
+            w: nw,
+            h: nh,
+            mask: nmask,
+            known: nknown,
+            r: nr,
+            g: ng,
+            b: nb,
+        });
+    }
+
+    // Initialize coarsest level masked cells to mean boundary value, then solve coarse-to-fine.
+    let top_idx = levels.len() - 1;
+    {
+        let top = &mut levels[top_idx];
+        let mut mean_r = 0.0f32;
+        let mut mean_g = 0.0f32;
+        let mut mean_b = 0.0f32;
+        let mut known_n = 0u32;
+        for i in 0..(top.w * top.h) {
+            if top.known[i] {
+                mean_r += top.r[i];
+                mean_g += top.g[i];
+                mean_b += top.b[i];
+                known_n += 1;
+            }
+        }
+        if known_n > 0 {
+            let inv = 1.0 / known_n as f32;
+            mean_r *= inv;
+            mean_g *= inv;
+            mean_b *= inv;
+        }
+        for i in 0..(top.w * top.h) {
+            if top.mask[i] {
+                top.r[i] = mean_r;
+                top.g[i] = mean_g;
+                top.b[i] = mean_b;
+            }
+        }
+        relax_harmonic(
+            top.w,
+            top.h,
+            &top.mask,
+            &top.known,
+            &mut top.r,
+            &mut top.g,
+            &mut top.b,
+            32,
+            1.5,
+        );
+    }
+
+    for lvl in (0..top_idx).rev() {
+        let (fine_slice, coarse_slice) = levels.split_at_mut(lvl + 1);
+        let fine = &mut fine_slice[lvl];
+        let coarse = &coarse_slice[0];
+        // Bilinearly upsample coarse active (mask or known) solution into masked fine cells only.
+        for fy in 0..fine.h {
+            let sy = (fy as f32 * 0.5).clamp(0.0, (coarse.h - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(coarse.h - 1);
+            let ty = sy - y0 as f32;
+            for fx in 0..fine.w {
+                let fi = fy * fine.w + fx;
+                if !fine.mask[fi] {
+                    continue;
+                }
+                let sx = (fx as f32 * 0.5).clamp(0.0, (coarse.w - 1) as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(coarse.w - 1);
+                let tx = sx - x0 as f32;
+                let samples = [
+                    (y0 * coarse.w + x0, (1.0 - tx) * (1.0 - ty)),
+                    (y0 * coarse.w + x1, tx * (1.0 - ty)),
+                    (y1 * coarse.w + x0, (1.0 - tx) * ty),
+                    (y1 * coarse.w + x1, tx * ty),
+                ];
+                let mut sr = 0.0f32;
+                let mut sg = 0.0f32;
+                let mut sb = 0.0f32;
+                let mut sw_tot = 0.0f32;
+                for (ci, w) in samples {
+                    if coarse.mask[ci] || coarse.known[ci] {
+                        sr += coarse.r[ci] * w;
+                        sg += coarse.g[ci] * w;
+                        sb += coarse.b[ci] * w;
+                        sw_tot += w;
+                    }
+                }
+                if sw_tot > 0.0 {
+                    let inv = 1.0 / sw_tot;
+                    fine.r[fi] = sr * inv;
+                    fine.g[fi] = sg * inv;
+                    fine.b[fi] = sb * inv;
+                }
+            }
+        }
+        let (iters, omega) = if lvl == 0 { (24, 1.65) } else { (16, 1.60) };
+        relax_harmonic(
+            fine.w,
+            fine.h,
+            &fine.mask,
+            &fine.known,
+            &mut fine.r,
+            &mut fine.g,
+            &mut fine.b,
+            iters,
+            omega,
+        );
+    }
+
+    let base = &levels[0];
+    for y in 0..sh {
+        let src_row = y * sw;
+        let dst_row = (py0 as usize + y) * fwu + px0 as usize;
+        for x in 0..sw {
+            let si = src_row + x;
+            if base.mask[si] {
+                let off = (dst_row + x) * 4;
+                frame.rgba[off] = base.r[si].round().clamp(0.0, 255.0) as u8;
+                frame.rgba[off + 1] = base.g[si].round().clamp(0.0, 255.0) as u8;
+                frame.rgba[off + 2] = base.b[si].round().clamp(0.0, 255.0) as u8;
+                frame.rgba[off + 3] = 255;
+            }
+        }
+    }
+}
+
+fn median_f32(vals: &mut [f32]) -> f32 {
+    let mid = vals.len() / 2;
+    vals.select_nth_unstable_by(mid, f32::total_cmp);
+    vals[mid]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relax_harmonic(
+    w: usize,
+    h: usize,
+    mask: &[bool],
+    known: &[bool],
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+    iters: usize,
+    omega: f32,
+) {
+    for _ in 0..iters {
+        for y in 0..h {
+            let row = y * w;
+            let has_up = y > 0;
+            let has_dn = y + 1 < h;
+            for x in 0..w {
+                let i = row + x;
+                if !mask[i] {
+                    continue;
+                }
+                let mut sr = 0.0f32;
+                let mut sg = 0.0f32;
+                let mut sb = 0.0f32;
+                let mut cnt = 0.0f32;
+                if x > 0 && (mask[i - 1] || known[i - 1]) {
+                    sr += r[i - 1];
+                    sg += g[i - 1];
+                    sb += b[i - 1];
+                    cnt += 1.0;
+                }
+                if x + 1 < w && (mask[i + 1] || known[i + 1]) {
+                    sr += r[i + 1];
+                    sg += g[i + 1];
+                    sb += b[i + 1];
+                    cnt += 1.0;
+                }
+                if has_up && (mask[i - w] || known[i - w]) {
+                    sr += r[i - w];
+                    sg += g[i - w];
+                    sb += b[i - w];
+                    cnt += 1.0;
+                }
+                if has_dn && (mask[i + w] || known[i + w]) {
+                    sr += r[i + w];
+                    sg += g[i + w];
+                    sb += b[i + w];
+                    cnt += 1.0;
+                }
+                if cnt > 0.0 {
+                    let inv = 1.0 / cnt;
+                    r[i] = (r[i] + omega * (sr * inv - r[i])).clamp(0.0, 255.0);
+                    g[i] = (g[i] + omega * (sg * inv - g[i])).clamp(0.0, 255.0);
+                    b[i] = (b[i] + omega * (sb * inv - b[i])).clamp(0.0, 255.0);
+                }
+            }
+        }
     }
 }
 
@@ -1414,5 +1867,110 @@ mod tests {
         let gap_px = framed.sample(16 + 130, 16 + 75);
         assert_eq!(gap_px.a, 255, "Clean Frame gap must show opaque backdrop, not hole");
         assert!(gap_px.b >= 15 && gap_px.b <= 40, "unexpected backdrop color {gap_px:?}");
+    }
+
+    #[test]
+    fn smart_erase_union_eliminates_overlap_ghosting_and_edge_text_smear() {
+        // 1. Dark solid UI background (20, 22, 26) with bright white text inside two overlapping
+        //    zones PLUS a 2 px bright text stroke grazing the outer edge of the second erase rect.
+        let w = 200u32;
+        let h = 120u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [20, 22, 26, 255];
+        }
+        let mut frame = CaptureFrame::new(w, h, rgba).unwrap();
+        let set_px = |f: &mut CaptureFrame, x: u32, y: u32, c: [u8; 4]| {
+            let off = ((y * f.width + x) * 4) as usize;
+            f.rgba[off..off + 4].copy_from_slice(&c);
+        };
+        // Dense white text blocks strictly inside rect 1 [30..110, 30..80] and rect 2 [70..150, 45..95].
+        for y in 36..74 {
+            for x in 36..104 {
+                if (x + y) % 3 == 0 {
+                    set_px(&mut frame, x, y, [245, 245, 245, 255]);
+                }
+            }
+        }
+        for y in 50..88 {
+            for x in 76..144 {
+                if (x + y) % 3 == 0 {
+                    set_px(&mut frame, x, y, [245, 245, 245, 255]);
+                }
+            }
+        }
+        // Stray 2 px white glyph grazing the clean exterior top edge of rect 2 at y=44, x=120..122.
+        set_px(&mut frame, 120, 44, [245, 245, 245, 255]);
+        set_px(&mut frame, 121, 44, [245, 245, 245, 255]);
+
+        let anns = vec![
+            Annotation::SmartErase {
+                rect: RectF::new(30.0, 30.0, 80.0, 50.0),
+            },
+            // Intervening vector annotation must NOT split the consecutive pixel SmartErase union.
+            Annotation::Arrow {
+                from: Pt::new(10.0, 10.0),
+                to: Pt::new(20.0, 20.0),
+                color: Rgba8::rgb(255, 0, 0),
+                width: 3.0,
+            },
+            Annotation::SmartErase {
+                rect: RectF::new(70.0, 45.0, 80.0, 50.0),
+            },
+        ];
+        apply_pixel_annotations(&mut frame, &anns, 0.0, 0.0);
+
+        // Every pixel inside BOTH overlapping erase rects must be clean dark background (no ghost
+        // text and no white edge smear).
+        for y in 30..80 {
+            for x in 30..110 {
+                let p = frame.sample(x, y);
+                assert!(
+                    p.r.abs_diff(20) <= 2 && p.g.abs_diff(22) <= 2 && p.b.abs_diff(26) <= 2,
+                    "rect1 pixel ({x},{y}) smeared: {p:?}"
+                );
+            }
+        }
+        for y in 45..95 {
+            for x in 70..150 {
+                let p = frame.sample(x, y);
+                assert!(
+                    p.r.abs_diff(20) <= 2 && p.g.abs_diff(22) <= 2 && p.b.abs_diff(26) <= 2,
+                    "rect2 pixel ({x},{y}) smeared: {p:?}"
+                );
+            }
+        }
+        // Exterior grazing pixel itself must remain completely untouched.
+        assert_eq!(frame.sample(120, 44), Rgba8::rgb(245, 245, 245));
+
+        // 2. Smooth horizontal gradient background + overlapping SmartErase union solves cleanly.
+        let mut grad = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = (40 + (x * 160 / w)) as u8;
+                let off = ((y * w + x) * 4) as usize;
+                grad[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let mut gframe = CaptureFrame::new(w, h, grad).unwrap();
+        // Paint black clutter inside the overlap zone.
+        for y in 40..75 {
+            for x in 50..130 {
+                set_px(&mut gframe, x, y, [0, 0, 0, 255]);
+            }
+        }
+        apply_smart_erase_union(
+            &mut gframe,
+            &[
+                RectF::new(40.0, 30.0, 60.0, 50.0),
+                RectF::new(80.0, 40.0, 60.0, 45.0),
+            ],
+        );
+        // Center of overlap (x=90, y=55) should closely match the linear gradient value (40 + 90*160/200 = 112).
+        let healed = gframe.sample(90, 55);
+        assert!(
+            healed.r.abs_diff(112) <= 6,
+            "expected smooth harmonic gradient ~112 at overlap center, got {healed:?}"
+        );
     }
 }

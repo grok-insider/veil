@@ -41,8 +41,8 @@ const LOUPE_PAD: f32 = 6.0;
 const LOUPE_W: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0;
 const LOUPE_H: f32 = LOUPE_IMG_PT + LOUPE_PAD * 2.0 + 44.0;
 
-/// Locally baked pixel patch for a committed `Redact` or `SmartErase` annotation so the full
-/// monitor texture (`screen_pixels`) stays immutable on the GPU and is never re-uploaded.
+/// Locally baked pixel patch for a connected component of `Redact` / `SmartErase` annotations so
+/// the full monitor texture (`screen_pixels`) stays immutable on the GPU and is never re-uploaded.
 pub struct RedactPatch {
     pub index: usize,
     pub rect: RectF,
@@ -50,7 +50,7 @@ pub struct RedactPatch {
 }
 
 /// Two-row contextual annotation + action toolbar dimensions for edge-flip placement.
-const BAR_W: f32 = 640.0;
+const BAR_W: f32 = 676.0;
 const BAR_H: f32 = 76.0;
 const BADGE_W: f32 = 112.0;
 const BADGE_H: f32 = 24.0;
@@ -71,6 +71,7 @@ pub struct OverlayState {
     loupe_spare: Vec<u8>,
     last_loupe_px: Option<(u32, u32)>,
     rendered_redact_rev: u64,
+    rendered_redact_exclude: Option<usize>,
     pub last_region_hint: Option<PhysicalRect>,
     pub text_edit: TextEdit,
     pub veil_opacity: f32,
@@ -97,6 +98,7 @@ impl Default for OverlayState {
             loupe_spare: Vec::new(),
             last_loupe_px: None,
             rendered_redact_rev: 0,
+            rendered_redact_exclude: None,
             last_region_hint: None,
             text_edit: TextEdit::new(""),
             veil_opacity: 0.48,
@@ -155,6 +157,7 @@ impl OverlayState {
         self.redact_patches.clear();
         self.last_loupe_px = None;
         self.rendered_redact_rev = 0;
+        self.rendered_redact_exclude = None;
         self.text_edit = TextEdit::new("");
         self.last_action = None;
         self.on_action = on_action;
@@ -165,6 +168,7 @@ impl OverlayState {
         self.redact_patches.clear();
         self.last_loupe_px = None;
         self.rendered_redact_rev = 0;
+        self.rendered_redact_exclude = None;
         self.last_region_hint = None;
         self.text_edit = TextEdit::new("");
         self.on_action = None;
@@ -214,111 +218,189 @@ impl OverlayState {
     }
 
     /// Synchronize local `redact_patches` for committed `Redact` and `SmartErase` annotations
-    /// using the exact same CPU routines as `veil-export` on each annotation's tight sub-rect.
-    /// The full-screen `screen_pixels` texture stays immutable on the GPU and is never re-uploaded;
-    /// `Spotlight` dimming is rendered directly as GPU quads in `add_annotation_layer`.
+    /// grouped by connected overlapping components and composited through the exact same
+    /// [`veil_export::apply_pixel_annotations`] pipeline used by final CPU export (1:1 GPU/CPU
+    /// parity). The full-screen `screen_pixels` texture stays immutable on the GPU and is never
+    /// re-uploaded; `Spotlight` dimming is rendered directly as GPU quads in `add_spotlight_layer`.
     pub fn sync_redacts(&mut self) {
         let Some(session) = &self.session else {
             return;
         };
-        if self.rendered_redact_rev == session.redact_revision {
+        let exclude = match session.phase {
+            SelectionPhase::MovingAnnotation { index, .. }
+                if matches!(
+                    session.annotations.get(index),
+                    Some(Annotation::Redact { .. } | Annotation::SmartErase { .. })
+                ) =>
+            {
+                Some(index)
+            }
+            _ => None,
+        };
+        if self.rendered_redact_rev == session.redact_revision
+            && self.rendered_redact_exclude == exclude
+        {
             return;
         }
         self.redact_patches.clear();
+
         let frame = &session.frame;
-        let fw = frame.width as usize;
+        let fw = frame.width;
+        let fh = frame.height;
+        let fwu = fw as usize;
+        let (sx, sy) = session.monitor.scale_xy();
+
+        struct PixelItem {
+            ann_idx: usize,
+            scaled: Annotation,
+            phys_rect: RectF,
+            x0: u32,
+            y0: u32,
+            x1: u32,
+            y1: u32,
+        }
+
+        let mut items: Vec<PixelItem> = Vec::new();
         for (idx, ann) in session.annotations.iter().enumerate() {
-            match (ann, scale_annotation_to_physical(ann, &session.monitor)) {
-                (Annotation::Redact { rect: logical, .. }, Annotation::Redact { rect, kind }) => {
-                    let x0 = (rect.x.floor().max(0.0) as u32).min(frame.width);
-                    let y0 = (rect.y.floor().max(0.0) as u32).min(frame.height);
-                    let x1 = (rect.right().ceil().max(0.0) as u32).clamp(x0, frame.width);
-                    let y1 = (rect.bottom().ceil().max(0.0) as u32).clamp(y0, frame.height);
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
-                    }
-                    let pw = x1 - x0;
-                    let ph = y1 - y0;
-                    let mut rgba = vec![0u8; (pw as usize) * (ph as usize) * 4];
-                    for row in 0..ph as usize {
-                        let src = ((y0 as usize + row) * fw + x0 as usize) * 4;
-                        let dst = row * (pw as usize) * 4;
-                        rgba[dst..dst + (pw as usize) * 4]
-                            .copy_from_slice(&frame.rgba[src..src + (pw as usize) * 4]);
-                    }
-                    let mut sub = CaptureFrame {
-                        width: pw,
-                        height: ph,
-                        rgba,
-                    };
-                    veil_export::apply_redact(
-                        &mut sub,
-                        RectF::new(0.0, 0.0, pw as f32, ph as f32),
-                        kind,
-                    );
-                    let pixels = Pixels::new();
-                    pixels.set(pw, ph, sub.rgba);
-                    self.redact_patches.push(RedactPatch {
-                        index: idx,
-                        rect: *logical,
-                        pixels,
-                    });
-                }
-                (Annotation::SmartErase { rect: logical }, Annotation::SmartErase { rect }) => {
-                    let x0 = (rect.x.floor().max(0.0) as u32).min(frame.width);
-                    let y0 = (rect.y.floor().max(0.0) as u32).min(frame.height);
-                    let x1 = (rect.right().ceil().max(0.0) as u32).clamp(x0, frame.width);
-                    let y1 = (rect.bottom().ceil().max(0.0) as u32).clamp(y0, frame.height);
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
-                    }
-                    // Include 1 px outer perimeter so `apply_smart_erase` samples the exact same
-                    // border pixels as full-frame export.
-                    let pad_x0 = x0.saturating_sub(1);
-                    let pad_y0 = y0.saturating_sub(1);
-                    let pad_x1 = (x1 + 1).min(frame.width);
-                    let pad_y1 = (y1 + 1).min(frame.height);
-                    let sw = pad_x1 - pad_x0;
-                    let sh = pad_y1 - pad_y0;
-                    let mut rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
-                    for row in 0..sh as usize {
-                        let src = ((pad_y0 as usize + row) * fw + pad_x0 as usize) * 4;
-                        let dst = row * (sw as usize) * 4;
-                        rgba[dst..dst + (sw as usize) * 4]
-                            .copy_from_slice(&frame.rgba[src..src + (sw as usize) * 4]);
-                    }
-                    let mut sub = CaptureFrame {
-                        width: sw,
-                        height: sh,
-                        rgba,
-                    };
-                    let inner_x = x0 - pad_x0;
-                    let inner_y = y0 - pad_y0;
-                    let pw = x1 - x0;
-                    let ph = y1 - y0;
-                    veil_export::apply_smart_erase(
-                        &mut sub,
-                        RectF::new(inner_x as f32, inner_y as f32, pw as f32, ph as f32),
-                    );
-                    let mut cropped = vec![0u8; (pw as usize) * (ph as usize) * 4];
-                    for row in 0..ph as usize {
-                        let src = ((inner_y as usize + row) * (sw as usize) + inner_x as usize) * 4;
-                        let dst = row * (pw as usize) * 4;
-                        cropped[dst..dst + (pw as usize) * 4]
-                            .copy_from_slice(&sub.rgba[src..src + (pw as usize) * 4]);
-                    }
-                    let pixels = Pixels::new();
-                    pixels.set(pw, ph, cropped);
-                    self.redact_patches.push(RedactPatch {
-                        index: idx,
-                        rect: *logical,
-                        pixels,
-                    });
-                }
-                _ => {}
+            if Some(idx) == exclude {
+                continue;
             }
+            if !matches!(ann, Annotation::Redact { .. } | Annotation::SmartErase { .. }) {
+                continue;
+            }
+            let scaled = scale_annotation_to_physical(ann, &session.monitor);
+            let phys_rect = match &scaled {
+                Annotation::Redact { rect, .. } | Annotation::SmartErase { rect } => *rect,
+                _ => continue,
+            };
+            let x0 = (phys_rect.x.floor().max(0.0) as u32).min(fw);
+            let y0 = (phys_rect.y.floor().max(0.0) as u32).min(fh);
+            let x1 = (phys_rect.right().ceil().max(0.0) as u32).clamp(x0, fw);
+            let y1 = (phys_rect.bottom().ceil().max(0.0) as u32).clamp(y0, fh);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            items.push(PixelItem {
+                ann_idx: idx,
+                scaled,
+                phys_rect,
+                x0,
+                y0,
+                x1,
+                y1,
+            });
+        }
+
+        // Partition into connected components (touching within 4 px, matching the 3 px boundary
+        // shell of `apply_smart_erase_union`) so overlapping Redact/SmartErase layers compose
+        // sequentially and never read stale original pixels underneath earlier erasures.
+        let n = items.len();
+        let mut visited = vec![false; n];
+        let mut queue = Vec::with_capacity(n);
+        let mut members = Vec::with_capacity(n);
+
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            visited[i] = true;
+            queue.clear();
+            members.clear();
+            queue.push(i);
+            while let Some(cur) = queue.pop() {
+                members.push(cur);
+                let a = items[cur].phys_rect;
+                for j in 0..n {
+                    if !visited[j] {
+                        let b = items[j].phys_rect;
+                        const MARGIN: f32 = 4.0;
+                        if a.x - MARGIN <= b.right()
+                            && a.right() + MARGIN >= b.x
+                            && a.y - MARGIN <= b.bottom()
+                            && a.bottom() + MARGIN >= b.y
+                        {
+                            visited[j] = true;
+                            queue.push(j);
+                        }
+                    }
+                }
+            }
+            // Restore original z-order inside this connected component.
+            members.sort_unstable();
+
+            let mut ux0 = fw;
+            let mut uy0 = fh;
+            let mut ux1 = 0u32;
+            let mut uy1 = 0u32;
+            let mut comp_anns: Vec<Annotation> = Vec::with_capacity(members.len());
+            for &mi in &members {
+                let it = &items[mi];
+                ux0 = ux0.min(it.x0);
+                uy0 = uy0.min(it.y0);
+                ux1 = ux1.max(it.x1);
+                uy1 = uy1.max(it.y1);
+                comp_anns.push(it.scaled.clone());
+            }
+            if ux1 <= ux0 || uy1 <= uy0 {
+                continue;
+            }
+
+            // Include 3 px exterior padding so `apply_smart_erase_union`'s median boundary filter
+            // sees the exact same exterior pixels as full-frame CPU export.
+            const PAD: u32 = 3;
+            let pad_x0 = ux0.saturating_sub(PAD);
+            let pad_y0 = uy0.saturating_sub(PAD);
+            let pad_x1 = (ux1 + PAD).min(fw);
+            let pad_y1 = (uy1 + PAD).min(fh);
+            let sw = pad_x1 - pad_x0;
+            let sh = pad_y1 - pad_y0;
+            let mut rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
+            for row in 0..sh as usize {
+                let src = ((pad_y0 as usize + row) * fwu + pad_x0 as usize) * 4;
+                let dst = row * (sw as usize) * 4;
+                rgba[dst..dst + (sw as usize) * 4]
+                    .copy_from_slice(&frame.rgba[src..src + (sw as usize) * 4]);
+            }
+            let mut sub = CaptureFrame {
+                width: sw,
+                height: sh,
+                rgba,
+            };
+            veil_export::apply_pixel_annotations(
+                &mut sub,
+                &comp_anns,
+                pad_x0 as f32,
+                pad_y0 as f32,
+            );
+
+            let inner_x = (ux0 - pad_x0) as usize;
+            let inner_y = (uy0 - pad_y0) as usize;
+            let pw = ux1 - ux0;
+            let ph = uy1 - uy0;
+            let mut cropped = vec![0u8; (pw as usize) * (ph as usize) * 4];
+            for row in 0..ph as usize {
+                let src = ((inner_y + row) * (sw as usize) + inner_x) * 4;
+                let dst = row * (pw as usize) * 4;
+                cropped[dst..dst + (pw as usize) * 4]
+                    .copy_from_slice(&sub.rgba[src..src + (pw as usize) * 4]);
+            }
+            let pixels = Pixels::new();
+            pixels.set(pw, ph, cropped);
+            let patch_index = items[members[0]].ann_idx;
+            let logical_rect = RectF::new(
+                ux0 as f32 / sx,
+                uy0 as f32 / sy,
+                pw as f32 / sx,
+                ph as f32 / sy,
+            );
+            self.redact_patches.push(RedactPatch {
+                index: patch_index,
+                rect: logical_rect,
+                pixels,
+            });
         }
         self.rendered_redact_rev = session.redact_revision;
+        self.rendered_redact_exclude = exclude;
     }
 
     pub fn commit_inline_text(&mut self) {
@@ -368,10 +450,16 @@ fn cursor_for(state: &OverlayState) -> Cursor {
     match session.phase {
         SelectionPhase::Adjusting { handle, .. } => handle_cursor(handle),
         SelectionPhase::MovingAnnotation { .. } => Cursor::Grabbing,
-        SelectionPhase::Drawing { .. } => Cursor::Crosshair,
+        SelectionPhase::Drawing { .. } | SelectionPhase::Erasing { .. } => Cursor::Crosshair,
         SelectionPhase::Selected => {
             if session.active_tool == Tool::Text {
                 Cursor::Text
+            } else if session.active_tool == Tool::Eraser {
+                if session.hovered_erasable().is_some() {
+                    Cursor::Pointer
+                } else {
+                    Cursor::Crosshair
+                }
             } else if session.active_tool != Tool::Select {
                 Cursor::Crosshair
             } else if session.hovered_annotation().is_some() {
@@ -412,6 +500,26 @@ fn build_vector_shape(session: &SelectionSession, crop: RectF) -> Shape {
     }
     if let Some(draft) = &session.draft {
         shape = push_annotation_shape(shape, draft, crop, false);
+    }
+    // Sleek Excalidraw-style swipe trail while dragging with the canvas Eraser tool.
+    if let SelectionPhase::Erasing { trail, .. } = &session.phase
+        && trail.len() >= 2
+    {
+        let outline = freehand_outline(trail, 5.0, false);
+        if outline.len() >= 3 {
+            let mapped: Vec<[f32; 2]> = outline
+                .into_iter()
+                .map(|p| [p.x - crop.x, p.y - crop.y])
+                .collect();
+            let path = Path::new().polygon(mapped);
+            let trail_col = Color {
+                r: 0.90,
+                g: 0.34,
+                b: 0.36,
+                a: 0.48,
+            };
+            shape = shape.fill_path(&path, trail_col);
+        }
     }
     shape
 }
@@ -569,6 +677,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                         | SelectionPhase::Adjusting { .. }
                         | SelectionPhase::Drawing { .. }
                         | SelectionPhase::MovingAnnotation { .. }
+                        | SelectionPhase::Erasing { .. }
                 )
             {
                 return;
@@ -576,17 +685,23 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             let pt = Pt::new(ev.x, ev.y);
             if session.phase == SelectionPhase::Selected {
                 let prev_cursor = cursor_for(s);
-                let prev_hover = s
-                    .session
-                    .as_ref()
-                    .map(|sess| (sess.hovered_annotation(), sess.hovered_handle()));
+                let prev_hover = s.session.as_ref().map(|sess| {
+                    (
+                        sess.hovered_annotation(),
+                        sess.hovered_erasable(),
+                        sess.hovered_handle(),
+                    )
+                });
                 if let Some(sess) = &mut s.session {
                     sess.on_pointer_move(pt);
                 }
-                let next_hover = s
-                    .session
-                    .as_ref()
-                    .map(|sess| (sess.hovered_annotation(), sess.hovered_handle()));
+                let next_hover = s.session.as_ref().map(|sess| {
+                    (
+                        sess.hovered_annotation(),
+                        sess.hovered_erasable(),
+                        sess.hovered_handle(),
+                    )
+                });
                 if cursor_for(s) == prev_cursor && next_hover == prev_hover {
                     tx.live_only();
                 } else {
@@ -696,15 +811,10 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 .pixels_fit(&state.screen_pixels, SurfaceFit::Fill),
         );
 
-    // Local baked Redact / SmartErase patches (immutable `screen_pixels` stays untouched on GPU).
-    let moving_idx = match session.phase {
-        SelectionPhase::MovingAnnotation { index, .. } => Some(index),
-        _ => None,
-    };
+    // Local baked Redact / SmartErase component patches (`screen_pixels` stays immutable on GPU;
+    // any currently dragged pixel annotation is excluded inside `sync_redacts` so overlapping
+    // peers remain visible while dragging).
     for patch in &state.redact_patches {
-        if moving_idx == Some(patch.index) {
-            continue;
-        }
         root = root.child(
             el().key(format!("redact-patch-{}", patch.index))
                 .pin(Some(patch.rect.x), Some(patch.rect.y), None, None)
@@ -726,6 +836,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             SelectionPhase::Selected
                 | SelectionPhase::Drawing { .. }
                 | SelectionPhase::MovingAnnotation { .. }
+                | SelectionPhase::Erasing { .. }
         ) {
             let extra_w = (if state.ocr_enabled { 66.0 } else { 0.0 })
                 + (if state.upload_enabled { 66.0 } else { 0.0 })
@@ -1164,6 +1275,93 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
         ));
     }
 
+    // 3. Canvas Eraser mode: Garnet red hover / swipe-to-erase live previews.
+    let garnet = theme::rgba8_to_color(PALETTE_6[0]);
+    if let SelectionPhase::Erasing { pending, .. } = &session.phase {
+        for (pos, &idx) in pending.iter().enumerate() {
+            let Some(ann) = session.annotations.get(idx) else {
+                continue;
+            };
+            let raw = annotation_bounds(ann);
+            let pad = 4.0;
+            let b = RectF::new(raw.x - pad, raw.y - pad, raw.w + pad * 2.0, raw.h + pad * 2.0);
+            root = root.child(
+                el().key(format!("ann-erase-pending-{idx}"))
+                    .pin(Some(b.x), Some(b.y), None, None)
+                    .size(b.w.max(1.0), b.h.max(1.0))
+                    .radius(2.0)
+                    .fill(Color {
+                        r: garnet.r,
+                        g: garnet.g,
+                        b: garnet.b,
+                        a: 0.16,
+                    })
+                    .border(1.5, garnet),
+            );
+            if pos + 1 == pending.len() {
+                let (tx, ty) = place_tag(b);
+                let tag = if pending.len() > 1 {
+                    format!("Erase {} items", pending.len())
+                } else {
+                    format!("Erase {}", ann.kind_label())
+                };
+                root = root.child(floating_shadow(
+                    row()
+                        .key("ann-erase-tag")
+                        .pin(Some(tx), Some(ty), None, None)
+                        .h(18.0)
+                        .px(6.0)
+                        .center()
+                        .radius(theme::RADIUS_KEYCAP)
+                        .fill(p.surface)
+                        .border(1.0, garnet)
+                        .child(text(tag).font(theme::KEYCAP).color(garnet)),
+                    p,
+                ));
+            }
+        }
+    } else if session.active_tool == Tool::Eraser
+        && session.phase == SelectionPhase::Selected
+        && let Some(idx) = session.hovered_erasable()
+        && let Some(ann) = session.annotations.get(idx)
+    {
+        let raw = annotation_bounds(ann);
+        let pad = 4.0;
+        let b = RectF::new(raw.x - pad, raw.y - pad, raw.w + pad * 2.0, raw.h + pad * 2.0);
+        root = root.child(
+            el().key("ann-erase-hover")
+                .pin(Some(b.x), Some(b.y), None, None)
+                .size(b.w.max(1.0), b.h.max(1.0))
+                .radius(2.0)
+                .fill(Color {
+                    r: garnet.r,
+                    g: garnet.g,
+                    b: garnet.b,
+                    a: 0.10,
+                })
+                .border(1.5, garnet)
+                .border_dash(5.0, 3.0),
+        );
+        let (tx, ty) = place_tag(b);
+        root = root.child(floating_shadow(
+            row()
+                .key("ann-erase-tag")
+                .pin(Some(tx), Some(ty), None, None)
+                .h(18.0)
+                .px(6.0)
+                .center()
+                .radius(theme::RADIUS_KEYCAP)
+                .fill(p.surface)
+                .border(1.0, garnet)
+                .child(
+                    text(format!("{} · Erase", ann.kind_label()))
+                        .font(theme::KEYCAP)
+                        .color(garnet),
+                ),
+            p,
+        ));
+    }
+
     root
 }
 
@@ -1431,7 +1629,8 @@ fn tool_icon(tool: Tool) -> &'static Icon {
         Tool::Text => &theme::ICON_TEXT,
         Tool::Step => &theme::ICON_STEP,
         Tool::Spotlight => &theme::ICON_SPOTLIGHT,
-        Tool::SmartErase => &theme::ICON_ERASE,
+        Tool::SmartErase => &theme::ICON_HEAL,
+        Tool::Eraser => &theme::ICON_ERASE,
     }
 }
 
@@ -2314,8 +2513,12 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
                 session.select_tool(Tool::Spotlight);
                 true
             }
-            "9" | "e" | "E" => {
+            "9" | "w" | "W" => {
                 session.select_tool(Tool::SmartErase);
+                true
+            }
+            "0" | "e" | "E" => {
+                session.select_tool(Tool::Eraser);
                 true
             }
             "k" | "K" => {
@@ -2644,7 +2847,97 @@ mod tests {
         assert!(rt.find("tool-Select").is_some());
         assert!(rt.find("tool-Pen").is_some());
         assert!(rt.find("tool-Highlight").is_some());
+        assert!(rt.find("tool-Heal").is_some());
+        assert!(rt.find("tool-Eraser").is_some());
         assert!(rt.find("btn-copy").is_some());
+        assert!(rt.live_only_warnings().is_empty());
+    }
+
+    #[test]
+    fn overlapping_smart_erase_composites_and_canvas_eraser_swipes_atomically() {
+        let mut rt = make_runtime();
+        // Select a region.
+        rt.pointer_down(80.0, 60.0);
+        rt.pointer_move(820.0, 540.0);
+        rt.pointer_up(820.0, 540.0);
+        rt.frame(0.0);
+
+        // 1. Draw two overlapping SmartErase (`9`) rects -> merged into ONE composited GPU patch.
+        rt.key(KeyEvent {
+            key: Key::Text("9".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(180.0, 180.0);
+        rt.pointer_move(320.0, 260.0);
+        rt.pointer_up(320.0, 260.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.redact_patches.len(), 1);
+
+        rt.pointer_down(260.0, 210.0);
+        rt.pointer_move(400.0, 290.0);
+        rt.pointer_up(400.0, 290.0);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.redact_patches.len(),
+            1,
+            "overlapping SmartErase annotations must composite into one unified patch"
+        );
+
+        // 2. Draw an Arrow (`1`) and a Rect (`2`) on the canvas.
+        rt.key(KeyEvent {
+            key: Key::Text("1".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(480.0, 180.0);
+        rt.pointer_move(600.0, 180.0);
+        rt.pointer_up(600.0, 180.0);
+        rt.frame(0.0);
+
+        rt.key(KeyEvent {
+            key: Key::Text("2".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(500.0, 260.0);
+        rt.pointer_move(620.0, 340.0);
+        rt.pointer_up(620.0, 340.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 4);
+
+        // 3. Switch to Canvas Eraser (`E`), hover Arrow -> red hover outline appears.
+        rt.key(KeyEvent {
+            key: Key::Text("e".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_move(540.0, 180.0);
+        rt.frame(0.0);
+        assert!(rt.find("ann-erase-hover").is_some());
+        assert!(rt.find("ann-erase-tag").is_some());
+
+        // 4. Swipe across BOTH the Arrow (y=180) and the Rect border (y=260).
+        rt.pointer_down(540.0, 180.0);
+        rt.pointer_move(540.0, 260.0);
+        rt.frame(0.0);
+        // Live preview shows both pending deletions before release, annotations still intact.
+        assert!(rt.find("ann-erase-pending-2").is_some());
+        assert!(rt.find("ann-erase-pending-3").is_some());
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 4);
+
+        // Release -> both erased atomically.
+        rt.pointer_up(540.0, 260.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+
+        // Single Ctrl+Z restores BOTH erased components at once!
+        rt.key(KeyEvent {
+            key: Key::Command('z'),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 4);
         assert!(rt.live_only_warnings().is_empty());
     }
 }

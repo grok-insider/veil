@@ -115,7 +115,7 @@ pub const PALETTE_6: [Rgba8; 6] = [
 /// Quick stroke width presets (S / M / L).
 pub const STROKE_PRESETS: [f32; 3] = [2.0, 3.5, 6.5];
 
-/// The 9 annotation tools + `Select` mode.
+/// The 10 annotation/edit tools + `Select` mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     #[default]
@@ -129,10 +129,11 @@ pub enum Tool {
     Step,
     Spotlight,
     SmartErase,
+    Eraser,
 }
 
 impl Tool {
-    pub const ALL_DRAW: [Tool; 9] = [
+    pub const ALL_DRAW: [Tool; 10] = [
         Tool::Arrow,
         Tool::Rect,
         Tool::Freehand,
@@ -142,6 +143,7 @@ impl Tool {
         Tool::Step,
         Tool::Spotlight,
         Tool::SmartErase,
+        Tool::Eraser,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -155,7 +157,8 @@ impl Tool {
             Self::Text => "Text",
             Self::Step => "Step",
             Self::Spotlight => "Spot",
-            Self::SmartErase => "Erase",
+            Self::SmartErase => "Heal",
+            Self::Eraser => "Eraser",
         }
     }
 
@@ -171,6 +174,7 @@ impl Tool {
             Self::Step => "7",
             Self::Spotlight => "8",
             Self::SmartErase => "9",
+            Self::Eraser => "E",
         }
     }
 
@@ -185,7 +189,8 @@ impl Tool {
             Self::Text => "Inline text (Tab: background pill)",
             Self::Step => "Numbered step badge",
             Self::Spotlight => "Spotlight highlight (dims outside)",
-            Self::SmartErase => "Smart erase (seamless fill)",
+            Self::SmartErase => "Smart heal background (seamless pixel fill)",
+            Self::Eraser => "Erase canvas annotations (click or drag across)",
         }
     }
 }
@@ -285,7 +290,7 @@ impl Annotation {
             Self::Text { .. } => "Text",
             Self::Step { .. } => "Step",
             Self::Spotlight { .. } => "Spotlight",
-            Self::SmartErase { .. } => "Erase",
+            Self::SmartErase { .. } => "Heal",
         }
     }
 }
@@ -294,6 +299,8 @@ impl Annotation {
 pub enum Command {
     Push(Annotation),
     Remove { index: usize, annotation: Annotation },
+    /// Atomic batch deletion (entries sorted ascending by original `index`).
+    RemoveBatch(Vec<(usize, Annotation)>),
     Replace { index: usize, old: Annotation, new: Annotation },
 }
 
@@ -403,6 +410,12 @@ impl Document {
                 let idx = (*index).min(self.annotations.len());
                 self.annotations.insert(idx, annotation.clone());
             }
+            Command::RemoveBatch(items) => {
+                for (index, annotation) in items {
+                    let idx = (*index).min(self.annotations.len());
+                    self.annotations.insert(idx, annotation.clone());
+                }
+            }
             Command::Replace { index, old, .. } => {
                 if let Some(slot) = self.annotations.get_mut(*index) {
                     *slot = old.clone();
@@ -424,6 +437,13 @@ impl Document {
             Command::Remove { index, .. } => {
                 if *index < self.annotations.len() {
                     self.annotations.remove(*index);
+                }
+            }
+            Command::RemoveBatch(items) => {
+                for (index, _) in items.iter().rev() {
+                    if *index < self.annotations.len() {
+                        self.annotations.remove(*index);
+                    }
                 }
             }
             Command::Replace { index, new, .. } => {
