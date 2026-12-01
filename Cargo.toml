@@ -84,5 +84,8 @@ opt-level = 3
 [profile.release.package.veil-export]
 opt-level = 3
 
+[profile.release.package.veil-platform]
+opt-level = 3
+
 [profile.release.package.tiny-skia]
 opt-level = 3

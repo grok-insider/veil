@@ -21,7 +21,9 @@ pub fn send_to_syl(png_bytes: &[u8], prompt: &str) -> Result<PathBuf, PlatformEr
 
     // Open Syl's Spotlight overlay if available and pass the screenshot path via `syl ask` in background.
     let prompt_text = format!("{} {}", prompt.trim(), path.display());
-    let spawned = Command::new("syl")
+    let mut ask_cmd = Command::new("syl");
+    crate::hide_console(&mut ask_cmd);
+    let spawned = ask_cmd
         .arg("ask")
         .arg(&prompt_text)
         .stdin(Stdio::null())
@@ -31,7 +33,9 @@ pub fn send_to_syl(png_bytes: &[u8], prompt: &str) -> Result<PathBuf, PlatformEr
 
     match spawned {
         Ok(_) => {
-            let _ = Command::new("syl")
+            let mut toggle_cmd = Command::new("syl");
+            crate::hide_console(&mut toggle_cmd);
+            let _ = toggle_cmd
                 .arg("toggle-overlay")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

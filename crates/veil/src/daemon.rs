@@ -120,42 +120,7 @@ fn capture_with_windows(
     Result<Vec<MonitorCapture>, veil_platform::PlatformError>,
     std::collections::HashMap<String, Vec<veil_core::WindowCandidate>>,
 ) {
-    #[cfg(target_os = "linux")]
-    {
-        let hypr_mons = hyprland::monitors();
-        std::thread::scope(|scope| {
-            let win_handle = scope.spawn(|| {
-                if config.capture.window_snap {
-                    match &hypr_mons {
-                        Some(mons) => hyprland::visible_windows_for_monitors(mons),
-                        None => hyprland::visible_windows_by_monitor(),
-                    }
-                } else {
-                    Default::default()
-                }
-            });
-            let cap_res = veil_platform::capture_outputs(
-                config.capture.include_cursor,
-                None,
-                hypr_mons.as_deref(),
-            );
-            (cap_res, win_handle.join().unwrap_or_default())
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::thread::scope(|scope| {
-            let win_handle = scope.spawn(|| {
-                if config.capture.window_snap {
-                    veil_platform::visible_windows_by_monitor()
-                } else {
-                    Default::default()
-                }
-            });
-            let cap_res = veil_platform::capture_outputs(config.capture.include_cursor, None);
-            (cap_res, win_handle.join().unwrap_or_default())
-        })
-    }
+    veil_platform::capture_with_windows(config.capture.include_cursor, config.capture.window_snap)
 }
 
 #[derive(Clone)]
@@ -262,7 +227,8 @@ impl DaemonContext {
                 match encode_image(&f, veil_core::ImageFormat::Png, 92)
                     .map_err(|e| e.to_string())
                     .and_then(|bytes| {
-                        clipboard::copy_bytes("image/png", &bytes).map_err(|e| e.to_string())
+                        clipboard::copy_png_with_rgba(&bytes, f.width, f.height, &f.rgba)
+                            .map_err(|e| e.to_string())
                     }) {
                     Ok(()) => ctx_thread.show_toast(
                         "Copied pinned image",
@@ -316,6 +282,7 @@ impl DaemonContext {
                 st.clear();
             });
         }
+        crate::startup::trim_heap();
     }
 
     fn restore_all_pins(&self) {
@@ -591,6 +558,7 @@ impl DaemonContext {
                 Ok(None) => {}
                 Err(err) => ctx.show_toast("Capture failed", err, None, true),
             }
+            crate::startup::trim_heap();
         });
     }
 
@@ -718,7 +686,8 @@ fn save_rendered_frame(
             encode_image(&rendered, veil_core::ImageFormat::Png, 92)
                 .map_err(|e| e.to_string())?
         };
-        clipboard::copy_bytes("image/png", &png_bytes).map_err(|e| e.to_string())?;
+        clipboard::copy_png_with_rgba(&png_bytes, rendered.width, rendered.height, &rendered.rgba)
+            .map_err(|e| e.to_string())?;
     }
     Ok(ActionReport {
         title: format!("Saved {dims}"),
@@ -775,7 +744,8 @@ pub fn execute_action(
             let dims = format!("{} × {}", rendered.width, rendered.height);
             let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
                 .map_err(|e| e.to_string())?;
-            clipboard::copy_bytes("image/png", &png_bytes).map_err(|e| e.to_string())?;
+            clipboard::copy_png_with_rgba(&png_bytes, rendered.width, rendered.height, &rendered.rgba)
+            .map_err(|e| e.to_string())?;
             Ok(Some(ActionReport {
                 title: format!("Copied {dims}"),
                 subtitle: "PNG ready on clipboard".into(),
@@ -873,7 +843,12 @@ pub fn execute_action(
             let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
                 .map_err(|e| e.to_string())?;
-            let _ = clipboard::copy_bytes("image/png", &png_bytes);
+            let _ = clipboard::copy_png_with_rgba(
+                &png_bytes,
+                rendered.width,
+                rendered.height,
+                &rendered.rgba,
+            );
             let path = syl::send_to_syl(&png_bytes, &config.syl.prompt).map_err(|e| e.to_string())?;
             Ok(Some(ActionReport {
                 title: "Sent to Syl".into(),
@@ -1281,7 +1256,12 @@ fn present_captures(
                                 && let Ok(png) =
                                     encode_image(&p.frame, veil_core::ImageFormat::Png, 92)
                             {
-                                let _ = clipboard::copy_bytes("image/png", &png);
+                                let _ = clipboard::copy_png_with_rgba(
+                                    &png,
+                                    p.frame.width,
+                                    p.frame.height,
+                                    &p.frame.rgba,
+                                );
                             }
                         }
                         Ok(None) => {}
@@ -1988,7 +1968,7 @@ pub fn run_standalone_pin_frame(frame: Arc<CaptureFrame>) -> Result<(), String> 
     });
     let on_copy: pin::PinCopyCallback = Arc::new(move |f| {
         if let Ok(bytes) = encode_image(&f, veil_core::ImageFormat::Png, 92) {
-            let _ = clipboard::copy_bytes("image/png", &bytes);
+            let _ = clipboard::copy_png_with_rgba(&bytes, f.width, f.height, &f.rgba);
         }
     });
     let on_close: pin::PinCloseCallback = Arc::new(move || {

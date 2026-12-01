@@ -31,7 +31,9 @@ impl OcrPort for CommandOcr {
         let Some((bin, args)) = parts.split_first() else {
             return Err(PlatformError::Ocr("empty OCR command in config".into()));
         };
-        let mut child = Command::new(bin)
+        let mut cmd = Command::new(bin);
+        crate::hide_console(&mut cmd);
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

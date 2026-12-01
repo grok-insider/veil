@@ -235,6 +235,7 @@ impl ActiveRecording {
         };
 
         let mut cmd = Command::new("ffmpeg");
+        crate::hide_console(&mut cmd);
         cmd.args([
             "-y",
             "-f",
@@ -416,7 +417,9 @@ pub fn convert_mp4_to_gif(input_mp4: &Path, output_gif: &Path, fps: u32) -> Resu
     let filter = format!(
         "fps={fps},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
     );
-    let out = Command::new("ffmpeg")
+    let mut cmd = Command::new("ffmpeg");
+    crate::hide_console(&mut cmd);
+    let out = cmd
         .arg("-y")
         .arg("-i")
         .arg(input_mp4)

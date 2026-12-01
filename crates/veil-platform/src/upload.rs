@@ -57,6 +57,7 @@ impl UploadPort for CurlUpload {
         };
 
         let mut cmd = Command::new("curl");
+        crate::hide_console(&mut cmd);
         cmd.arg("-fsS")
             .arg("-X")
             .arg(self.config.method.to_uppercase())

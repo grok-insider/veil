@@ -15,10 +15,38 @@ pub mod wayland;
 pub mod windows;
 
 use std::collections::HashMap;
+use std::process::Command;
 use std::sync::Arc;
 
 use thiserror::Error;
 use veil_core::{CaptureFrame, MonitorGeometry, PhysicalRect, WindowCandidate};
+
+/// Suppress flashing black console windows when spawning background CLI tools
+/// (`ffmpeg`, `tesseract`, `curl`, `syl`) on Windows.
+pub(crate) fn hide_console(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Early OS-specific process initialization (e.g. Per-Monitor-V2 DPI awareness on Windows).
+pub fn prepare_process() {
+    #[cfg(target_os = "windows")]
+    windows::prepare_process();
+}
+
+/// Ask the OS allocator/memory manager to return freed multi-MB capture pages when idle.
+pub fn trim_heap() {
+    #[cfg(target_os = "windows")]
+    windows::trim_heap();
+}
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -187,4 +215,48 @@ pub fn capture_outputs(
     only_output: Option<&str>,
 ) -> Result<Vec<MonitorCapture>, PlatformError> {
     windows::capture_outputs(include_cursor, only_output)
+}
+
+/// Capture all outputs and (optionally) visible window snap candidates in parallel,
+/// sharing a single monitor enumeration pass on both Linux and Windows.
+pub fn capture_with_windows(
+    include_cursor: bool,
+    window_snap: bool,
+) -> (
+    Result<Vec<MonitorCapture>, PlatformError>,
+    HashMap<String, Vec<WindowCandidate>>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let hypr_mons = hyprland::monitors();
+        std::thread::scope(|scope| {
+            let win_handle = scope.spawn(|| {
+                if window_snap {
+                    match &hypr_mons {
+                        Some(mons) => hyprland::visible_windows_for_monitors(mons),
+                        None => hyprland::visible_windows_by_monitor(),
+                    }
+                } else {
+                    Default::default()
+                }
+            });
+            let cap_res = capture_outputs(include_cursor, None, hypr_mons.as_deref());
+            (cap_res, win_handle.join().unwrap_or_default())
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let win_mons = windows::enumerate_win_monitors();
+        std::thread::scope(|scope| {
+            let win_handle = scope.spawn(|| {
+                if window_snap {
+                    windows::visible_windows_for_monitors(&win_mons)
+                } else {
+                    Default::default()
+                }
+            });
+            let cap_res = windows::capture_outputs_for_monitors(&win_mons, include_cursor, None);
+            (cap_res, win_handle.join().unwrap_or_default())
+        })
+    }
 }

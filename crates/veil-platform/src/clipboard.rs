@@ -31,6 +31,33 @@ pub fn copy_text(text: &str) -> Result<(), PlatformError> {
     copy_bytes("text/plain;charset=utf-8", text.as_bytes())
 }
 
+/// Write an already-encoded PNG alongside its source RGBA8 pixels to the clipboard.
+///
+/// On Windows this writes both the registered `"PNG"` format and universal `CF_DIB`
+/// directly from `rgba`, completely eliminating the redundant PNG->RGBA decode pass.
+pub fn copy_png_with_rgba(
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), PlatformError> {
+    if let Some(mock_path) = std::env::var_os("VEIL_CLIPBOARD_MOCK").filter(|s| !s.is_empty()) {
+        fs::write(&mock_path, png_bytes)
+            .map_err(|e| PlatformError::Clipboard(format!("mock write failed: {e}")))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        win32_clip::copy_png_with_rgba(png_bytes, width, height, rgba)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (width, height, rgba);
+        wayland_clip::copy_bytes("image/png", png_bytes)
+    }
+}
+
 /// Read PNG image bytes from the system clipboard.
 /// Respects `VEIL_CLIPBOARD_MOCK=<file>` for deterministic tests.
 pub fn read_png() -> Result<Vec<u8>, PlatformError> {
@@ -106,39 +133,68 @@ mod wayland_clip {
     }
 }
 
-/// Encode RGBA8 pixels into a standard 32-bit bottom-up Win32 `CF_DIB` (`BITMAPINFOHEADER` + BGRA).
-pub fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PlatformError> {
-    let expected = (width as usize)
+/// Exact byte length of a 32-bit `CF_DIB` (`BITMAPINFOHEADER` + BGRA) payload for `width x height`.
+pub fn dib_byte_len(width: u32, height: u32) -> Result<usize, PlatformError> {
+    const HEADER_LEN: usize = 40;
+    let pixels = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| PlatformError::Clipboard("DIB dimensions overflow".into()))?;
-    if width == 0 || height == 0 || rgba.len() < expected {
+    HEADER_LEN
+        .checked_add(pixels)
+        .ok_or_else(|| PlatformError::Clipboard("DIB size overflow".into()))
+}
+
+/// Write RGBA8 pixels into a pre-allocated 32-bit bottom-up Win32 `CF_DIB` slice
+/// (`out.len() >= dib_byte_len(width, height)`), using auto-vectorized 4-byte chunk swizzles.
+pub fn write_rgba_to_dib(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    out: &mut [u8],
+) -> Result<(), PlatformError> {
+    const HEADER_LEN: usize = 40;
+    let total = dib_byte_len(width, height)?;
+    let expected = total - HEADER_LEN;
+    if width == 0 || height == 0 || rgba.len() < expected || out.len() < total {
         return Err(PlatformError::Clipboard("invalid RGBA buffer for DIB".into()));
     }
-    let header_len = 40usize;
-    let mut out = Vec::with_capacity(header_len + expected);
-    out.extend_from_slice(&(header_len as u32).to_le_bytes()); // biSize
-    out.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
-    out.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
-    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
-    out.extend_from_slice(&(expected as u32).to_le_bytes()); // biSizeImage
-    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
-    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    out[0..HEADER_LEN].fill(0);
+    out[0..4].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes()); // biSize
+    out[4..8].copy_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    out[8..12].copy_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    out[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+    // biCompression = BI_RGB (0) already zeroed
+    out[20..24].copy_from_slice(&(expected as u32).to_le_bytes()); // biSizeImage
 
     let row_bytes = (width as usize) * 4;
-    for y in (0..height as usize).rev() {
-        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-        for px in row.as_chunks::<4>().0 {
-            out.push(px[2]); // B
-            out.push(px[1]); // G
-            out.push(px[0]); // R
-            out.push(px[3]); // A
+    let dst_pixels = &mut out[HEADER_LEN..total];
+    for dst_y in 0..height as usize {
+        let src_y = (height as usize) - 1 - dst_y;
+        let srow = &rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
+        let drow = &mut dst_pixels[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+        for (s, d) in srow
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(drow.as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = s[3]; // A
         }
     }
+    Ok(())
+}
+
+/// Encode RGBA8 pixels into a standard 32-bit bottom-up Win32 `CF_DIB` (`BITMAPINFOHEADER` + BGRA)
+/// using a pre-allocated buffer and auto-vectorized 4-byte chunk swizzles (zero per-byte `push`).
+pub fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    let total = dib_byte_len(width, height)?;
+    let mut out = vec![0u8; total];
+    write_rgba_to_dib(width, height, rgba, &mut out)?;
     Ok(out)
 }
 
@@ -226,6 +282,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), PlatformError> {
 mod win32_clip {
     use std::io::Cursor;
     use std::ptr::{copy_nonoverlapping, null_mut};
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::GlobalFree;
@@ -238,7 +295,7 @@ mod win32_clip {
     };
     use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 
-    use super::{dib_to_rgba, rgba_to_dib};
+    use super::{dib_byte_len, dib_to_rgba, write_rgba_to_dib};
     use crate::PlatformError;
 
     struct ClipboardGuard;
@@ -266,8 +323,11 @@ mod win32_clip {
     }
 
     fn png_clipboard_format() -> u32 {
-        let name: Vec<u16> = "PNG\0".encode_utf16().collect();
-        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        static FMT: OnceLock<u32> = OnceLock::new();
+        *FMT.get_or_init(|| {
+            const PNG_WIDE: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+            unsafe { RegisterClipboardFormatW(PNG_WIDE.as_ptr()) }
+        })
     }
 
     fn set_global_bytes(format: u32, data: &[u8]) -> Result<(), PlatformError> {
@@ -284,6 +344,35 @@ mod win32_clip {
             copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
             GlobalUnlock(hmem);
             if SetClipboardData(format, hmem).is_null() {
+                GlobalFree(hmem);
+                return Err(PlatformError::Clipboard("SetClipboardData failed".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Swizzle RGBA8 -> bottom-up 32-bit `CF_DIB` directly into the Win32 `HGLOBAL`
+    /// clipboard buffer (eliminating both the intermediate `Vec<u8>` and the second memcpy).
+    fn set_global_dib(width: u32, height: u32, rgba: &[u8]) -> Result<(), PlatformError> {
+        let total = dib_byte_len(width, height)?;
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, total) };
+        if hmem.is_null() {
+            return Err(PlatformError::Clipboard("GlobalAlloc failed".into()));
+        }
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            unsafe { GlobalFree(hmem) };
+            return Err(PlatformError::Clipboard("GlobalLock failed".into()));
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), total) };
+        let res = write_rgba_to_dib(width, height, rgba, dst);
+        unsafe {
+            GlobalUnlock(hmem);
+            if res.is_err() {
+                GlobalFree(hmem);
+                return res;
+            }
+            if SetClipboardData(u32::from(CF_DIB), hmem).is_null() {
                 GlobalFree(hmem);
                 return Err(PlatformError::Clipboard("SetClipboardData failed".into()));
             }
@@ -313,6 +402,24 @@ mod win32_clip {
         Some(out)
     }
 
+    pub fn copy_png_with_rgba(
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), PlatformError> {
+        let _guard = ClipboardGuard::open()?;
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err(PlatformError::Clipboard("EmptyClipboard failed".into()));
+        }
+        let png_fmt = png_clipboard_format();
+        if png_fmt != 0 {
+            let _ = set_global_bytes(png_fmt, png_bytes);
+        }
+        set_global_dib(width, height, rgba)?;
+        Ok(())
+    }
+
     pub fn copy_bytes(mime: &str, bytes: &[u8]) -> Result<(), PlatformError> {
         let _guard = ClipboardGuard::open()?;
         if unsafe { EmptyClipboard() } == 0 {
@@ -338,8 +445,7 @@ mod win32_clip {
             if let Ok(img) = image::load_from_memory(bytes) {
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
-                if let Ok(dib) = rgba_to_dib(w, h, rgba.as_raw()) {
-                    set_global_bytes(u32::from(CF_DIB), &dib)?;
+                if set_global_dib(w, h, rgba.as_raw()).is_ok() {
                     return Ok(());
                 }
             }

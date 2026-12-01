@@ -2,10 +2,14 @@
 //! select only the active DRM Vulkan driver (avoiding loading unused ICDs/LLVM)
 //! and configure glibc malloc thresholds so captured frames return to the OS.
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
 const SELECT: &str = "VK_LOADER_DRIVERS_SELECT";
+#[cfg(target_os = "linux")]
 const EVERY_DRIVER: &str = "VEIL_ALL_GPU_DRIVERS";
+#[cfg(target_os = "linux")]
 const USER_CHOICES: [&str; 5] = [
     SELECT,
     "VK_LOADER_DRIVERS_DISABLE",
@@ -14,6 +18,7 @@ const USER_CHOICES: [&str; 5] = [
     "VK_ADD_DRIVER_FILES",
 ];
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub driver: String,
@@ -22,23 +27,28 @@ pub struct Card {
 
 /// Call first in `main`, before spawning any thread.
 pub fn prepare() {
+    veil_platform::prepare_process();
     return_freed_memory();
-    let chosen = USER_CHOICES
-        .iter()
-        .chain([&EVERY_DRIVER])
-        .any(|name| std::env::var_os(name).is_some());
-    if chosen {
-        return;
-    }
-    if let Some(drivers) = vulkan_drivers(&cards(Path::new("/sys/class/drm"))) {
-        // SAFETY: called at startup before any threads exist.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var(SELECT, drivers);
+    #[cfg(target_os = "linux")]
+    {
+        let chosen = USER_CHOICES
+            .iter()
+            .chain([&EVERY_DRIVER])
+            .any(|name| std::env::var_os(name).is_some());
+        if chosen {
+            return;
+        }
+        if let Some(drivers) = vulkan_drivers(&cards(Path::new("/sys/class/drm"))) {
+            // SAFETY: called at startup before any threads exist.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::env::set_var(SELECT, drivers);
+            }
         }
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn vulkan_drivers(cards: &[Card]) -> Option<String> {
     let lit: Vec<&Card> = cards.iter().filter(|card| card.connected).collect();
     let used = if lit.is_empty() {
@@ -64,6 +74,7 @@ pub fn vulkan_drivers(cards: &[Card]) -> Option<String> {
     (!drivers.is_empty()).then(|| drivers.join(","))
 }
 
+#[cfg(target_os = "linux")]
 pub fn cards(drm: &Path) -> Vec<Card> {
     let names: Vec<String> = std::fs::read_dir(drm)
         .into_iter()
@@ -107,7 +118,7 @@ fn return_freed_memory() {
     }
 }
 
-/// Ask glibc to release free pages at the top of the heap back to the kernel
+/// Ask the platform allocator/memory manager to release free heap pages back to the OS
 /// after hiding overlays or finishing multi-megabyte capture exports.
 pub fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -116,6 +127,7 @@ pub fn trim_heap() {
     unsafe {
         let _ = libc::malloc_trim(0);
     }
+    veil_platform::trim_heap();
 }
 
 #[cfg(test)]
