@@ -187,9 +187,9 @@ pub struct WindowCandidate {
 /// RGBA buffer dimensions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MonitorGeometry {
-    /// Wayland global `wl_output` registry name (matches Rune `NativeDisplayId::Wayland`).
-    pub wayland_name: u32,
-    /// Output connector name (e.g. `DP-1`).
+    /// Native display identifier (`wl_output` global name on Wayland, `HMONITOR` on Windows).
+    pub display_id: i64,
+    /// Output connector/device name (e.g. `DP-1` on Wayland, `\\.\DISPLAY1` on Windows).
     pub name: String,
     /// Global logical position and size in desktop points.
     pub logical: LogicalRect,
@@ -1769,7 +1769,7 @@ mod tests {
 
     fn monitor(logical_w: u32, logical_h: u32, phys_w: u32, phys_h: u32, scale: f64) -> MonitorGeometry {
         MonitorGeometry {
-            wayland_name: 1,
+            display_id: 1,
             name: "DP-1".into(),
             logical: LogicalRect {
                 x: 0,

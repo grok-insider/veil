@@ -2789,7 +2789,7 @@ mod tests {
         let mut state = OverlayState::default();
         let frame = Arc::new(fixture::synthetic_desktop(1280, 720));
         let monitor = MonitorGeometry {
-            wayland_name: 1,
+            display_id: 1,
             name: "DP-1".into(),
             logical: LogicalRect {
                 x: 0,

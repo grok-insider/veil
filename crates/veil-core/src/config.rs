@@ -370,30 +370,48 @@ impl Config {
     }
 }
 
-/// Expand leading `~` or `~/` using `home`.
+/// Cross-platform user home directory (`$HOME` on Unix, `%USERPROFILE%` on Windows).
+pub fn user_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    let drive = std::env::var_os("HOMEDRIVE").filter(|s| !s.is_empty())?;
+    let path = std::env::var_os("HOMEPATH").filter(|s| !s.is_empty())?;
+    let mut combined = drive;
+    combined.push(path);
+    Some(PathBuf::from(combined))
+}
+
+/// Expand leading `~`, `~/`, or `~\` using `home`.
 pub fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
     if let Some(home) = home {
         if path == "~" {
             return home.to_path_buf();
         }
-        if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
             return home.join(rest);
         }
     }
     PathBuf::from(path)
 }
 
-/// Standard config file path respecting `VEIL_CONFIG` and `XDG_CONFIG_HOME`.
+/// Standard config file path respecting `VEIL_CONFIG`, `%APPDATA%` on Windows,
+/// and `XDG_CONFIG_HOME` on Unix.
 pub fn config_path() -> PathBuf {
     if let Some(override_path) = std::env::var_os("VEIL_CONFIG").filter(|s| !s.is_empty()) {
         return PathBuf::from(override_path);
     }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+        return PathBuf::from(appdata).join("veil").join("config.toml");
+    }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
         return PathBuf::from(xdg).join("veil").join("config.toml");
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = user_home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".config").join("veil").join("config.toml")
 }
 

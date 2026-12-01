@@ -68,7 +68,7 @@ pub enum SelectionPhase {
 #[derive(Clone, Debug)]
 pub struct PinTarget {
     pub doc: Document,
-    pub monitor_wayland_name: u32,
+    pub monitor_display_id: i64,
     pub logical_pos: (f32, f32),
     pub scale: f32,
 }
@@ -97,7 +97,7 @@ pub enum SessionAction {
         rect: PhysicalRect,
         logical_rect: RectF,
         monitor_name: String,
-        monitor_wayland_name: u32,
+        monitor_display_id: i64,
         monitor_logical: LogicalRect,
         monitor_scale: f32,
         kind: RecordKind,
@@ -108,7 +108,7 @@ pub enum SessionAction {
         rect: PhysicalRect,
         logical_rect: RectF,
         monitor_name: String,
-        monitor_wayland_name: u32,
+        monitor_display_id: i64,
     },
     /// Copy `#RRGGBB` under cursor to clipboard, then close overlay.
     CopyHex(String),
@@ -1631,7 +1631,7 @@ impl SelectionSession {
                     doc.annotations = scaled_anns.clone();
                     Some(PinTarget {
                         doc,
-                        monitor_wayland_name: self.monitor.wayland_name,
+                        monitor_display_id: self.monitor.display_id,
                         logical_pos: (r.x, r.y),
                         scale,
                     })
@@ -1642,7 +1642,7 @@ impl SelectionSession {
         let pos = self.crop.map(|r| (r.x, r.y)).unwrap_or((140.0, 120.0));
         SessionAction::Pin(PinTarget {
             doc: self.build_document(),
-            monitor_wayland_name: self.monitor.wayland_name,
+            monitor_display_id: self.monitor.display_id,
             logical_pos: pos,
             scale,
         })
@@ -1677,7 +1677,7 @@ impl SelectionSession {
             rect,
             logical_rect,
             monitor_name: self.monitor.name.clone(),
-            monitor_wayland_name: self.monitor.wayland_name,
+            monitor_display_id: self.monitor.display_id,
             monitor_logical: self.monitor.logical,
             monitor_scale: self.monitor.scale.max(1.0) as f32,
             kind,
@@ -1698,7 +1698,7 @@ impl SelectionSession {
             rect,
             logical_rect,
             monitor_name: self.monitor.name.clone(),
-            monitor_wayland_name: self.monitor.wayland_name,
+            monitor_display_id: self.monitor.display_id,
         }
     }
 
@@ -1758,7 +1758,7 @@ mod tests {
 
     fn test_session(escape_always_cancels: bool) -> SelectionSession {
         let monitor = MonitorGeometry {
-            wayland_name: 1,
+            display_id: 1,
             name: "DP-1".into(),
             logical: LogicalRect {
                 x: 0,

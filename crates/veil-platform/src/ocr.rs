@@ -71,8 +71,12 @@ mod tests {
 
     #[test]
     fn command_ocr_reads_stdout_cleanly() {
+        #[cfg(windows)]
+        let cmd = "findstr ^";
+        #[cfg(not(windows))]
+        let cmd = "cat";
         let ocr = CommandOcr {
-            command: "cat".into(),
+            command: cmd.into(),
         };
         let text = ocr.extract_text(b"  hello veil  \n").unwrap();
         assert_eq!(text, "hello veil");

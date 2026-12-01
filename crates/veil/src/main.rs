@@ -39,7 +39,7 @@ enum Command {
         /// Capture the focused monitor immediately.
         #[arg(long, conflicts_with_all = ["window", "last"])]
         screen: bool,
-        /// Capture the active window immediately (Hyprland IPC).
+        /// Capture the active window immediately.
         #[arg(long, conflicts_with_all = ["screen", "last"])]
         window: bool,
         /// Repeat the last captured region immediately without opening the overlay.
@@ -59,7 +59,7 @@ enum Command {
     Pin {
         /// Path to PNG/WebP/JPEG file, or `-` for stdin.
         path: Option<PathBuf>,
-        /// Pin the current PNG image from the Wayland clipboard (Snipaste F3-style).
+        /// Pin the current PNG image from the system clipboard (Snipaste F3-style).
         #[arg(long)]
         clipboard: bool,
         /// Close all active floating pins.
@@ -71,10 +71,10 @@ enum Command {
     },
     /// Open a clipboard image (or file) directly in Veil's in-place annotator.
     Edit {
-        /// Optional image path; defaults to the current Wayland clipboard PNG.
+        /// Optional image path; defaults to the current clipboard PNG.
         path: Option<PathBuf>,
     },
-    /// Start or stop MP4 video / animated GIF screen recording (with PipeWire audio).
+    /// Start or stop MP4 video / animated GIF screen recording.
     Record {
         /// Record animated GIF instead of MP4 video.
         #[arg(long)]

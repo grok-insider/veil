@@ -30,11 +30,16 @@ One Cargo workspace, hexagonal boundaries:
   with fallback to `zwlr-screencopy-v1`, direct Hyprland IPC socket
   (`j/monitors`, `j/clients`, `j/activewindow`, `j/cursorpos`), Wayland clipboard
   (`wl-copy`/`wl-paste` + `VEIL_CLIPBOARD_MOCK`), `wf-recorder`/`ffmpeg` MP4 &
-  GIF recording, opt-in `OcrPort` (`CommandOcr`), opt-in `UploadPort`
-  (`CurlUpload`), and Syl integration.
+  GIF recording. Windows 10/11: Per-Monitor-V2 multi-monitor capture (`BitBlt`
+  top-down 32-bit DIB + cursor compositing + `OutputCapturer`), DWM
+  `DWMWA_EXTENDED_FRAME_BOUNDS` / `DWMWA_CLOAKED` window snap & active window,
+  native Win32 clipboard (`PNG` + `CF_DIB` + `CF_UNICODETEXT`), and `ffmpeg`
+  `gdigrab` MP4 & 2-pass GIF recording. Cross-platform opt-in `OcrPort`
+  (`CommandOcr`), opt-in `UploadPort` (`CurlUpload`), and Syl integration.
 - **`veil-ipc`** (`crates/veil-ipc`): Newline-framed JSON protocol over
-  `$XDG_RUNTIME_DIR/veil/ipc.sock` (mode `0600`) for `capture`, `pin`, `edit`,
-  `record`, `scroll`, `settings`, `status`, `stop`.
+  `$XDG_RUNTIME_DIR/veil/ipc.sock` (mode `0600` on Unix) or authenticated
+  `127.0.0.1` loopback TCP (`%LOCALAPPDATA%\veil\ipc.addr` on Windows) for
+  `capture`, `pin`, `edit`, `record`, `scroll`, `settings`, `status`, `stop`.
 - **`veil`** (`crates/veil`, Rune): Single binary with `daemon`, `capture`,
   `pin`, `edit`, `record`, `scroll`, `settings`, `status`, `stop`, `--snap`,
   and `--list-scenes`. Resident daemon uses `App::windowless().keep_running()` +

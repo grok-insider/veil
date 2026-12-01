@@ -11,7 +11,6 @@
 //! - Lightweight Unix socket IPC thread (`$XDG_RUNTIME_DIR/veil/ipc.sock`).
 
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,7 +32,9 @@ use veil_platform::last_region::{self, LastRegion};
 use veil_platform::ocr::{CommandOcr, OcrPort};
 use veil_platform::record::{ActiveRecording, RecordSpec};
 use veil_platform::upload::{CurlUpload, UploadPort};
-use veil_platform::{MonitorCapture, clipboard, hyprland, syl};
+#[cfg(target_os = "linux")]
+use veil_platform::hyprland;
+use veil_platform::{MonitorCapture, clipboard, syl};
 
 use crate::overlay::{self, OVERLAY_NAMESPACE, OverlayState};
 use crate::pin::{self, PIN_NAMESPACE, PinState};
@@ -89,27 +90,28 @@ struct ScrollingSession {
     output_path: Option<PathBuf>,
 }
 
-fn display_target(wayland_name: u32) -> DisplayTarget {
-    if wayland_name > 0 {
-        DisplayTarget::Native(NativeDisplayId::Wayland(wayland_name))
-    } else {
+fn display_target(display_id: i64) -> DisplayTarget {
+    #[cfg(target_os = "linux")]
+    {
+        if display_id > 0 {
+            DisplayTarget::Native(NativeDisplayId::Wayland(display_id as u32))
+        } else {
+            DisplayTarget::Primary
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if display_id != 0 {
+            DisplayTarget::Native(NativeDisplayId::Windows(display_id as isize))
+        } else {
+            DisplayTarget::Primary
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = display_id;
         DisplayTarget::Primary
     }
-}
-
-/// Compute upright `(phys_w, phys_h, log_w, log_h, scale)` for a Hyprland monitor,
-/// respecting 90°/270° output rotation transforms.
-fn hypr_monitor_dims(mon: &hyprland::HyprMonitor) -> (u32, u32, u32, u32, f32) {
-    let scale = mon.scale.max(1.0) as f32;
-    let transform = MonitorTransform::from_wl_value(mon.transform);
-    let (phys_w, phys_h) = if transform.swaps_axes() {
-        (mon.height, mon.width)
-    } else {
-        (mon.width, mon.height)
-    };
-    let log_w = (phys_w as f32 / scale).round().max(1.0) as u32;
-    let log_h = (phys_h as f32 / scale).round().max(1.0) as u32;
-    (phys_w, phys_h, log_w, log_h, scale)
 }
 
 fn capture_with_windows(
@@ -118,25 +120,42 @@ fn capture_with_windows(
     Result<Vec<MonitorCapture>, veil_platform::PlatformError>,
     std::collections::HashMap<String, Vec<veil_core::WindowCandidate>>,
 ) {
-    let hypr_mons = hyprland::monitors();
-    std::thread::scope(|scope| {
-        let win_handle = scope.spawn(|| {
-            if config.capture.window_snap {
-                match &hypr_mons {
-                    Some(mons) => hyprland::visible_windows_for_monitors(mons),
-                    None => hyprland::visible_windows_by_monitor(),
+    #[cfg(target_os = "linux")]
+    {
+        let hypr_mons = hyprland::monitors();
+        std::thread::scope(|scope| {
+            let win_handle = scope.spawn(|| {
+                if config.capture.window_snap {
+                    match &hypr_mons {
+                        Some(mons) => hyprland::visible_windows_for_monitors(mons),
+                        None => hyprland::visible_windows_by_monitor(),
+                    }
+                } else {
+                    Default::default()
                 }
-            } else {
-                Default::default()
-            }
-        });
-        let cap_res = veil_platform::capture_outputs(
-            config.capture.include_cursor,
-            None,
-            hypr_mons.as_deref(),
-        );
-        (cap_res, win_handle.join().unwrap_or_default())
-    })
+            });
+            let cap_res = veil_platform::capture_outputs(
+                config.capture.include_cursor,
+                None,
+                hypr_mons.as_deref(),
+            );
+            (cap_res, win_handle.join().unwrap_or_default())
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::scope(|scope| {
+            let win_handle = scope.spawn(|| {
+                if config.capture.window_snap {
+                    veil_platform::visible_windows_by_monitor()
+                } else {
+                    Default::default()
+                }
+            });
+            let cap_res = veil_platform::capture_outputs(config.capture.include_cursor, None);
+            (cap_res, win_handle.join().unwrap_or_default())
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -220,12 +239,21 @@ impl DaemonContext {
             }));
         });
         let h_input = handle.clone();
+        let ctx_ghost = self.clone();
         let on_click_through: pin::PinClickThroughCallback = Arc::new(move |ghost| {
             h_input.set_input(if ghost {
                 OverlayInput::None
             } else {
                 OverlayInput::All
             });
+            if ghost {
+                ctx_ghost.show_toast(
+                    "Ghost mode active",
+                    "Click-through on · Tray or 'veil pin --restore' unlocks",
+                    None,
+                    false,
+                );
+            }
         });
         let ctx_copy = self.clone();
         let on_copy: pin::PinCopyCallback = Arc::new(move |f| {
@@ -252,7 +280,7 @@ impl DaemonContext {
             h_close.hide();
             h_close.update(|st, _| st.clear());
         });
-        let on_cursor: pin::PinCursorCallback = Arc::new(hyprland::cursor_pos);
+        let on_cursor: pin::PinCursorCallback = Arc::new(veil_platform::cursor_pos);
 
         handle.set_input(OverlayInput::All);
         handle.set_display(display);
@@ -327,7 +355,7 @@ impl DaemonContext {
         rect: PhysicalRect,
         logical_rect: RectF,
         monitor_name: String,
-        monitor_wayland_name: u32,
+        monitor_display_id: i64,
         monitor_logical: LogicalRect,
         monitor_scale: f32,
         kind: RecordKind,
@@ -340,7 +368,7 @@ impl DaemonContext {
         }
         let cfg = self.config.lock().unwrap().clone();
         let output_path = output_override.unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = veil_core::config::user_home_dir();
             cfg.next_record_path(home.as_deref(), Local::now(), kind.extension())
         });
         let spec = RecordSpec {
@@ -357,7 +385,7 @@ impl DaemonContext {
         let active = ActiveRecording::start(spec).map_err(|e| e.to_string())?;
         *self.recording.lock().unwrap() = Some(active);
 
-        let display = display_target(monitor_wayland_name);
+        let display = display_target(monitor_display_id);
         self.show_capture_frame(display.clone(), logical_rect, FrameKind::Recording);
 
         let ctx_stop = self.clone();
@@ -417,7 +445,7 @@ impl DaemonContext {
         rect: PhysicalRect,
         logical_rect: RectF,
         monitor_name: String,
-        monitor_wayland_name: u32,
+        monitor_display_id: i64,
         output_path: Option<PathBuf>,
     ) -> Result<(), String> {
         if self.scrolling.lock().unwrap().is_some() {
@@ -427,10 +455,10 @@ impl DaemonContext {
         // is never stamped repeatedly into the stitched output.
         let mut capturer = veil_platform::OutputCapturer::new(&monitor_name, false)
             .map_err(|e| e.to_string())?;
-        let wl_name = if monitor_wayland_name > 0 {
-            monitor_wayland_name
+        let display_id = if monitor_display_id != 0 {
+            monitor_display_id
         } else {
-            capturer.wayland_name()
+            capturer.display_id()
         };
         let first_crop = capturer.capture_rect(rect).map_err(|e| e.to_string())?;
         let w = first_crop.width;
@@ -443,7 +471,7 @@ impl DaemonContext {
         });
         *self.scrolling.lock().unwrap() = Some(session.clone());
 
-        let display = display_target(wl_name);
+        let display = display_target(display_id);
         self.show_capture_frame(display.clone(), logical_rect, FrameKind::Scrolling);
 
         let ctx_done = self.clone();
@@ -571,31 +599,35 @@ impl DaemonContext {
             return Err("capture already active".into());
         }
         let cfg = self.config.lock().unwrap().clone();
-        let mons = hyprland::monitors().unwrap_or_default();
+        let mons = veil_platform::monitors();
         let focused = mons.iter().find(|m| m.focused).or_else(|| mons.first());
-        let (name, lw, lh, lx, ly, scale) = focused
-            .map(|m| {
-                let (_, _, log_w, log_h, s) = hypr_monitor_dims(m);
-                (m.name.clone(), log_w, log_h, m.x, m.y, s)
-            })
-            .unwrap_or_else(|| ("edit".into(), frame.width, frame.height, 0, 0, 1.0));
-        let wayland_name = focused
-            .and_then(|m| veil_platform::output_wayland_name(&m.name))
-            .unwrap_or(0);
-        let mon = MonitorGeometry {
-            wayland_name,
-            name,
-            logical: LogicalRect {
-                x: lx,
-                y: ly,
-                width: lw.max(1),
-                height: lh.max(1),
-            },
-            physical_width: frame.width,
-            physical_height: frame.height,
-            scale: f64::from(scale),
-            transform: MonitorTransform::Normal,
-            focused: true,
+        let mon = if let Some(m) = focused {
+            MonitorGeometry {
+                display_id: m.display_id,
+                name: m.name.clone(),
+                logical: m.logical,
+                physical_width: frame.width,
+                physical_height: frame.height,
+                scale: m.scale,
+                transform: MonitorTransform::Normal,
+                focused: true,
+            }
+        } else {
+            MonitorGeometry {
+                display_id: 0,
+                name: "edit".into(),
+                logical: LogicalRect {
+                    x: 0,
+                    y: 0,
+                    width: frame.width.max(1),
+                    height: frame.height.max(1),
+                },
+                physical_width: frame.width,
+                physical_height: frame.height,
+                scale: 1.0,
+                transform: MonitorTransform::Normal,
+                focused: true,
+            }
         };
         let cap = MonitorCapture { monitor: mon, frame };
         present_captures(
@@ -657,7 +689,7 @@ impl DaemonContext {
 /// Rendered pin ready to spawn on a target monitor and position.
 pub struct RenderedPin {
     pub frame: Arc<CaptureFrame>,
-    pub monitor_wayland_name: Option<u32>,
+    pub monitor_display_id: Option<i64>,
     pub logical_pos: (f32, f32),
     pub scale: f32,
 }
@@ -754,28 +786,28 @@ pub fn execute_action(
         SessionAction::SavePng(doc) => {
             let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let path = req.output_path.clone().unwrap_or_else(|| {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let home = veil_core::config::user_home_dir();
                 config.next_save_path(home.as_deref(), Local::now())
             });
             save_rendered_frame(rendered, config, &path).map(Some)
         }
         SessionAction::Pin(PinTarget {
             doc,
-            monitor_wayland_name,
+            monitor_display_id,
             logical_pos,
             scale,
         }) => {
             let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let w = rendered.width;
             let h = rendered.height;
-            let mon = (monitor_wayland_name > 0).then_some(monitor_wayland_name);
+            let mon = (monitor_display_id != 0).then_some(monitor_display_id);
             Ok(Some(ActionReport {
                 title: format!("Pinned {w} × {h}"),
                 subtitle: "Scroll zooms · R rotates · Ctrl+T ghost · Esc closes".into(),
                 frame: None,
                 pins: vec![RenderedPin {
                     frame: rendered,
-                    monitor_wayland_name: mon,
+                    monitor_display_id: mon,
                     logical_pos,
                     scale,
                 }],
@@ -785,10 +817,10 @@ pub fn execute_action(
             let mut pins = Vec::with_capacity(targets.len());
             for t in targets {
                 let rendered = render_document_arc(&t.doc).map_err(|e| e.to_string())?;
-                let mon = (t.monitor_wayland_name > 0).then_some(t.monitor_wayland_name);
+                let mon = (t.monitor_display_id != 0).then_some(t.monitor_display_id);
                 pins.push(RenderedPin {
                     frame: rendered,
-                    monitor_wayland_name: mon,
+                    monitor_display_id: mon,
                     logical_pos: t.logical_pos,
                     scale: t.scale,
                 });
@@ -857,8 +889,7 @@ pub fn execute_action(
 }
 
 /// Immediate non-interactive capture (`--screen`, `--window`, or `--last`).
-/// Captures only the single target Wayland output when Hyprland reports it,
-/// avoiding redundant multi-monitor reads.
+/// Captures only the single target output when known, avoiding redundant multi-monitor reads.
 pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option<ActionReport>, String> {
     if req.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(req.delay_ms));
@@ -872,37 +903,53 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
         None
     };
 
-    let hypr_mons = hyprland::monitors();
     let active_win = if req.target == CaptureTarget::Window {
         Some(
-            hyprland::active_window()
-                .ok_or_else(|| "no active Hyprland window found".to_string())?,
+            veil_platform::active_window_physical()
+                .ok_or_else(|| "no active window found".to_string())?,
         )
     } else {
         None
     };
 
-    let only_output: Option<&str> = match (&req.target, &last_saved, &active_win, hypr_mons.as_deref()) {
-        (CaptureTarget::Last, Some(last), _, _) => Some(last.monitor_name.as_str()),
-        (CaptureTarget::Window, _, Some(win), Some(mons)) => mons
-            .iter()
-            .find(|m| m.id == win.monitor)
-            .or_else(|| mons.iter().find(|m| m.focused))
-            .map(|m| m.name.as_str()),
-        (CaptureTarget::Screen | CaptureTarget::Region, _, _, Some(mons)) => mons
-            .iter()
-            .find(|m| m.focused)
-            .or_else(|| mons.first())
-            .map(|m| m.name.as_str()),
-        _ => None,
+    #[cfg(target_os = "linux")]
+    let captures = {
+        let hypr_mons = hyprland::monitors();
+        let only_output: Option<&str> =
+            match (&req.target, &last_saved, &active_win, hypr_mons.as_deref()) {
+                (CaptureTarget::Last, Some(last), _, _) => Some(last.monitor_name.as_str()),
+                (CaptureTarget::Window, _, Some((mon_name, _)), _) => Some(mon_name.as_str()),
+                (CaptureTarget::Screen | CaptureTarget::Region, _, _, Some(mons)) => mons
+                    .iter()
+                    .find(|m| m.focused)
+                    .or_else(|| mons.first())
+                    .map(|m| m.name.as_str()),
+                _ => None,
+            };
+        veil_platform::capture_outputs(
+            config.capture.include_cursor,
+            only_output,
+            hypr_mons.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
     };
 
-    let captures = veil_platform::capture_outputs(
-        config.capture.include_cursor,
-        only_output,
-        hypr_mons.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    let captures = {
+        let win_mons = veil_platform::monitors();
+        let only_output: Option<&str> = match (&req.target, &last_saved, &active_win) {
+            (CaptureTarget::Last, Some(last), _) => Some(last.monitor_name.as_str()),
+            (CaptureTarget::Window, _, Some((mon_name, _))) => Some(mon_name.as_str()),
+            (CaptureTarget::Screen | CaptureTarget::Region, _, _) => win_mons
+                .iter()
+                .find(|m| m.focused)
+                .or_else(|| win_mons.first())
+                .map(|m| m.name.as_str()),
+            _ => None,
+        };
+        veil_platform::capture_outputs(config.capture.include_cursor, only_output)
+            .map_err(|e| e.to_string())?
+    };
 
     let (cap, rect) = match req.target {
         CaptureTarget::Last => {
@@ -924,27 +971,14 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
             (cap, rect)
         }
         CaptureTarget::Window => {
-            let win = active_win.as_ref().expect("window checked above");
-            let wrect = win.logical_rect();
+            let (mon_name, phys) = active_win.as_ref().expect("window checked above");
             let cap = captures
                 .iter()
-                .find(|c| {
-                    wrect.x >= c.monitor.logical.x
-                        && wrect.y >= c.monitor.logical.y
-                        && wrect.x < c.monitor.logical.x + c.monitor.logical.width as i32
-                        && wrect.y < c.monitor.logical.y + c.monitor.logical.height as i32
-                })
+                .find(|c| c.monitor.name == *mon_name)
                 .or_else(|| captures.iter().find(|c| c.monitor.focused))
                 .or_else(|| captures.first())
                 .ok_or_else(|| "no active monitor found".to_string())?;
-            let local = veil_core::RectF::new(
-                (wrect.x - cap.monitor.logical.x) as f32,
-                (wrect.y - cap.monitor.logical.y) as f32,
-                wrect.width as f32,
-                wrect.height as f32,
-            );
-            let phys = cap.monitor.logical_to_physical(local);
-            (cap, phys)
+            (cap, phys.clamped_to(cap.frame.width, cap.frame.height))
         }
     };
 
@@ -1122,7 +1156,7 @@ fn present_captures(
         .zip(handles.iter())
         .enumerate()
     {
-        let display = display_target(cap.monitor.wayland_name);
+        let display = display_target(cap.monitor.display_id);
         let mon_name = cap.monitor.name.clone();
         let last_hint = last_saved
             .as_ref()
@@ -1183,7 +1217,7 @@ fn present_captures(
                         rect,
                         logical_rect,
                         monitor_name,
-                        monitor_wayland_name,
+                        monitor_display_id,
                         monitor_logical,
                         monitor_scale,
                         kind,
@@ -1194,7 +1228,7 @@ fn present_captures(
                                 rect,
                                 logical_rect,
                                 monitor_name,
-                                monitor_wayland_name,
+                                monitor_display_id,
                                 monitor_logical,
                                 monitor_scale,
                                 kind,
@@ -1210,14 +1244,14 @@ fn present_captures(
                         rect,
                         logical_rect,
                         monitor_name,
-                        monitor_wayland_name,
+                        monitor_display_id,
                     } => {
                         if let Some(ctx) = &ctx_clone
                             && let Err(err) = ctx.start_scrolling(
                                 rect,
                                 logical_rect,
                                 monitor_name,
-                                monitor_wayland_name,
+                                monitor_display_id,
                                 req_clone.output_path.clone(),
                             )
                         {
@@ -1230,7 +1264,7 @@ fn present_captures(
                                 if !report.pins.is_empty() {
                                     for p in report.pins {
                                         let dt = p
-                                            .monitor_wayland_name
+                                            .monitor_display_id
                                             .map(display_target)
                                             .unwrap_or(DisplayTarget::Primary);
                                         ctx.spawn_pin_at(p.frame, dt, p.logical_pos, p.scale);
@@ -1407,6 +1441,7 @@ fn present_captures(
 pub fn run_daemon(config: Config) -> Result<(), String> {
     let sock_path = veil_ipc::socket_path();
     let listener = veil_ipc::bind(&sock_path).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed setting nonblocking IPC socket: {e}"))?;
@@ -1441,7 +1476,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let app_handle = app.handle();
     let busy = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let wake_fd = create_eventfd();
+    let wake = IpcWake::new(&listener);
 
     let ctx = DaemonContext {
         overlays,
@@ -1457,10 +1492,48 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         scrolling: Arc::new(Mutex::new(None)),
     };
 
-    // System tray (StatusNotifierItem over D-Bus on Linux). Kept alive for daemon lifetime.
+    // Windows global hotkeys (non-fatal if another app owns a chord):
+    // Ctrl+Alt+S -> Capture Region, Ctrl+Alt+T -> Restore Ghost Click-Through Pins.
+    #[cfg(target_os = "windows")]
+    {
+        let sc_app = app_handle.clone();
+        let sc_ctx = ctx.clone();
+        let sc_shutdown = shutdown.clone();
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                if sc_shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(cap_chord) = "Ctrl+Alt+S".parse() {
+                    let c = sc_ctx.clone();
+                    match sc_app.register_shortcut(cap_chord, move |_, _| {
+                        let _ = c.trigger_region_capture(CaptureRequest::default());
+                    }) {
+                        Ok(_) | Err(rune::ShortcutError::Conflict) => {
+                            if let Ok(restore_chord) = "Ctrl+Alt+T".parse() {
+                                let c2 = sc_ctx.clone();
+                                let _ = sc_app.register_shortcut(restore_chord, move |_, _| {
+                                    c2.restore_all_pins();
+                                });
+                            }
+                            return;
+                        }
+                        Err(rune::ShortcutError::NotRunning) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => return,
+                    }
+                } else {
+                    return;
+                }
+            }
+        });
+    }
+
+    // System tray (StatusNotifierItem on Linux, Win32 Shell_NotifyIcon on Windows).
     let tray_ctx = ctx.clone();
     let tray_shutdown = shutdown.clone();
-    let tray_wake_fd = wake_fd;
+    let tray_wake = wake.clone();
     let tray_save_cb = on_save.clone();
     let tray_spec = TraySpec::new("dev.fabrials.veil", "Veil", theme::tray_icon())
         .tooltip("Veil — Freeze-first screenshots & recording")
@@ -1532,7 +1605,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             "quit" => {
                 tray_ctx.shutdown_active_sessions();
                 tray_shutdown.store(true, Ordering::SeqCst);
-                signal_eventfd(tray_wake_fd);
+                tray_wake.signal();
                 tray_ctx.app.quit();
             }
             _ => {}
@@ -1544,175 +1617,200 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let ipc_ctx = ctx.clone();
     let ipc_shutdown = shutdown.clone();
     let ipc_save_cb = on_save.clone();
+    let ipc_wake = wake.clone();
 
     let ipc_thread = std::thread::Builder::new()
         .name("veil-ipc".into())
         .spawn(move || {
-            let listener_fd = listener.as_raw_fd();
-            while !ipc_shutdown.load(Ordering::Relaxed) {
-                if !wait_for_ipc_or_wake(listener_fd, wake_fd) {
-                    continue;
-                }
-                if ipc_shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let ctx = ipc_ctx.clone();
-                            let shutdown = ipc_shutdown.clone();
-                            let save_cb = ipc_save_cb.clone();
-                            let _ = veil_ipc::handle_connection(stream, move |req| match req {
-                                Request::Ping => Response::Pong,
-                                Request::Status => Response::Status {
-                                    overlays: ctx.overlays.len(),
-                                    busy: ctx.busy.load(Ordering::Relaxed),
-                                },
-                                Request::Shutdown => {
-                                    ctx.shutdown_active_sessions();
-                                    shutdown.store(true, Ordering::SeqCst);
-                                    signal_eventfd(wake_fd);
-                                    ctx.app.quit();
-                                    Response::Accepted
-                                }
-                                Request::Settings => {
-                                    let cfg = ctx.config.lock().unwrap().clone();
-                                    ctx.app.update(move |st, _| {
-                                        *st = SettingsState::from_config(cfg, Some(save_cb));
-                                    });
-                                    ctx.app.open();
-                                    Response::Accepted
-                                }
-                                Request::Pin { path } => match load_image_frame(&path) {
-                                    Ok(frame) => {
-                                        ctx.spawn_pin(frame);
-                                        Response::Accepted
-                                    }
-                                    Err(message) => Response::Error { message },
-                                },
-                                Request::PinClipboard => match load_clipboard_frame() {
-                                    Ok(frame) => {
-                                        ctx.spawn_pin(frame);
-                                        Response::Accepted
-                                    }
-                                    Err(message) => Response::Error { message },
-                                },
-                                Request::CloseAllPins => {
-                                    ctx.close_all_pins();
-                                    Response::Accepted
-                                }
-                                Request::RestorePins => {
-                                    ctx.restore_all_pins();
-                                    Response::Accepted
-                                }
-                                Request::Edit { path } => {
-                                    let loaded = match path {
-                                        Some(p) => load_image_frame(&p),
-                                        None => load_clipboard_frame(),
-                                    };
-                                    match loaded.and_then(|f| ctx.trigger_edit_frame(f)) {
-                                        Ok(()) => Response::Accepted,
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::StopRecord => {
-                                    ctx.stop_recording();
-                                    Response::Accepted
-                                }
-                                Request::Record(rreq) => {
-                                    if ctx.recording.lock().unwrap().is_some() {
-                                        ctx.stop_recording();
-                                        return Response::Accepted;
-                                    }
-                                    let kind = if rreq.kind.eq_ignore_ascii_case("gif") {
-                                        RecordKind::Gif
-                                    } else {
-                                        RecordKind::Video
-                                    };
-                                    let cfg = ctx.config.lock().unwrap().clone();
-                                    let audio = parse_audio_mode(rreq.audio.as_deref())
-                                        .unwrap_or(cfg.record.audio);
-                                    let mons = hyprland::monitors().unwrap_or_default();
-                                    let Some(mon) =
-                                        mons.iter().find(|m| m.focused).or_else(|| mons.first())
-                                    else {
-                                        return Response::Error {
-                                            message: "no active monitor found".into(),
-                                        };
-                                    };
-                                    let (phys_w, phys_h, log_w, log_h, scale) =
-                                        hypr_monitor_dims(mon);
-                                    let rect = PhysicalRect::new(0, 0, phys_w, phys_h);
-                                    let logical_rect =
-                                        RectF::new(0.0, 0.0, log_w as f32, log_h as f32);
-                                    let logical = LogicalRect {
-                                        x: mon.x,
-                                        y: mon.y,
-                                        width: log_w,
-                                        height: log_h,
-                                    };
-                                    let wl_name = veil_platform::output_wayland_name(&mon.name)
-                                        .unwrap_or(0);
-                                    match ctx.start_recording(
-                                        rect,
-                                        logical_rect,
-                                        mon.name.clone(),
-                                        wl_name,
-                                        logical,
-                                        scale,
-                                        kind,
-                                        audio,
-                                        rreq.fps,
-                                        rreq.output_path,
-                                    ) {
-                                        Ok(()) => Response::Accepted,
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::ScrollCapture { output_path } => {
-                                    let mons = hyprland::monitors().unwrap_or_default();
-                                    let Some(mon) =
-                                        mons.iter().find(|m| m.focused).or_else(|| mons.first())
-                                    else {
-                                        return Response::Error {
-                                            message: "no active monitor found".into(),
-                                        };
-                                    };
-                                    let (phys_w, phys_h, log_w, log_h, _) = hypr_monitor_dims(mon);
-                                    let rect = PhysicalRect::new(0, 0, phys_w, phys_h);
-                                    let logical_rect =
-                                        RectF::new(0.0, 0.0, log_w as f32, log_h as f32);
-                                    match ctx.start_scrolling(
-                                        rect,
-                                        logical_rect,
-                                        mon.name.clone(),
-                                        0,
-                                        output_path,
-                                    ) {
-                                        Ok(()) => Response::Accepted,
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::Capture(cap_req) => {
-                                    if cap_req.target != CaptureTarget::Region {
-                                        ctx.spawn_immediate_capture(cap_req);
-                                        return Response::Accepted;
-                                    }
-                                    match ctx.trigger_region_capture(cap_req) {
-                                        Ok(()) => Response::Accepted,
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                            });
+            let dispatch_stream = |stream: veil_ipc::IpcStream| {
+                let ctx = ipc_ctx.clone();
+                let shutdown = ipc_shutdown.clone();
+                let save_cb = ipc_save_cb.clone();
+                let wake_req = ipc_wake.clone();
+                let _ = veil_ipc::handle_connection(stream, move |req| match req {
+                    Request::Ping => Response::Pong,
+                    Request::Status => Response::Status {
+                        overlays: ctx.overlays.len(),
+                        busy: ctx.busy.load(Ordering::Relaxed),
+                    },
+                    Request::Shutdown => {
+                        ctx.shutdown_active_sessions();
+                        shutdown.store(true, Ordering::SeqCst);
+                        wake_req.signal();
+                        ctx.app.quit();
+                        Response::Accepted
+                    }
+                    Request::Settings => {
+                        let cfg = ctx.config.lock().unwrap().clone();
+                        ctx.app.update(move |st, _| {
+                            *st = SettingsState::from_config(cfg, Some(save_cb));
+                        });
+                        ctx.app.open();
+                        Response::Accepted
+                    }
+                    Request::Pin { path } => match load_image_frame(&path) {
+                        Ok(frame) => {
+                            ctx.spawn_pin(frame);
+                            Response::Accepted
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            ipc_shutdown.store(true, Ordering::SeqCst);
-                            break;
+                        Err(message) => Response::Error { message },
+                    },
+                    Request::PinClipboard => match load_clipboard_frame() {
+                        Ok(frame) => {
+                            ctx.spawn_pin(frame);
+                            Response::Accepted
+                        }
+                        Err(message) => Response::Error { message },
+                    },
+                    Request::CloseAllPins => {
+                        ctx.close_all_pins();
+                        Response::Accepted
+                    }
+                    Request::RestorePins => {
+                        ctx.restore_all_pins();
+                        Response::Accepted
+                    }
+                    Request::Edit { path } => {
+                        let loaded = match path {
+                            Some(p) => load_image_frame(&p),
+                            None => load_clipboard_frame(),
+                        };
+                        match loaded.and_then(|f| ctx.trigger_edit_frame(f)) {
+                            Ok(()) => Response::Accepted,
+                            Err(message) => Response::Error { message },
+                        }
+                    }
+                    Request::StopRecord => {
+                        ctx.stop_recording();
+                        Response::Accepted
+                    }
+                    Request::Record(rreq) => {
+                        if ctx.recording.lock().unwrap().is_some() {
+                            ctx.stop_recording();
+                            return Response::Accepted;
+                        }
+                        let kind = if rreq.kind.eq_ignore_ascii_case("gif") {
+                            RecordKind::Gif
+                        } else {
+                            RecordKind::Video
+                        };
+                        let cfg = ctx.config.lock().unwrap().clone();
+                        let audio =
+                            parse_audio_mode(rreq.audio.as_deref()).unwrap_or(cfg.record.audio);
+                        let mons = veil_platform::monitors();
+                        let Some(mon) =
+                            mons.iter().find(|m| m.focused).or_else(|| mons.first())
+                        else {
+                            return Response::Error {
+                                message: "no active monitor found".into(),
+                            };
+                        };
+                        let rect = PhysicalRect::new(0, 0, mon.physical_width, mon.physical_height);
+                        let logical_rect = RectF::new(
+                            0.0,
+                            0.0,
+                            mon.logical.width as f32,
+                            mon.logical.height as f32,
+                        );
+                        match ctx.start_recording(
+                            rect,
+                            logical_rect,
+                            mon.name.clone(),
+                            mon.display_id,
+                            mon.logical,
+                            mon.scale.max(1.0) as f32,
+                            kind,
+                            audio,
+                            rreq.fps,
+                            rreq.output_path,
+                        ) {
+                            Ok(()) => Response::Accepted,
+                            Err(message) => Response::Error { message },
+                        }
+                    }
+                    Request::ScrollCapture { output_path } => {
+                        let mons = veil_platform::monitors();
+                        let Some(mon) =
+                            mons.iter().find(|m| m.focused).or_else(|| mons.first())
+                        else {
+                            return Response::Error {
+                                message: "no active monitor found".into(),
+                            };
+                        };
+                        let rect = PhysicalRect::new(0, 0, mon.physical_width, mon.physical_height);
+                        let logical_rect = RectF::new(
+                            0.0,
+                            0.0,
+                            mon.logical.width as f32,
+                            mon.logical.height as f32,
+                        );
+                        match ctx.start_scrolling(
+                            rect,
+                            logical_rect,
+                            mon.name.clone(),
+                            mon.display_id,
+                            output_path,
+                        ) {
+                            Ok(()) => Response::Accepted,
+                            Err(message) => Response::Error { message },
+                        }
+                    }
+                    Request::Capture(cap_req) => {
+                        if cap_req.target != CaptureTarget::Region {
+                            ctx.spawn_immediate_capture(cap_req);
+                            return Response::Accepted;
+                        }
+                        match ctx.trigger_region_capture(cap_req) {
+                            Ok(()) => Response::Accepted,
+                            Err(message) => Response::Error { message },
+                        }
+                    }
+                });
+            };
+
+            #[cfg(target_os = "linux")]
+            {
+                let listener_fd = listener.as_raw_fd();
+                while !ipc_shutdown.load(Ordering::Relaxed) {
+                    if !ipc_wake.wait_linux(listener_fd) {
+                        continue;
+                    }
+                    if ipc_shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    loop {
+                        match listener.accept() {
+                            Ok(stream) => dispatch_stream(stream),
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                ipc_shutdown.store(true, Ordering::SeqCst);
+                                break;
+                            }
                         }
                     }
                 }
             }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                while !ipc_shutdown.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok(stream) => {
+                            if ipc_shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            dispatch_stream(stream);
+                        }
+                        Err(_) => {
+                            if ipc_shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+
             let _ = std::fs::remove_file(&sock_path);
         })
         .map_err(|e| format!("failed spawning IPC thread: {e}"))?;
@@ -1720,63 +1818,95 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let result = app.try_run();
     ctx.shutdown_active_sessions();
     shutdown.store(true, Ordering::SeqCst);
-    signal_eventfd(wake_fd);
+    wake.signal();
     let _ = ipc_thread.join();
-    close_eventfd(wake_fd);
+    wake.close();
     result
 }
 
-/// Create a Linux `eventfd` to wake the blocking `poll(2)` IPC loop on shutdown.
-fn create_eventfd() -> libc::c_int {
-    // SAFETY: valid flags, returns a new file descriptor or -1 on error.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)
-    }
+/// Cross-platform zero-CPU-wakeup signaler for the daemon IPC accept loop.
+#[derive(Clone)]
+struct IpcWake {
+    #[cfg(target_os = "linux")]
+    fd: libc::c_int,
+    #[cfg(target_os = "windows")]
+    addr: std::net::SocketAddr,
 }
 
-fn signal_eventfd(fd: libc::c_int) {
-    if fd < 0 {
-        return;
-    }
-    let val: u64 = 1;
-    // SAFETY: `val` is a valid 8-byte buffer and `fd` is an open eventfd.
-    #[allow(unsafe_code)]
-    unsafe {
-        let _ = libc::write(fd, (&val as *const u64).cast(), std::mem::size_of::<u64>());
-    }
-}
-
-fn close_eventfd(fd: libc::c_int) {
-    if fd >= 0 {
-        // SAFETY: `fd` is uniquely owned by `run_daemon` and closed once after joining IPC thread.
-        #[allow(unsafe_code)]
-        unsafe {
-            let _ = libc::close(fd);
+impl IpcWake {
+    fn new(listener: &veil_ipc::IpcListener) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = listener;
+            // SAFETY: valid flags, returns a new file descriptor or -1 on error.
+            #[allow(unsafe_code)]
+            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            Self { fd }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                addr: listener.local_addr(),
+            }
         }
     }
-}
 
-/// Block with 0 CPU wakeups until `listener_fd` accepts a connection or `wake_fd` fires.
-fn wait_for_ipc_or_wake(listener_fd: libc::c_int, wake_fd: libc::c_int) -> bool {
-    let mut fds = [
-        libc::pollfd {
-            fd: listener_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let nfds = if wake_fd >= 0 { 2 } else { 1 };
-    let timeout = if wake_fd >= 0 { -1 } else { 250 };
-    // SAFETY: `fds` holds `nfds` initialized `pollfd` structs.
-    #[allow(unsafe_code)]
-    let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
-    rc > 0
+    fn signal(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.fd < 0 {
+                return;
+            }
+            let val: u64 = 1;
+            // SAFETY: `val` is a valid 8-byte buffer and `self.fd` is an open eventfd.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = libc::write(
+                    self.fd,
+                    (&val as *const u64).cast(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            veil_ipc::wake_addr(self.addr);
+        }
+    }
+
+    fn close(self) {
+        #[cfg(target_os = "linux")]
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` is uniquely owned by `run_daemon` and closed once after joining IPC thread.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = libc::close(self.fd);
+            }
+        }
+    }
+
+    /// Block with 0 CPU wakeups until `listener_fd` accepts a connection or `self.fd` fires.
+    #[cfg(target_os = "linux")]
+    fn wait_linux(&self, listener_fd: libc::c_int) -> bool {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if self.fd >= 0 { 2 } else { 1 };
+        let timeout = if self.fd >= 0 { -1 } else { 250 };
+        // SAFETY: `fds` holds `nfds` initialized `pollfd` structs.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
+        rc > 0
+    }
 }
 
 /// Run an interactive `--oneshot` capture without a running daemon.
@@ -1865,7 +1995,7 @@ pub fn run_standalone_pin_frame(frame: Arc<CaptureFrame>) -> Result<(), String> 
         app_handle.quit();
     });
 
-    let on_cursor: pin::PinCursorCallback = Arc::new(hyprland::cursor_pos);
+    let on_cursor: pin::PinCursorCallback = Arc::new(veil_platform::cursor_pos);
 
     handle.set_display(DisplayTarget::Primary);
     handle.set_placement(Some(OverlayPlacement::Rect {

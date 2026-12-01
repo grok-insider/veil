@@ -29,7 +29,7 @@
 - [x] Automatic hover window snap via Hyprland IPC socket (`j/clients` + `j/monitors`, single-click snaps, `Space` toggles).
 - [x] Discreet bottom-right post-capture toast overlay (`veil-toast`) with thumbnail, status, quick `Pin`, and 4 s auto-dismiss.
 - [x] System tray (`rune::tray::Tray` SNI) + minimalist Fabrials UI 0.12 Settings window (`veil settings`, dark/light themes, atomic `config.toml` save).
-- [ ] Windows backend (`DXGI/WGC` + Win32 clipboard + DWM bounds + `rune::shortcuts`) — deferred per Linux-first scope.
+- [x] Windows 10/11 backend (Per-Monitor-V2 multi-monitor GDI/DIB freeze capture + `OutputCapturer` scrolling, Win32 `PNG` + `CF_DIB` + `CF_UNICODETEXT` clipboard, DWM `DWMWA_EXTENDED_FRAME_BOUNDS` / `DWMWA_CLOAKED` window snap & active window, authenticated loopback TCP IPC, FFmpeg `gdigrab` MP4/GIF recording, `rune::tray` + `rune::shortcuts` global hotkeys).
 
 ## Phase 3 — Opt-in Extras
 - [x] **OCR (`Ctrl+O`)** behind `OcrPort` (`CommandOcr`, default `tesseract stdin stdout --psm 6`, disabled by default, 0 mandatory build deps).

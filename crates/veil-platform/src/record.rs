@@ -1,8 +1,8 @@
-//! Hexagonal Wayland video & GIF screen recording adapter with PipeWire audio.
+//! Hexagonal video & GIF screen recording adapter.
 //!
-//! Uses `wf-recorder` (zero root/polkit, native `zwlr-screencopy-v1` + FFmpeg) with
-//! optional `wl-screenrec` fallback, PipeWire/PulseAudio system/mic/both audio, and
-//! high-quality 2-pass `ffmpeg` palettegen/paletteuse GIF conversion.
+//! - Linux/Wayland: `wf-recorder` (`zwlr-screencopy-v1` + PipeWire audio) + 2-pass `ffmpeg` GIF.
+//! - Windows: `ffmpeg` (`gdigrab` virtual-desktop region + H.264 `yuv420p`) + 2-pass `ffmpeg` GIF,
+//!   stopped gracefully by writing `'q\n'` to `ffmpeg` stdin so the MP4 `moov` atom finalizes cleanly.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,9 +20,9 @@ static REC_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct RecordSpec {
     /// Physical crop inside the monitor.
     pub rect: PhysicalRect,
-    /// Global desktop logical rect of the target monitor (used to build `-g "X,Y WxH"`).
+    /// Global desktop logical rect of the target monitor (used to build `-g "X,Y WxH"` on Wayland).
     pub monitor_logical: LogicalRect,
-    /// Monitor scale factor (`>= 1.0`) so `-g` converts physical crops to Wayland logical coords.
+    /// Monitor scale factor (`>= 1.0`).
     pub monitor_scale: f32,
     pub monitor_name: String,
     pub kind: RecordKind,
@@ -53,10 +53,20 @@ impl RecordSpec {
         let h = (lh & !1).max(2);
         format!("{x},{y} {w}x{h}")
     }
+
+    /// Compute even-aligned physical virtual-desktop `(offset_x, offset_y, width, height)`
+    /// for Windows `ffmpeg -f gdigrab`.
+    pub fn windows_physical_rect(&self, mon_phys_x: i32, mon_phys_y: i32) -> (i32, i32, u32, u32) {
+        let x = mon_phys_x + self.rect.x as i32;
+        let y = mon_phys_y + self.rect.y as i32;
+        let w = (self.rect.width & !1).max(2);
+        let h = (self.rect.height & !1).max(2);
+        (x, y, w, h)
+    }
 }
 
-/// Live screen recording handle. Call [`ActiveRecording::stop`] to send `SIGINT`,
-/// finalize MP4/audio muxing or 2-pass GIF conversion, and obtain the saved path.
+/// Live screen recording handle. Call [`ActiveRecording::stop`] to gracefully stop
+/// capture, finalize MP4/audio muxing or 2-pass GIF conversion, and obtain the saved path.
 pub struct ActiveRecording {
     spec: RecordSpec,
     video_child: Child,
@@ -70,9 +80,9 @@ pub struct ActiveRecording {
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         if !self.stopped {
-            send_sigint(self.video_child.id());
-            if let Some(ref mic) = self.mic_child {
-                send_sigint(mic.id());
+            graceful_stop(&mut self.video_child);
+            if let Some(ref mut mic) = self.mic_child {
+                graceful_stop(mic);
             }
             wait_with_timeout(&mut self.video_child, Duration::from_secs(2));
             if let Some(mut mic) = self.mic_child.take() {
@@ -89,6 +99,18 @@ impl ActiveRecording {
                 .map_err(|e| PlatformError::Record(format!("failed creating dir: {e}")))?;
         }
 
+        #[cfg(target_os = "windows")]
+        {
+            Self::start_windows(spec)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::start_linux(spec)
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn start_linux(spec: RecordSpec) -> Result<Self, PlatformError> {
         let effective_audio = if spec.kind == RecordKind::Gif {
             AudioMode::None
         } else {
@@ -151,8 +173,6 @@ impl ActiveRecording {
             ))
         })?;
 
-        // When recording System + Mic simultaneously, capture mic track alongside via ffmpeg
-        // and mix losslessly on stop without re-encoding video.
         let (mic_child, raw_mic_path) = if effective_audio == AudioMode::Both {
             let mic_path =
                 std::env::temp_dir().join(format!("veil-rec-mic-{}-{seq}.m4a", std::process::id()));
@@ -195,6 +215,73 @@ impl ActiveRecording {
         })
     }
 
+    #[cfg(target_os = "windows")]
+    fn start_windows(spec: RecordSpec) -> Result<Self, PlatformError> {
+        let seq = REC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let raw_video_path = if spec.kind == RecordKind::Gif {
+            std::env::temp_dir().join(format!("veil-rec-{}-{seq}.mp4", std::process::id()))
+        } else {
+            spec.output_path.clone()
+        };
+        let _ = fs::remove_file(&raw_video_path);
+
+        let (mon_x, mon_y) = crate::windows::monitor_physical_origin(&spec.monitor_name)
+            .unwrap_or((spec.monitor_logical.x, spec.monitor_logical.y));
+        let (ox, oy, w, h) = spec.windows_physical_rect(mon_x, mon_y);
+        let fps = if spec.kind == RecordKind::Gif {
+            spec.gif_fps.clamp(5, 30)
+        } else {
+            spec.fps.clamp(10, 120)
+        };
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-y",
+            "-f",
+            "gdigrab",
+            "-framerate",
+            &fps.to_string(),
+            "-offset_x",
+            &ox.to_string(),
+            "-offset_y",
+            &oy.to_string(),
+            "-video_size",
+            &format!("{w}x{h}"),
+            "-i",
+            "desktop",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&raw_video_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        let video_child = cmd.spawn().map_err(|e| {
+            PlatformError::Record(format!(
+                "failed to start ffmpeg (ensure ffmpeg.exe is on PATH): {e}"
+            ))
+        })?;
+
+        Ok(Self {
+            spec,
+            video_child,
+            mic_child: None,
+            raw_video_path,
+            raw_mic_path: None,
+            started_at: Instant::now(),
+            stopped: false,
+        })
+    }
+
     pub fn elapsed(&self) -> Duration {
         self.started_at.elapsed()
     }
@@ -207,13 +294,13 @@ impl ActiveRecording {
         self.spec.audio
     }
 
-    /// Gracefully stop recording (`SIGINT`), finalize MP4/audio mix or 2-pass GIF,
+    /// Gracefully stop recording, finalize MP4/audio mix or 2-pass GIF,
     /// and return the final output path.
     pub fn stop(mut self) -> Result<PathBuf, PlatformError> {
         self.stopped = true;
-        send_sigint(self.video_child.id());
-        if let Some(ref mic) = self.mic_child {
-            send_sigint(mic.id());
+        graceful_stop(&mut self.video_child);
+        if let Some(ref mut mic) = self.mic_child {
+            graceful_stop(mic);
         }
         wait_with_timeout(&mut self.video_child, Duration::from_secs(6));
         if let Some(mut mic) = self.mic_child.take() {
@@ -222,7 +309,7 @@ impl ActiveRecording {
 
         if !self.raw_video_path.exists() {
             return Err(PlatformError::Record(
-                "recording produced no output file (wf-recorder exited early)".into(),
+                "recording produced no output file (recorder exited early)".into(),
             ));
         }
 
@@ -251,7 +338,6 @@ impl ActiveRecording {
                                 return Ok(self.spec.output_path.clone());
                             }
                             Err(_) => {
-                                // Fall back to system-audio MP4 rather than losing the recording.
                                 move_file(&self.raw_video_path, &self.spec.output_path)?;
                                 return Ok(self.spec.output_path.clone());
                             }
@@ -270,6 +356,13 @@ fn move_file(from: &Path, to: &Path) -> Result<(), PlatformError> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
+    #[cfg(target_os = "windows")]
+    if to.exists() {
+        let _ = fs::remove_file(to);
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+    }
     fs::copy(from, to).map_err(|e| {
         PlatformError::Record(format!(
             "failed moving recording to {}: {e}",
@@ -280,11 +373,23 @@ fn move_file(from: &Path, to: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
-fn send_sigint(pid: u32) {
-    // SAFETY: `pid` is a valid child process id owned by `ActiveRecording`.
-    #[allow(unsafe_code)]
-    unsafe {
-        let _ = libc::kill(pid as libc::pid_t, libc::SIGINT);
+fn graceful_stop(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let pid = child.id();
+        // SAFETY: `pid` is a valid child process id owned by `ActiveRecording`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGINT);
+        }
     }
 }
 
@@ -396,12 +501,11 @@ mod tests {
             output_path: PathBuf::from("/tmp/out.mp4"),
         };
         assert_eq!(spec.geometry_arg(), "2661,55 640x480");
+        assert_eq!(spec.windows_physical_rect(2560, 0), (2661, 55, 640, 480));
     }
 
     #[test]
     fn record_geometry_clamps_strictly_inside_monitor_bounds() {
-        // Crop touching the right/bottom border of Display 1 (0..2560 x 0..1440) must never
-        // spill onto adjacent Display 2 at x = 2560.
         let spec = RecordSpec {
             rect: PhysicalRect::new(2400, 1300, 300, 200),
             monitor_logical: LogicalRect {

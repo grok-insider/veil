@@ -1645,7 +1645,16 @@ pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
         path: tmp.display().to_string(),
         source,
     })?;
-    if let Err(source) = fs::rename(&tmp, path) {
+    let rename_res = match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        #[cfg(target_os = "windows")]
+        Err(_) if path.exists() => {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path)
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(source) = rename_res {
         let _ = fs::remove_file(&tmp);
         return Err(ExportError::Io {
             path: path.display().to_string(),

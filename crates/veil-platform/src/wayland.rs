@@ -724,7 +724,7 @@ pub fn capture_outputs(
             f64::from(out.scale.max(1))
         };
         let monitor = MonitorGeometry {
-            wayland_name: out.wayland_name,
+            display_id: i64::from(out.wayland_name),
             name: out.name.clone(),
             logical: LogicalRect {
                 x: out.logical_x,
@@ -1008,8 +1008,8 @@ impl OutputCapturer {
         })
     }
 
-    pub fn wayland_name(&self) -> u32 {
-        self.state.outputs[self.output_idx].wayland_name
+    pub fn display_id(&self) -> i64 {
+        i64::from(self.state.outputs[self.output_idx].wayland_name)
     }
 
     /// Capture the output and unpack only `rect` into an RGBA8 `CaptureFrame`.
@@ -1150,8 +1150,8 @@ impl Drop for OutputCapturer {
     }
 }
 
-/// Resolve the Wayland registry global `name` (`u32`) for a named output (e.g. `"DP-2"`).
-pub fn output_wayland_name(output_name: &str) -> Option<u32> {
+/// Resolve the Wayland registry global `name` (`i64`) for a named output (e.g. `"DP-2"`).
+pub fn output_display_id(output_name: &str) -> Option<i64> {
     let conn = Connection::connect_to_env().ok()?;
     let display = conn.display();
     let mut queue = conn.new_event_queue();
@@ -1171,7 +1171,7 @@ pub fn output_wayland_name(output_name: &str) -> Option<u32> {
         .outputs
         .iter()
         .find(|o| o.name == output_name)
-        .map(|o| o.wayland_name);
+        .map(|o| i64::from(o.wayland_name));
     for out in &state.outputs {
         if let Some(xo) = &out.xdg_output {
             xo.destroy();

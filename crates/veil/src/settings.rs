@@ -12,6 +12,21 @@ use crate::theme::{self, Palette};
 
 pub const SETTINGS_SIZE: (f32, f32) = (600.0, 580.0);
 
+#[cfg(target_os = "windows")]
+const CONFIG_PATH_LABEL: &str = r"%APPDATA%\veil\config.toml";
+#[cfg(not(target_os = "windows"))]
+const CONFIG_PATH_LABEL: &str = "~/.config/veil/config.toml";
+
+#[cfg(target_os = "windows")]
+const CLIPBOARD_COPY_SUBTITLE: &str = "Also place the saved capture on the Windows clipboard";
+#[cfg(not(target_os = "windows"))]
+const CLIPBOARD_COPY_SUBTITLE: &str = "Also place the saved capture on the Wayland clipboard";
+
+#[cfg(target_os = "windows")]
+const WINDOW_SNAP_TITLE: &str = "Hover window snap (Windows DWM)";
+#[cfg(not(target_os = "windows"))]
+const WINDOW_SNAP_TITLE: &str = "Hover window snap (Hyprland IPC)";
+
 pub type SaveCallback = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -315,7 +330,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .child(checkbox_row(
                 "chk-copy-save",
                 "Copy PNG after saving",
-                "Also place the saved capture on the Wayland clipboard",
+                CLIPBOARD_COPY_SUBTITLE,
                 state.config.general.copy_after_save,
                 p,
                 |s| s.config.general.copy_after_save = !s.config.general.copy_after_save,
@@ -344,7 +359,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .gap(10.0)
             .child(checkbox_row(
                 "chk-window-snap",
-                "Hover window snap (Hyprland IPC)",
+                WINDOW_SNAP_TITLE,
                 "Highlight windows under cursor; click snaps, drag selects free region, Space toggles",
                 state.config.capture.window_snap,
                 p,
@@ -573,7 +588,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                 .child(text("Veil Settings").font(theme::HEADING).color(p.ink))
                 .child(spacer())
                 .child(
-                    text("~/.config/veil/config.toml")
+                    text(CONFIG_PATH_LABEL)
                         .font(theme::MONO_READOUT)
                         .color(p.ink_muted),
                 ),

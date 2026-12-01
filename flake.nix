@@ -37,6 +37,7 @@
                 lockFile = ./Cargo.lock;
                 outputHashes = {
                   "fabrials-theme-0.1.0" = "sha256-vSJ869CXUArRlG/NxGwR8wITAYzVJ71gSV7T+L22YNk=";
+                  "naga-30.0.1" = runeHash;
                   "parley_engine-0.12.0" = runeHash;
                   "rune-0.0.1" = runeHash;
                   "rune-core-0.0.1" = runeHash;
@@ -51,6 +52,7 @@
                   "rune-text-0.0.1" = runeHash;
                   "rune-tiny-skia-path-0.11.4" = runeHash;
                   "sctk-adwaita-0.10.1" = runeHash;
+                  "wgpu-hal-30.0.1" = runeHash;
                   "winit-0.30.13" = runeHash;
                 };
               };
