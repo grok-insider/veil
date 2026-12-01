@@ -38,7 +38,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-use crate::{MonitorCapture, PlatformError, hyprland};
+use crate::{MonitorCapture, PlatformError, kde};
 
 struct OutputInfo {
     wayland_name: u32,
@@ -53,6 +53,51 @@ struct OutputInfo {
     scale: i32,
     transform: MonitorTransform,
     xdg_output: Option<ZxdgOutputV1>,
+}
+
+impl OutputInfo {
+    fn to_geometry(&self, focused: bool) -> MonitorGeometry {
+        let (phys_w, phys_h) = if self.mode_w > 0 && self.mode_h > 0 {
+            if self.transform.swaps_axes() {
+                (self.mode_h, self.mode_w)
+            } else {
+                (self.mode_w, self.mode_h)
+            }
+        } else {
+            let s = self.scale.max(1) as u32;
+            (self.logical_w.max(1) * s, self.logical_h.max(1) * s)
+        };
+        let logical_w = if self.logical_w > 0 {
+            self.logical_w
+        } else {
+            (phys_w / self.scale.max(1) as u32).max(1)
+        };
+        let logical_h = if self.logical_h > 0 {
+            self.logical_h
+        } else {
+            (phys_h / self.scale.max(1) as u32).max(1)
+        };
+        let scale = if logical_w > 0 && phys_w > 0 {
+            (f64::from(phys_w) / f64::from(logical_w)).max(1.0)
+        } else {
+            f64::from(self.scale.max(1))
+        };
+        MonitorGeometry {
+            display_id: i64::from(self.wayland_name),
+            name: self.name.clone(),
+            logical: LogicalRect {
+                x: self.logical_x,
+                y: self.logical_y,
+                width: logical_w,
+                height: logical_h,
+            },
+            physical_width: phys_w,
+            physical_height: phys_h,
+            scale,
+            transform: self.transform,
+            focused,
+        }
+    }
 }
 
 struct ShmBuffer {
@@ -609,11 +654,13 @@ pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, 
 }
 
 /// Capture either all Wayland outputs or a single named output (`only_output`),
-/// optionally reusing a pre-fetched Hyprland monitor list to avoid duplicate IPC.
+/// optionally merging compositor focus/scale hints (from Hyprland, Sway, or Niri).
+/// Automatically falls back to KDE Plasma 6 (`spectacle -b -n`) when neither
+/// `ext-image-copy-capture-v1` nor `zwlr-screencopy-v1` is exposed.
 pub fn capture_outputs(
     include_cursor: bool,
     only_output: Option<&str>,
-    hypr_monitors: Option<&[hyprland::HyprMonitor]>,
+    focus_hints: Option<&HashMap<String, (bool, f64)>>,
 ) -> Result<Vec<MonitorCapture>, PlatformError> {
     let conn =
         Connection::connect_to_env().map_err(|e| PlatformError::WaylandConnect(e.to_string()))?;
@@ -659,20 +706,11 @@ pub fn capture_outputs(
         None => (0..state.outputs.len()).collect(),
     };
 
-    let fetched_mons;
-    let mons_slice: &[hyprland::HyprMonitor] = match hypr_monitors {
-        Some(m) => m,
-        None => {
-            fetched_mons = hyprland::monitors().unwrap_or_default();
-            &fetched_mons
-        }
-    };
-    let hypr_focus: HashMap<&str, (bool, f64)> = mons_slice
-        .iter()
-        .map(|m| (m.name.as_str(), (m.focused, m.scale)))
-        .collect();
+    let empty_hints = HashMap::new();
+    let hints = focus_hints.unwrap_or(&empty_hints);
 
-    // Prefer ext-image-copy-capture-v1, fall back to zwlr-screencopy-v1.
+    // Prefer ext-image-copy-capture-v1, fall back to zwlr-screencopy-v1, and on
+    // KDE Plasma 6 (KWin without screencopy) fall back to authorized `spectacle -b -n`.
     let raw_results = if let (Some(src_mgr), Some(cap_mgr)) =
         (state.ext_source_mgr.clone(), state.ext_capture_mgr.clone())
     {
@@ -694,18 +732,32 @@ pub fn capture_outputs(
             &wlr_mgr,
             include_cursor,
         )?
+    } else if kde::is_kde_session() {
+        let wl_mons: Vec<MonitorGeometry> = state
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, o)| o.to_geometry(i == 0))
+            .collect();
+        for out in &state.outputs {
+            if let Some(xo) = &out.xdg_output {
+                xo.destroy();
+            }
+        }
+        let _ = conn.flush();
+        return kde::capture_outputs(include_cursor, only_output, &wl_mons);
     } else {
         return Err(PlatformError::UnsupportedCompositor);
     };
 
-    let any_hypr_focused = hypr_focus.values().any(|(f, _)| *f);
+    let any_hint_focused = hints.values().any(|(f, _)| *f);
     let mut captures = Vec::with_capacity(raw_results.len());
     for (idx, frame, transform) in raw_results {
         let out = &state.outputs[idx];
-        let (focused, hypr_scale) = hypr_focus
+        let (focused, hint_scale) = hints
             .get(out.name.as_str())
             .copied()
-            .unwrap_or((!any_hypr_focused && idx == 0, 0.0));
+            .unwrap_or((!any_hint_focused && idx == 0, 0.0));
         let logical_w = if out.logical_w > 0 {
             out.logical_w
         } else {
@@ -716,8 +768,8 @@ pub fn capture_outputs(
         } else {
             (frame.height / out.scale.max(1) as u32).max(1)
         };
-        let scale = if hypr_scale > 0.0 {
-            hypr_scale
+        let scale = if hint_scale > 0.0 {
+            hint_scale
         } else if logical_w > 0 {
             f64::from(frame.width) / f64::from(logical_w)
         } else {
@@ -959,6 +1011,7 @@ pub struct OutputCapturer {
     state: State,
     output_idx: usize,
     include_cursor: bool,
+    kde_fallback: Option<kde::KdeCapturer>,
 }
 
 impl OutputCapturer {
@@ -986,17 +1039,32 @@ impl OutputCapturer {
             .roundtrip(&mut state)
             .map_err(|e| PlatformError::WaylandDispatch(e.to_string()))?;
 
-        if (state.ext_source_mgr.is_none() || state.ext_capture_mgr.is_none())
-            && state.wlr_screencopy.is_none()
-        {
-            return Err(PlatformError::UnsupportedCompositor);
-        }
-
         let output_idx = state
             .outputs
             .iter()
             .position(|o| o.name == output_name)
             .unwrap_or(0);
+
+        let has_wayland_capture = (state.ext_source_mgr.is_some()
+            && state.ext_capture_mgr.is_some())
+            || state.wlr_screencopy.is_some();
+
+        let kde_fallback = if !has_wayland_capture {
+            if kde::is_kde_session() {
+                let all: Vec<MonitorGeometry> = state
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| o.to_geometry(i == output_idx))
+                    .collect();
+                let target = all[output_idx].clone();
+                Some(kde::KdeCapturer::new(target, all, include_cursor))
+            } else {
+                return Err(PlatformError::UnsupportedCompositor);
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             conn,
@@ -1005,6 +1073,7 @@ impl OutputCapturer {
             state,
             output_idx,
             include_cursor,
+            kde_fallback,
         })
     }
 
@@ -1014,6 +1083,9 @@ impl OutputCapturer {
 
     /// Capture the output and unpack only `rect` into an RGBA8 `CaptureFrame`.
     pub fn capture_rect(&mut self, rect: PhysicalRect) -> Result<CaptureFrame, PlatformError> {
+        if let Some(kde_cap) = &mut self.kde_fallback {
+            return kde_cap.capture_rect(rect);
+        }
         let (shm, y_invert, transform) = if let (Some(src_mgr), Some(cap_mgr)) = (
             self.state.ext_source_mgr.clone(),
             self.state.ext_capture_mgr.clone(),
@@ -1150,33 +1222,97 @@ impl Drop for OutputCapturer {
     }
 }
 
-/// Resolve the Wayland registry global `name` (`i64`) for a named output (e.g. `"DP-2"`).
-pub fn output_display_id(output_name: &str) -> Option<i64> {
-    let conn = Connection::connect_to_env().ok()?;
+/// Resolve Wayland registry global `name` (`i64`) for every active output in a single
+/// Wayland connection (avoids opening N connections on multi-monitor setups).
+pub fn output_display_ids() -> HashMap<String, i64> {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return HashMap::new();
+    };
     let display = conn.display();
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     let mut state = State::new();
 
     let _registry = display.get_registry(&qh, ());
-    queue.roundtrip(&mut state).ok()?;
+    if queue.roundtrip(&mut state).is_err() {
+        return HashMap::new();
+    }
     if let Some(mgr) = state.xdg_output_mgr.clone() {
         for (idx, out) in state.outputs.iter_mut().enumerate() {
             out.xdg_output = Some(mgr.get_xdg_output(&out.wl_output, &qh, idx));
         }
     }
-    queue.roundtrip(&mut state).ok()?;
+    let _ = queue.roundtrip(&mut state);
 
-    let found = state
+    let map: HashMap<String, i64> = state
         .outputs
         .iter()
-        .find(|o| o.name == output_name)
-        .map(|o| i64::from(o.wayland_name));
+        .map(|o| (o.name.clone(), i64::from(o.wayland_name)))
+        .collect();
     for out in &state.outputs {
         if let Some(xo) = &out.xdg_output {
             xo.destroy();
         }
     }
     let _ = conn.flush();
-    found
+    map
+}
+
+/// Resolve the Wayland registry global `name` (`i64`) for a named output (e.g. `"DP-2"`).
+pub fn output_display_id(output_name: &str) -> Option<i64> {
+    output_display_ids().remove(output_name)
+}
+
+/// Enumerate active Wayland outputs using `wl_output` + `zxdg_output_manager_v1`.
+/// Works on every Wayland compositor (Hyprland, Sway, Niri, River, Wayfire, COSMIC, KDE Plasma 6).
+pub fn monitors() -> Vec<MonitorGeometry> {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return Vec::new();
+    };
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut state = State::new();
+
+    let _registry = display.get_registry(&qh, ());
+    if queue.roundtrip(&mut state).is_err() || state.outputs.is_empty() {
+        return Vec::new();
+    }
+    if let Some(mgr) = state.xdg_output_mgr.clone() {
+        for (idx, out) in state.outputs.iter_mut().enumerate() {
+            out.xdg_output = Some(mgr.get_xdg_output(&out.wl_output, &qh, idx));
+        }
+    }
+    let _ = queue.roundtrip(&mut state);
+
+    let mons: Vec<MonitorGeometry> = state
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| o.to_geometry(i == 0))
+        .collect();
+    for out in &state.outputs {
+        if let Some(xo) = &out.xdg_output {
+            xo.destroy();
+        }
+    }
+    let _ = conn.flush();
+    mons
+}
+
+/// Check whether the active Wayland compositor advertises `zwlr_screencopy_manager_v1`
+/// (supported by Hyprland, Sway, Niri, River, Wayfire, LabWC; absent on KWin / COSMIC).
+pub fn supports_wlr_screencopy() -> bool {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return false;
+    };
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut state = State::new();
+    let _registry = display.get_registry(&qh, ());
+    if queue.roundtrip(&mut state).is_err() {
+        return false;
+    }
+    state.wlr_screencopy.is_some()
 }

@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Veil
+GenericName=Screenshot & Annotation Tool
+Comment=Freeze-first native screenshot and in-place annotation tool
+Exec=veil
+Icon=dev.fabrials.veil
+Terminal=false
+Categories=Graphics;Utility;
+Keywords=screenshot;capture;annotate;snip;pin;record;wayland;
+StartupNotify=false
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+Actions=CaptureScreen;CaptureWindow;Settings;
+
+[Desktop Action CaptureScreen]
+Name=Capture Screen
+Exec=veil capture --screen
+
+[Desktop Action CaptureWindow]
+Name=Capture Active Window
+Exec=veil capture --window
+
+[Desktop Action Settings]
+Name=Settings
+Exec=veil settings

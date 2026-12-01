@@ -1,0 +1,30 @@
+# Maintainer: Fabrials <admin@grokinsider.net>
+pkgname=veil-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Freeze-first native screenshot and in-place annotation tool in Rust + Rune (Wayland: Hyprland, Sway, Niri, River, Wayfire, COSMIC, KDE Plasma 6)"
+arch=('x86_64')
+url="https://github.com/grok-insider/veil"
+license=('MIT')
+provides=('veil')
+conflicts=('veil')
+depends=('wayland' 'libxkbcommon' 'vulkan-icd-loader' 'wl-clipboard')
+optdepends=(
+  'wf-recorder: MP4/GIF screen recording on wlroots compositors (Hyprland, Sway, Niri, River, Wayfire)'
+  'wl-screenrec: hardware-accelerated alternative recorder on wlroots compositors'
+  'gpu-screen-recorder: MP4/GIF screen recording on KDE Plasma 6 and COSMIC'
+  'ffmpeg: GIF conversion and dual-track audio muxing'
+  'spectacle: silent screen/window capture backend on KDE Plasma 6'
+  'tesseract: opt-in OCR text extraction'
+)
+source=("veil-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/veil-v${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/veil-v${pkgver}-linux-x86_64"
+  install -Dm755 veil "${pkgdir}/usr/bin/veil"
+  install -Dm644 dev.fabrials.veil.desktop "${pkgdir}/usr/share/applications/dev.fabrials.veil.desktop"
+  install -Dm644 dev.fabrials.veil.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/dev.fabrials.veil.png"
+  install -Dm644 dev.fabrials.veil.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/dev.fabrials.veil.svg"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

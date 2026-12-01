@@ -1,12 +1,22 @@
-//! Cross-platform OS adapters for Veil (Linux/Wayland + Hyprland, Windows 10/11,
-//! plus optional OCR, Upload, Syl, and MP4/GIF recording).
+//! Cross-platform OS adapters for Veil:
+//! - Linux/Wayland: Hyprland, Sway, Niri, River, Wayfire, LabWC, COSMIC (`ext-image-copy-capture-v1` /
+//!   `zwlr-screencopy-v1` + compositor IPC + `wl_output`/`xdg-output`), and KDE Plasma 6
+//!   (KWin `wlr-layer-shell` + authorized `spectacle -b -n` + `gpu-screen-recorder`).
+//! - Windows 10/11: Per-Monitor-V2 GDI capture, DWM window snap, native Win32 clipboard, `ffmpeg` `gdigrab`.
+//! - Cross-platform optional OCR, Upload, Syl, and MP4/GIF recording.
 
 pub mod clipboard;
 #[cfg(target_os = "linux")]
 pub mod hyprland;
+#[cfg(target_os = "linux")]
+pub mod kde;
 pub mod last_region;
+#[cfg(target_os = "linux")]
+pub mod niri;
 pub mod ocr;
 pub mod record;
+#[cfg(target_os = "linux")]
+pub mod sway;
 pub mod syl;
 pub mod upload;
 #[cfg(target_os = "linux")]
@@ -54,7 +64,9 @@ pub enum PlatformError {
     WaylandConnect(String),
     #[error("Wayland dispatch failed: {0}")]
     WaylandDispatch(String),
-    #[error("compositor supports neither ext-image-copy-capture-v1 nor zwlr-screencopy-v1")]
+    #[error(
+        "compositor supports neither ext-image-copy-capture-v1 nor zwlr-screencopy-v1 (supported: Hyprland, Sway, Niri, River, Wayfire, COSMIC, KDE Plasma 6)"
+    )]
     UnsupportedCompositor,
     #[error("no active outputs found")]
     NoOutputs,
@@ -88,42 +100,85 @@ pub use wayland::{OutputCapturer, output_display_id};
 #[cfg(target_os = "windows")]
 pub use windows::{OutputCapturer, output_display_id};
 
+#[cfg(target_os = "linux")]
+fn hypr_monitors_to_geometries(mons: &[hyprland::HyprMonitor]) -> Vec<MonitorGeometry> {
+    use veil_core::{LogicalRect, MonitorTransform};
+    let ids = wayland::output_display_ids();
+    mons.iter()
+        .map(|m| {
+            let scale = m.scale.max(1.0);
+            let transform = MonitorTransform::from_wl_value(m.transform);
+            let (phys_w, phys_h) = if transform.swaps_axes() {
+                (m.height, m.width)
+            } else {
+                (m.width, m.height)
+            };
+            let log_w = (f64::from(phys_w) / scale).round().max(1.0) as u32;
+            let log_h = (f64::from(phys_h) / scale).round().max(1.0) as u32;
+            let display_id = ids.get(&m.name).copied().unwrap_or(0);
+            MonitorGeometry {
+                display_id,
+                name: m.name.clone(),
+                logical: LogicalRect {
+                    x: m.x,
+                    y: m.y,
+                    width: log_w,
+                    height: log_h,
+                },
+                physical_width: phys_w,
+                physical_height: phys_h,
+                scale,
+                transform,
+                focused: m.focused,
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_focus_hints() -> HashMap<String, (bool, f64)> {
+    if let Some(mons) = hyprland::monitors() {
+        return mons
+            .into_iter()
+            .map(|m| (m.name, (m.focused, m.scale)))
+            .collect();
+    }
+    if let Some(outs) = sway::outputs() {
+        return outs
+            .into_iter()
+            .map(|o| (o.name, (o.focused, o.scale.unwrap_or(1.0))))
+            .collect();
+    }
+    if let Some(mons) = niri::monitors() {
+        return mons
+            .into_iter()
+            .map(|m| (m.name, (m.focused, m.scale)))
+            .collect();
+    }
+    HashMap::new()
+}
+
 /// Enumerate active monitors with logical/physical geometry and focus state.
+/// On Linux: Hyprland IPC -> Sway IPC -> Niri IPC -> generic Wayland (`wl_output` + `xdg-output`).
 pub fn monitors() -> Vec<MonitorGeometry> {
     #[cfg(target_os = "linux")]
     {
-        use veil_core::{LogicalRect, MonitorTransform};
-        hyprland::monitors()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| {
-                let scale = m.scale.max(1.0);
-                let transform = MonitorTransform::from_wl_value(m.transform);
-                let (phys_w, phys_h) = if transform.swaps_axes() {
-                    (m.height, m.width)
-                } else {
-                    (m.width, m.height)
-                };
-                let log_w = (f64::from(phys_w) / scale).round().max(1.0) as u32;
-                let log_h = (f64::from(phys_h) / scale).round().max(1.0) as u32;
-                let display_id = wayland::output_display_id(&m.name).unwrap_or(0);
-                MonitorGeometry {
-                    display_id,
-                    name: m.name,
-                    logical: LogicalRect {
-                        x: m.x,
-                        y: m.y,
-                        width: log_w,
-                        height: log_h,
-                    },
-                    physical_width: phys_w,
-                    physical_height: phys_h,
-                    scale,
-                    transform,
-                    focused: m.focused,
-                }
-            })
-            .collect()
+        if let Some(mons) = hyprland::monitors()
+            && !mons.is_empty()
+        {
+            return hypr_monitors_to_geometries(&mons);
+        }
+        if let Some(mons) = sway::monitors()
+            && !mons.is_empty()
+        {
+            return mons;
+        }
+        if let Some(mons) = niri::monitors()
+            && !mons.is_empty()
+        {
+            return mons;
+        }
+        wayland::monitors()
     }
     #[cfg(target_os = "windows")]
     {
@@ -144,10 +199,18 @@ pub fn cursor_pos() -> Option<(f32, f32)> {
 }
 
 /// Visible top-level window snap candidates grouped by monitor name.
+/// On compositors without a window-tree IPC (River, Wayfire, COSMIC, KDE), returns empty
+/// and Veil's built-in 2D visual panel detector handles hover snapping automatically.
 pub fn visible_windows_by_monitor() -> HashMap<String, Vec<WindowCandidate>> {
     #[cfg(target_os = "linux")]
     {
-        hyprland::visible_windows_by_monitor()
+        if hyprland::socket_path().is_some() {
+            return hyprland::visible_windows_by_monitor();
+        }
+        if sway::is_available() {
+            return sway::visible_windows_by_monitor();
+        }
+        HashMap::new()
     }
     #[cfg(target_os = "windows")]
     {
@@ -163,58 +226,99 @@ pub fn active_window_physical() -> Option<(String, PhysicalRect)> {
     }
     #[cfg(target_os = "linux")]
     {
-        let mons = hyprland::monitors()?;
-        let win = hyprland::active_window()?;
-        let mon = mons
+        if let Some(mons) = hyprland::monitors()
+            && let Some(win) = hyprland::active_window()
+        {
+            let mon = mons
+                .iter()
+                .find(|m| m.id == win.monitor)
+                .or_else(|| mons.iter().find(|m| m.focused))?;
+            let scale = mon.scale.max(1.0);
+            let lx = (win.at[0] - mon.x).max(0) as f64;
+            let ly = (win.at[1] - mon.y).max(0) as f64;
+            let lw = win.size[0].max(1) as f64;
+            let lh = win.size[1].max(1) as f64;
+            return Some((
+                mon.name.clone(),
+                PhysicalRect::new(
+                    (lx * scale).round() as u32,
+                    (ly * scale).round() as u32,
+                    (lw * scale).round() as u32,
+                    (lh * scale).round() as u32,
+                ),
+            ));
+        }
+        if sway::is_available() {
+            return sway::active_window_physical();
+        }
+        None
+    }
+}
+
+/// Direct active-window capture fallback for compositors that do not expose global window
+/// geometry over IPC (KDE Plasma 6 via `org.kde.KWin.ScreenShot2` or `spectacle -b -n -a`).
+pub fn capture_active_window_direct(
+    include_cursor: bool,
+) -> Option<Result<MonitorCapture, PlatformError>> {
+    #[cfg(target_os = "linux")]
+    {
+        if kde::is_kde_session() {
+            return Some(kde::capture_active_window(include_cursor));
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = include_cursor;
+        None
+    }
+}
+
+/// Capture only the focused monitor in a single IPC/enumeration pass (avoids duplicate
+/// monitor queries for `veil capture --screen`).
+pub fn capture_focused_output(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        let hints = linux_focus_hints();
+        let focused_name = hints
             .iter()
-            .find(|m| m.id == win.monitor)
-            .or_else(|| mons.iter().find(|m| m.focused))?;
-        let scale = mon.scale.max(1.0);
-        let lx = (win.at[0] - mon.x).max(0) as f64;
-        let ly = (win.at[1] - mon.y).max(0) as f64;
-        let lw = win.size[0].max(1) as f64;
-        let lh = win.size[1].max(1) as f64;
-        Some((
-            mon.name.clone(),
-            PhysicalRect::new(
-                (lx * scale).round() as u32,
-                (ly * scale).round() as u32,
-                (lw * scale).round() as u32,
-                (lh * scale).round() as u32,
-            ),
-        ))
+            .find(|(_, (focused, _))| *focused)
+            .map(|(name, _)| name.clone());
+        let hints_ref = (!hints.is_empty()).then_some(&hints);
+        wayland::capture_outputs(include_cursor, focused_name.as_deref(), hints_ref)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mons = windows::enumerate_win_monitors();
+        let focused = mons
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| mons.first())
+            .map(|m| m.name.clone());
+        windows::capture_outputs_for_monitors(&mons, include_cursor, focused.as_deref())
     }
 }
 
 /// Capture all active outputs into memory in parallel.
 pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
+    capture_outputs(include_cursor, None)
+}
+
+/// Capture either all outputs or one named output.
+pub fn capture_outputs(
+    include_cursor: bool,
+    only_output: Option<&str>,
+) -> Result<Vec<MonitorCapture>, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        wayland::capture_all_outputs(include_cursor)
+        let hints = linux_focus_hints();
+        let hints_ref = (!hints.is_empty()).then_some(&hints);
+        wayland::capture_outputs(include_cursor, only_output, hints_ref)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::capture_all_outputs(include_cursor)
+        windows::capture_outputs(include_cursor, only_output)
     }
-}
-
-/// Capture either all outputs or one named output.
-#[cfg(target_os = "linux")]
-pub fn capture_outputs(
-    include_cursor: bool,
-    only_output: Option<&str>,
-    hypr_monitors: Option<&[hyprland::HyprMonitor]>,
-) -> Result<Vec<MonitorCapture>, PlatformError> {
-    wayland::capture_outputs(include_cursor, only_output, hypr_monitors)
-}
-
-/// Capture either all outputs or one named output.
-#[cfg(target_os = "windows")]
-pub fn capture_outputs(
-    include_cursor: bool,
-    only_output: Option<&str>,
-) -> Result<Vec<MonitorCapture>, PlatformError> {
-    windows::capture_outputs(include_cursor, only_output)
 }
 
 /// Capture all outputs and (optionally) visible window snap candidates in parallel,
@@ -228,21 +332,44 @@ pub fn capture_with_windows(
 ) {
     #[cfg(target_os = "linux")]
     {
-        let hypr_mons = hyprland::monitors();
-        std::thread::scope(|scope| {
-            let win_handle = scope.spawn(|| {
-                if window_snap {
-                    match &hypr_mons {
-                        Some(mons) => hyprland::visible_windows_for_monitors(mons),
-                        None => hyprland::visible_windows_by_monitor(),
+        if let Some(hypr_mons) = hyprland::monitors() {
+            let hints: HashMap<String, (bool, f64)> = hypr_mons
+                .iter()
+                .map(|m| (m.name.clone(), (m.focused, m.scale)))
+                .collect();
+            return std::thread::scope(|scope| {
+                let win_handle = scope.spawn(|| {
+                    if window_snap {
+                        hyprland::visible_windows_for_monitors(&hypr_mons)
+                    } else {
+                        HashMap::new()
                     }
-                } else {
-                    Default::default()
-                }
+                });
+                let cap_res = wayland::capture_outputs(include_cursor, None, Some(&hints));
+                (cap_res, win_handle.join().unwrap_or_default())
             });
-            let cap_res = capture_outputs(include_cursor, None, hypr_mons.as_deref());
-            (cap_res, win_handle.join().unwrap_or_default())
-        })
+        }
+        if let Some(sway_outs) = sway::outputs() {
+            let hints: HashMap<String, (bool, f64)> = sway_outs
+                .iter()
+                .map(|o| (o.name.clone(), (o.focused, o.scale.unwrap_or(1.0))))
+                .collect();
+            return std::thread::scope(|scope| {
+                let win_handle = scope.spawn(|| {
+                    if window_snap {
+                        sway::visible_windows_for_outputs(&sway_outs)
+                    } else {
+                        HashMap::new()
+                    }
+                });
+                let cap_res = wayland::capture_outputs(include_cursor, None, Some(&hints));
+                (cap_res, win_handle.join().unwrap_or_default())
+            });
+        }
+        let hints = linux_focus_hints();
+        let hints_ref = (!hints.is_empty()).then_some(&hints);
+        let cap_res = wayland::capture_outputs(include_cursor, None, hints_ref);
+        (cap_res, HashMap::new())
     }
     #[cfg(target_os = "windows")]
     {

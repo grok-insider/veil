@@ -32,8 +32,6 @@ use veil_platform::last_region::{self, LastRegion};
 use veil_platform::ocr::{CommandOcr, OcrPort};
 use veil_platform::record::{ActiveRecording, RecordSpec};
 use veil_platform::upload::{CurlUpload, UploadPort};
-#[cfg(target_os = "linux")]
-use veil_platform::hyprland;
 use veil_platform::{MonitorCapture, clipboard, syl};
 
 use crate::overlay::{self, OVERLAY_NAMESPACE, OverlayState};
@@ -879,51 +877,40 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
     };
 
     let active_win = if req.target == CaptureTarget::Window {
-        Some(
-            veil_platform::active_window_physical()
-                .ok_or_else(|| "no active window found".to_string())?,
-        )
+        veil_platform::active_window_physical()
     } else {
         None
     };
 
-    #[cfg(target_os = "linux")]
-    let captures = {
-        let hypr_mons = hyprland::monitors();
-        let only_output: Option<&str> =
-            match (&req.target, &last_saved, &active_win, hypr_mons.as_deref()) {
-                (CaptureTarget::Last, Some(last), _, _) => Some(last.monitor_name.as_str()),
-                (CaptureTarget::Window, _, Some((mon_name, _)), _) => Some(mon_name.as_str()),
-                (CaptureTarget::Screen | CaptureTarget::Region, _, _, Some(mons)) => mons
-                    .iter()
-                    .find(|m| m.focused)
-                    .or_else(|| mons.first())
-                    .map(|m| m.name.as_str()),
-                _ => None,
-            };
-        veil_platform::capture_outputs(
-            config.capture.include_cursor,
-            only_output,
-            hypr_mons.as_deref(),
-        )
-        .map_err(|e| e.to_string())?
+    // KDE Plasma 6 (and other compositors without global window-tree IPC) can capture
+    // the active window directly without pre-fetching monitor coordinates.
+    let direct_window_cap = if req.target == CaptureTarget::Window && active_win.is_none() {
+        match veil_platform::capture_active_window_direct(config.capture.include_cursor) {
+            Some(Ok(cap)) => Some(cap),
+            Some(Err(err)) => return Err(err.to_string()),
+            None => return Err("no active window found".to_string()),
+        }
+    } else {
+        None
     };
 
-    #[cfg(target_os = "windows")]
-    let captures = {
-        let win_mons = veil_platform::monitors();
-        let only_output: Option<&str> = match (&req.target, &last_saved, &active_win) {
-            (CaptureTarget::Last, Some(last), _) => Some(last.monitor_name.as_str()),
-            (CaptureTarget::Window, _, Some((mon_name, _))) => Some(mon_name.as_str()),
-            (CaptureTarget::Screen | CaptureTarget::Region, _, _) => win_mons
-                .iter()
-                .find(|m| m.focused)
-                .or_else(|| win_mons.first())
-                .map(|m| m.name.as_str()),
-            _ => None,
-        };
-        veil_platform::capture_outputs(config.capture.include_cursor, only_output)
-            .map_err(|e| e.to_string())?
+    let captures = if let Some(cap) = direct_window_cap {
+        vec![cap]
+    } else {
+        match (&req.target, &last_saved, &active_win) {
+            (CaptureTarget::Last, Some(last), _) => veil_platform::capture_outputs(
+                config.capture.include_cursor,
+                Some(last.monitor_name.as_str()),
+            )
+            .map_err(|e| e.to_string())?,
+            (CaptureTarget::Window, _, Some((mon_name, _))) => veil_platform::capture_outputs(
+                config.capture.include_cursor,
+                Some(mon_name.as_str()),
+            )
+            .map_err(|e| e.to_string())?,
+            _ => veil_platform::capture_focused_output(config.capture.include_cursor)
+                .map_err(|e| e.to_string())?,
+        }
     };
 
     let (cap, rect) = match req.target {
@@ -946,14 +933,20 @@ pub fn capture_immediate(config: &Config, req: &CaptureRequest) -> Result<Option
             (cap, rect)
         }
         CaptureTarget::Window => {
-            let (mon_name, phys) = active_win.as_ref().expect("window checked above");
-            let cap = captures
-                .iter()
-                .find(|c| c.monitor.name == *mon_name)
-                .or_else(|| captures.iter().find(|c| c.monitor.focused))
-                .or_else(|| captures.first())
-                .ok_or_else(|| "no active monitor found".to_string())?;
-            (cap, phys.clamped_to(cap.frame.width, cap.frame.height))
+            if let Some((mon_name, phys)) = active_win.as_ref() {
+                let cap = captures
+                    .iter()
+                    .find(|c| c.monitor.name == *mon_name)
+                    .or_else(|| captures.iter().find(|c| c.monitor.focused))
+                    .or_else(|| captures.first())
+                    .ok_or_else(|| "no active monitor found".to_string())?;
+                (cap, phys.clamped_to(cap.frame.width, cap.frame.height))
+            } else {
+                let cap = captures
+                    .first()
+                    .ok_or_else(|| "no active window captured".to_string())?;
+                (cap, PhysicalRect::new(0, 0, cap.frame.width, cap.frame.height))
+            }
         }
     };
 

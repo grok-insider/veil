@@ -81,7 +81,7 @@ pub fn trim_heap() {
 #[derive(Clone, Debug)]
 pub(crate) struct WinMonitor {
     hmon: isize,
-    name: String,
+    pub(crate) name: String,
     /// Physical desktop virtual-screen rect in pixels.
     phys_x: i32,
     phys_y: i32,
@@ -89,7 +89,7 @@ pub(crate) struct WinMonitor {
     phys_h: u32,
     scale: f64,
     primary: bool,
-    focused: bool,
+    pub(crate) focused: bool,
 }
 
 impl WinMonitor {

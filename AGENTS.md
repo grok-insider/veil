@@ -26,16 +26,24 @@ One Cargo workspace, hexagonal boundaries:
   vector rasterizer + `ab_glyph` IBM Plex Sans SemiBold text & step numbers +
   QR decoding (`rqrr`) + Clean Frame wrapper + fast PNG/WebP/JPEG encoder.
 - **`veil-platform`** (`crates/veil-platform`): OS adapters. Linux/Wayland
-  (Hyprland): parallel multi-monitor capture via `ext-image-copy-capture-v1`
-  with fallback to `zwlr-screencopy-v1`, direct Hyprland IPC socket
-  (`j/monitors`, `j/clients`, `j/activewindow`, `j/cursorpos`), Wayland clipboard
-  (`wl-copy`/`wl-paste` + `VEIL_CLIPBOARD_MOCK`), `wf-recorder`/`ffmpeg` MP4 &
-  GIF recording. Windows 10/11: Per-Monitor-V2 multi-monitor capture (`BitBlt`
-  top-down 32-bit DIB + cursor compositing + `OutputCapturer`), DWM
-  `DWMWA_EXTENDED_FRAME_BOUNDS` / `DWMWA_CLOAKED` window snap & active window,
-  native Win32 clipboard (`PNG` + `CF_DIB` + `CF_UNICODETEXT`), and `ffmpeg`
-  `gdigrab` MP4 & 2-pass GIF recording. Cross-platform opt-in `OcrPort`
-  (`CommandOcr`), opt-in `UploadPort` (`CurlUpload`), and Syl integration.
+  (Hyprland, Sway, Niri, River, Wayfire, LabWC, COSMIC, KDE Plasma 6): parallel
+  multi-monitor capture via `ext-image-copy-capture-v1` with fallback to
+  `zwlr-screencopy-v1`, KDE Plasma 6 native `org.kde.KWin.ScreenShot2` D-Bus
+  pipe (`CaptureScreen`/`CaptureArea`/`CaptureActiveWindow`), and raw-PPM
+  `spectacle -b -n`; direct compositor
+  IPC sockets for Hyprland (`j/monitors`, `j/clients`, `j/activewindow`,
+  `j/cursorpos`), Sway (`$SWAYSOCK` `GET_OUTPUTS`/`GET_TREE`), and Niri
+  (`$NIRI_SOCKET` `Outputs`/`FocusedOutput`), with generic `wl_output` +
+  `xdg-output` fallback; Wayland clipboard (`wl-copy`/`wl-paste` +
+  `VEIL_CLIPBOARD_MOCK`); `wf-recorder`/`wl-screenrec`/`gpu-screen-recorder` +
+  `ffmpeg` MP4 & GIF recording. Windows 10/11: Per-Monitor-V2 multi-monitor
+  capture (`BitBlt` top-down 32-bit DIB + cursor compositing + persistent
+  `OutputCapturer`), DWM `DWMWA_EXTENDED_FRAME_BOUNDS` / `DWMWA_CLOAKED` window
+  snap & O(1) active window/cursor, zero-decode Win32 clipboard (`PNG` + direct
+  `HGLOBAL` `CF_DIB` + `CF_UNICODETEXT`), `ffmpeg` `gdigrab` MP4 & 2-pass GIF
+  recording, embedded PE icon/manifest/`VERSIONINFO`, and MSIX packaging.
+  Cross-platform opt-in `OcrPort` (`CommandOcr`), opt-in `UploadPort`
+  (`CurlUpload`), and Syl integration.
 - **`veil-ipc`** (`crates/veil-ipc`): Newline-framed JSON protocol over
   `$XDG_RUNTIME_DIR/veil/ipc.sock` (mode `0600` on Unix) or authenticated
   `127.0.0.1` loopback TCP (`%LOCALAPPDATA%\veil\ipc.addr` on Windows) for

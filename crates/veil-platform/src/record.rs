@@ -36,7 +36,7 @@ impl RecordSpec {
     /// Compute the even-aligned global Wayland geometry string `"X,Y WxH"` required by
     /// H.264 (`yuv420p`) and `wf-recorder -g`, clamped strictly inside `monitor_logical`
     /// so crops touching a monitor border never spill onto an adjacent display.
-    pub fn geometry_arg(&self) -> String {
+    fn aligned_logical_rect(&self) -> (i32, i32, u32, u32) {
         let s = self.monitor_scale.max(1.0);
         let mon_w = self.monitor_logical.width.max(2);
         let mon_h = self.monitor_logical.height.max(2);
@@ -51,7 +51,19 @@ impl RecordSpec {
         // H.264 yuv420p requires even width and height >= 2.
         let w = (lw & !1).max(2);
         let h = (lh & !1).max(2);
+        (x, y, w, h)
+    }
+
+    pub fn geometry_arg(&self) -> String {
+        let (x, y, w, h) = self.aligned_logical_rect();
         format!("{x},{y} {w}x{h}")
+    }
+
+    /// Region argument for `gpu-screen-recorder -w region -region WxH+X+Y` (KDE Plasma 6 / COSMIC).
+    #[cfg(not(target_os = "windows"))]
+    pub fn gsr_region_arg(&self) -> String {
+        let (x, y, w, h) = self.aligned_logical_rect();
+        format!("{w}x{h}+{x}+{y}")
     }
 
     /// Compute even-aligned physical virtual-desktop `(offset_x, offset_y, width, height)`
@@ -134,44 +146,30 @@ impl ActiveRecording {
             spec.fps.clamp(10, 120)
         };
 
-        let mut cmd = Command::new("wf-recorder");
-        if !spec.monitor_name.is_empty() {
-            cmd.arg("-o").arg(&spec.monitor_name);
-        }
-        cmd.arg("-g")
-            .arg(&geo)
-            .arg("-r")
-            .arg(fps.to_string())
-            .arg("-c")
-            .arg("libx264")
-            .arg("-p")
-            .arg("preset=veryfast")
-            .arg("-p")
-            .arg("crf=20")
-            .arg("-x")
-            .arg("yuv420p")
-            .arg("-f")
-            .arg(&raw_video_path)
-            .arg("-y")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        match effective_audio {
-            AudioMode::None => {}
-            AudioMode::System | AudioMode::Both => {
-                cmd.arg("-a@DEFAULT_MONITOR@");
-            }
-            AudioMode::Mic => {
-                cmd.arg("-a@DEFAULT_SOURCE@");
-            }
-        }
-
-        let video_child = cmd.spawn().map_err(|e| {
-            PlatformError::Record(format!(
-                "failed to start wf-recorder (ensure wf-recorder is installed): {e}"
-            ))
-        })?;
+        let wlr_ok = crate::wayland::supports_wlr_screencopy();
+        let video_child = if wlr_ok {
+            // wlroots compositors (Hyprland, Sway, Niri, River, Wayfire, LabWC):
+            // prefer `wf-recorder`, fall back to `wl-screenrec`, then `gpu-screen-recorder`.
+            spawn_wf_recorder(&spec, &geo, fps, effective_audio, &raw_video_path)
+                .or_else(|_| spawn_wl_screenrec(&spec, &geo, fps, effective_audio, &raw_video_path))
+                .or_else(|_| {
+                    spawn_gpu_screen_recorder(&spec, fps, effective_audio, &raw_video_path)
+                })
+                .map_err(|_| {
+                    PlatformError::Record(
+                        "no Wayland recorder found (install wf-recorder, wl-screenrec, or gpu-screen-recorder)".into(),
+                    )
+                })?
+        } else {
+            // Non-wlr compositors (KDE Plasma 6, COSMIC): use PipeWire/portal `gpu-screen-recorder`.
+            spawn_gpu_screen_recorder(&spec, fps, effective_audio, &raw_video_path).map_err(
+                |e| {
+                    PlatformError::Record(format!(
+                        "KDE Plasma / COSMIC screen recording requires `gpu-screen-recorder` (install gpu-screen-recorder): {e}"
+                    ))
+                },
+            )?
+        };
 
         let (mic_child, raw_mic_path) = if effective_audio == AudioMode::Both {
             let mic_path =
@@ -351,6 +349,112 @@ impl ActiveRecording {
             }
         }
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_wf_recorder(
+    spec: &RecordSpec,
+    geo: &str,
+    fps: u32,
+    audio: AudioMode,
+    raw_video_path: &Path,
+) -> std::io::Result<Child> {
+    let mut cmd = Command::new("wf-recorder");
+    if !spec.monitor_name.is_empty() {
+        cmd.arg("-o").arg(&spec.monitor_name);
+    }
+    cmd.arg("-g")
+        .arg(geo)
+        .arg("-r")
+        .arg(fps.to_string())
+        .arg("-c")
+        .arg("libx264")
+        .arg("-p")
+        .arg("preset=veryfast")
+        .arg("-p")
+        .arg("crf=20")
+        .arg("-x")
+        .arg("yuv420p")
+        .arg("-f")
+        .arg(raw_video_path)
+        .arg("-y")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match audio {
+        AudioMode::None => {}
+        AudioMode::System | AudioMode::Both => {
+            cmd.arg("-a@DEFAULT_MONITOR@");
+        }
+        AudioMode::Mic => {
+            cmd.arg("-a@DEFAULT_SOURCE@");
+        }
+    }
+    cmd.spawn()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_wl_screenrec(
+    spec: &RecordSpec,
+    geo: &str,
+    fps: u32,
+    audio: AudioMode,
+    raw_video_path: &Path,
+) -> std::io::Result<Child> {
+    let mut cmd = Command::new("wl-screenrec");
+    if !spec.monitor_name.is_empty() {
+        cmd.arg("-o").arg(&spec.monitor_name);
+    }
+    cmd.arg("-g")
+        .arg(geo)
+        .arg("--max-fps")
+        .arg(fps.to_string())
+        .arg("-f")
+        .arg(raw_video_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match audio {
+        AudioMode::None => {}
+        AudioMode::System | AudioMode::Both => {
+            cmd.arg("--audio").arg("--audio-device").arg("@DEFAULT_MONITOR@");
+        }
+        AudioMode::Mic => {
+            cmd.arg("--audio").arg("--audio-device").arg("@DEFAULT_SOURCE@");
+        }
+    }
+    cmd.spawn()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_gpu_screen_recorder(
+    spec: &RecordSpec,
+    fps: u32,
+    audio: AudioMode,
+    raw_video_path: &Path,
+) -> std::io::Result<Child> {
+    let mut cmd = Command::new("gpu-screen-recorder");
+    cmd.arg("-w")
+        .arg("region")
+        .arg("-region")
+        .arg(spec.gsr_region_arg())
+        .arg("-f")
+        .arg(fps.to_string())
+        .arg("-o")
+        .arg(raw_video_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match audio {
+        AudioMode::None => {}
+        AudioMode::System | AudioMode::Both => {
+            cmd.arg("-a").arg("default_output");
+        }
+        AudioMode::Mic => {
+            cmd.arg("-a").arg("default_input");
+        }
+    }
+    cmd.spawn()
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<(), PlatformError> {

@@ -34,7 +34,7 @@ memmap2 = "0.9.12"
 png = "0.18.1"
 rqrr = "0.11.0"
 rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", default-features = false }
-rustix = { version = "1.1.6", features = ["fs", "mm", "shm"] }
+rustix = { version = "1.1.6", features = ["fs", "mm", "pipe", "shm"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
 thiserror = "2.0.21"
@@ -45,6 +45,7 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging", "uns
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 windows = "0.62.2"
 windows-sys = "0.61.2"
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api"] }
 
 veil-core = { path = "crates/veil-core" }
 veil-export = { path = "crates/veil-export" }

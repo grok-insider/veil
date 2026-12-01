@@ -1,0 +1,158 @@
+name: Release Binaries (Windows + Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    name: Build Windows x64 (ZIP + MSIX)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release veil.exe
+        run: cargo build --release -p veil
+
+      - name: Package portable ZIP and Microsoft Store-ready MSIX
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          $ver = if ($cargoToml -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.1.0' }
+          New-Item -ItemType Directory -Force -Path dist\windows, dist\zip-stage | Out-Null
+
+          # 1. Portable ZIP (works immediately from GitHub Releases)
+          Copy-Item target\release\veil.exe dist\zip-stage\veil.exe
+          Copy-Item LICENSE dist\zip-stage\LICENSE
+          Compress-Archive -Path dist\zip-stage\* -DestinationPath "dist\windows\Veil-v$ver-windows-x64.zip" -Force
+
+          # 2. Unsigned Microsoft Store-ready MSIX
+          .\packaging\windows\msix\build-msix.ps1 `
+            -BinaryPath target\release\veil.exe `
+            -OutDir dist\windows `
+            -Version $ver
+          Move-Item -Force "dist\windows\Veil-$ver-x64.msix" "dist\windows\Veil-v$ver-windows-x64.msix"
+          Remove-Item -Force "dist\windows\Veil-$ver-x64.msix.sha256" -ErrorAction SilentlyContinue
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.msix
+
+  linux-x86_64:
+    name: Build Linux x86_64 (tar.gz + deb + rpm + Arch pkg.tar.zst)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Wayland/Vulkan build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release veil
+        run: cargo build --release -p veil
+
+      - name: Package tar.gz, deb, rpm, and Arch pkg.tar.zst
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/\1/p' Cargo.toml | head -n1)"
+          export VEIL_VERSION="$VER"
+          mkdir -p dist/linux
+
+          # 1. Portable tar.gz (used for manual installs & AUR veil-bin)
+          STAGE="dist/veil-v${VER}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/veil "$STAGE/veil"
+          cp LICENSE "$STAGE/LICENSE"
+          cp packaging/linux/dev.fabrials.veil.desktop "$STAGE/dev.fabrials.veil.desktop"
+          cp packaging/windows/msix/Assets/Square44x44Logo.targetsize-256.png "$STAGE/dev.fabrials.veil.png"
+          cp packaging/windows/assets/veil-icon.svg "$STAGE/dev.fabrials.veil.svg"
+          tar -C dist -czf "dist/linux/veil-v${VER}-linux-x86_64.tar.gz" "veil-v${VER}-linux-x86_64"
+
+          # 2. Native .deb, .rpm, and Arch .pkg.tar.zst via nFPM
+          NFPM_VER="2.41.3"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          /tmp/nfpm package -f packaging/linux/nfpm.yaml -p deb -t "dist/linux/veil-v${VER}-linux-x86_64.deb"
+          /tmp/nfpm package -f packaging/linux/nfpm.yaml -p rpm -t "dist/linux/veil-v${VER}-linux-x86_64.rpm"
+          /tmp/nfpm package -f packaging/linux/nfpm.yaml -p archlinux -t "dist/linux/veil-v${VER}-linux-x86_64.pkg.tar.zst"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/linux/*
+
+  publish-release:
+    name: Publish GitHub Release + SHA256SUMS
+    needs: [windows-x64, linux-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist-all
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veil-release-bundle
+          path: dist-all/*
+
+      - name: Attach to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-all/*
+          generate_release_notes: true
