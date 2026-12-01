@@ -111,13 +111,49 @@ sudo apt install ./veil-v*-linux-x86_64.deb
 sudo dnf install ./veil-v*-linux-x86_64.rpm
 ```
 
-### NixOS / Nix Flakes
+### NixOS / Home Manager
+
+Run directly without installing:
 
 ```bash
 nix run github:grok-insider/veil
 ```
 
-Or add `github:grok-insider/veil` as a flake input (includes `wl-clipboard`, `wf-recorder`, and `ffmpeg` in its wrapper `PATH`).
+Or enable the compositor-aware **Home Manager** module (`inputs.veil.homeManagerModules.default`):
+
+```nix
+{
+  programs.veil.enable = true;
+}
+```
+
+That single line installs `veil` (with `.desktop` entry, icons, `wl-clipboard`, `wf-recorder`, and `ffmpeg`), enables the `veil.service` systemd user daemon, and **automatically configures only the compositor you actually use**:
+
+- If `wayland.windowManager.hyprland.enable = true`: adds Veil's `no_anim` `layerrule` and default shortcuts.
+- If `wayland.windowManager.sway.enable = true`: adds Veil's default `keybindings`.
+- On **Niri, KDE Plasma 6, River, Wayfire, or COSMIC**: emits **zero** Hyprland/Sway config (only the package + systemd user daemon).
+
+Every option can be customized declaratively or left editable in-app via `veil settings` (when `programs.veil.settings` is omitted, `~/.config/veil/config.toml` stays writable):
+
+```nix
+{
+  programs.veil = {
+    enable = true;
+    # hyprland.enable / sway.enable auto-detect by default; override explicitly if needed:
+    # hyprland.enable = false;
+    # sway.enable = false;
+    keybindings = {
+      capture = "Print";
+      screen = "Shift+Print";
+      window = "Ctrl+Print";
+      pin = "Super+Shift+P";
+      restorePins = "Super+Shift+G";
+    };
+    # Optional: omit to configure everything visually in `veil settings`
+    # settings.general.format = "webp";
+  };
+}
+```
 
 ### Generic Linux (`.tar.gz`)
 
@@ -156,18 +192,27 @@ cargo build --release -p veil
 
 ## Desktop Setup
 
-### Hyprland
+### Zero-friction setup (`veil setup` + `veil settings`)
 
-Add `no_anim` rules so the frozen capture veil appears instantaneously with zero compositor fade, and bind your preferred keys in `~/.config/hypr/hyprland.conf`:
+After installing Veil on **Hyprland, Sway, Niri, or KDE Plasma 6**, run:
+
+```bash
+veil setup            # auto-detects compositor, writes isolated drop-in + enables veil.service
+veil setup --dry-run  # preview exact changes without touching any files
+veil setup --uninstall
+```
+
+- **Hyprland / Sway / Niri:** writes a clean drop-in file (`~/.config/{hypr,sway,niri}/veil.{conf,kdl}`), adds one idempotent `source`/`include` line, enables `systemd --user` `veil.service`, and hot-reloads the compositor. Never overwrites read-only `/nix/store` Home Manager configs.
+- **Live shortcut editing:** open **`veil settings` → Shortcuts** to customize all 5 shortcuts visually and click **Apply to \<Compositor\>** (or **Save** to sync automatically). On **Windows 10/11**, saving hot-reloads Win32 `RegisterHotKey` immediately without restarting `veil daemon`.
+
+<details>
+<summary>Manual compositor configuration (if you prefer managing dotfiles yourself)</summary>
+
+#### Hyprland (`~/.config/hypr/hyprland.conf`)
 
 ```ini
 exec-once = veil daemon
-
-layerrule = noanim, veil-overlay
-layerrule = noanim, veil-pin
-layerrule = noanim, veil-toast
-layerrule = noanim, veil-hud
-layerrule = noanim, veil-frame
+layerrule = no_anim on, match:namespace ^veil-(overlay|pin|toast|hud|frame)$
 
 bind = , Print, exec, veil
 bind = SHIFT, Print, exec, veil capture --screen
@@ -176,22 +221,18 @@ bind = SUPER SHIFT, P, exec, veil pin --clipboard
 bind = SUPER SHIFT, G, exec, veil pin --restore
 ```
 
-### Sway
-
-Add to `~/.config/sway/config`:
+#### Sway (`~/.config/sway/config`)
 
 ```ini
 exec veil daemon
 bindsym Print exec veil
 bindsym Shift+Print exec veil capture --screen
-bindsym Ctrl+Print exec veil capture --window
-bindsym $mod+Shift+p exec veil pin --clipboard
-bindsym $mod+Shift+g exec veil pin --restore
+bindsym Control+Print exec veil capture --window
+bindsym Mod4+Shift+p exec veil pin --clipboard
+bindsym Mod4+Shift+g exec veil pin --restore
 ```
 
-### Niri
-
-Add to `~/.config/niri/config.kdl`:
+#### Niri (`~/.config/niri/config.kdl`)
 
 ```kdl
 spawn-at-startup "veil" "daemon"
@@ -199,25 +240,29 @@ spawn-at-startup "veil" "daemon"
 binds {
     Print { spawn "veil"; }
     Shift+Print { spawn "veil" "capture" "--screen"; }
+    Ctrl+Print { spawn "veil" "capture" "--window"; }
     Mod+Shift+P { spawn "veil" "pin" "--clipboard"; }
     Mod+Shift+G { spawn "veil" "pin" "--restore"; }
 }
 ```
 
+</details>
+
 ### KDE Plasma 6
 
 1. Install Veil using the `.pkg.tar.zst`, `.rpm`, or `.deb` package so `/usr/share/applications/dev.fabrials.veil.desktop` registers `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2` with KWin (enabling ~15 ms zero-dialog captures without `spectacle`).
-2. Add `veil daemon` under **System Settings → Autostart**.
+2. Run `veil setup` (or `systemctl --user enable --now veil.service`) to autostart the daemon.
 3. Bind `veil` (and `veil capture --screen` / `veil capture --window`) under **System Settings → Keyboard → Shortcuts**.
 
 ### Windows 10 / 11
 
-Start `veil daemon` (runs silently in the system tray). Global hotkeys are registered automatically via Win32 `RegisterHotKey` (0.0% idle CPU) and can be customized under `[hotkeys]` in `%APPDATA%\veil\config.toml`:
+Start `veil daemon` (runs silently in the system tray). Global hotkeys are registered automatically via Win32 `RegisterHotKey` (0.0% idle CPU) and can be edited live in **`veil settings` → Shortcuts** (or under `[hotkeys]` in `%APPDATA%\veil\config.toml`):
 
 | Default Windows Hotkey | Action |
 |---|---|
 | `Alt+Shift+S` | Interactive region capture overlay |
 | `Alt+Shift+F` | Instant full-screen capture to clipboard |
+| `Alt+Shift+W` | Instant active window capture to clipboard |
 | `Alt+Shift+P` | Pin current clipboard image |
 | `Alt+Shift+G` | Restore click-through (ghost) pins |
 
@@ -242,7 +287,8 @@ veil pin --close-all              # Close all floating pins
 veil edit [path]                  # Open clipboard image (or file) in Veil's annotator
 veil scroll [-o out.png]          # Live vertical scrolling screenshot
 veil record [--gif] [--stop]      # Start/stop MP4 or 2-pass GIF recording
-veil settings                     # Open settings window
+veil settings                     # Open settings window (including Shortcuts tab)
+veil setup [--dry-run|--uninstall] # Auto-configure compositor drop-in + systemd user service
 veil status / veil stop           # Query or stop resident daemon
 ```
 
@@ -300,12 +346,13 @@ fps = 60
 gif_fps = 15
 audio = "system"            # "none" | "system" | "mic" | "both"
 
-[hotkeys]                   # Used by `veil daemon` on Windows
+[hotkeys]                   # Used by `veil daemon` (Windows) and `veil setup` / `veil settings` (Linux)
 enabled = true
-capture = "Alt+Shift+S"
-screen = "Alt+Shift+F"
-pin = "Alt+Shift+P"
-restore_pins = "Alt+Shift+G"
+capture = "Print"           # Windows default: "Alt+Shift+S"
+screen = "Shift+Print"      # Windows default: "Alt+Shift+F"
+window = "Ctrl+Print"       # Windows default: "Alt+Shift+W"
+pin = "Super+Shift+P"       # Windows default: "Alt+Shift+P"
+restore_pins = "Super+Shift+G" # Windows default: "Alt+Shift+G"
 ```
 
 ---

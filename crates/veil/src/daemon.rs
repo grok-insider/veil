@@ -1422,10 +1422,34 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         .map_err(|e| format!("failed setting nonblocking IPC socket: {e}"))?;
 
     let config_arc = Arc::new(Mutex::new(config.clone()));
+    #[cfg(target_os = "windows")]
+    let win_hotkeys: Arc<Mutex<Option<veil_platform::windows::GlobalHotkeyListener>>> =
+        Arc::new(Mutex::new(None));
+    #[cfg(target_os = "windows")]
+    let win_hotkeys_ctx: Arc<Mutex<Option<DaemonContext>>> = Arc::new(Mutex::new(None));
+
     let cfg_for_save = config_arc.clone();
+    #[cfg(target_os = "windows")]
+    let hk_slot_for_save = win_hotkeys.clone();
+    #[cfg(target_os = "windows")]
+    let hk_ctx_for_save = win_hotkeys_ctx.clone();
     let on_save: settings::SaveCallback = Arc::new(move |new_cfg| {
         save_config_file(new_cfg)?;
         *cfg_for_save.lock().unwrap() = new_cfg.clone();
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(Err(err)) = crate::setup::sync_if_installed(&new_cfg.hotkeys) {
+                eprintln!("veil: compositor shortcut sync warning: {err}");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ctx) = hk_ctx_for_save.lock().unwrap().as_ref().cloned() {
+                let mut slot = hk_slot_for_save.lock().unwrap();
+                *slot = None; // Drop old listener first so Win32 unregisters old chords cleanly.
+                *slot = spawn_windows_hotkeys(&ctx, &new_cfg.hotkeys);
+            }
+        }
         Ok(())
     });
 
@@ -1467,42 +1491,11 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         scrolling: Arc::new(Mutex::new(None)),
     };
 
-    // Windows global hotkeys (non-fatal if another app owns a chord):
-    // Ctrl+Alt+S -> Capture Region, Ctrl+Alt+T -> Restore Ghost Click-Through Pins.
     #[cfg(target_os = "windows")]
     {
-        let sc_app = app_handle.clone();
-        let sc_ctx = ctx.clone();
-        let sc_shutdown = shutdown.clone();
-        std::thread::spawn(move || {
-            for _ in 0..40 {
-                if sc_shutdown.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok(cap_chord) = "Ctrl+Alt+S".parse() {
-                    let c = sc_ctx.clone();
-                    match sc_app.register_shortcut(cap_chord, move |_, _| {
-                        let _ = c.trigger_region_capture(CaptureRequest::default());
-                    }) {
-                        Ok(_) | Err(rune::ShortcutError::Conflict) => {
-                            if let Ok(restore_chord) = "Ctrl+Alt+T".parse() {
-                                let c2 = sc_ctx.clone();
-                                let _ = sc_app.register_shortcut(restore_chord, move |_, _| {
-                                    c2.restore_all_pins();
-                                });
-                            }
-                            return;
-                        }
-                        Err(rune::ShortcutError::NotRunning) => {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        Err(_) => return,
-                    }
-                } else {
-                    return;
-                }
-            }
-        });
+        *win_hotkeys_ctx.lock().unwrap() = Some(ctx.clone());
+        let initial_hk = ctx.config.lock().unwrap().hotkeys.clone();
+        *win_hotkeys.lock().unwrap() = spawn_windows_hotkeys(&ctx, &initial_hk);
     }
 
     // System tray (StatusNotifierItem on Linux, Win32 Shell_NotifyIcon on Windows).
@@ -1790,57 +1783,68 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         })
         .map_err(|e| format!("failed spawning IPC thread: {e}"))?;
 
-    #[cfg(target_os = "windows")]
-    let _win_hotkeys = {
-        const HK_CAPTURE: i32 = 1;
-        const HK_SCREEN: i32 = 2;
-        const HK_PIN: i32 = 3;
-        const HK_RESTORE_PINS: i32 = 4;
-        let hk = ctx.config.lock().unwrap().hotkeys.clone();
-        if hk.enabled {
-            let hk_ctx = ctx.clone();
-            veil_platform::windows::GlobalHotkeyListener::start(
-                vec![
-                    (HK_CAPTURE, hk.capture),
-                    (HK_SCREEN, hk.screen),
-                    (HK_PIN, hk.pin),
-                    (HK_RESTORE_PINS, hk.restore_pins),
-                ],
-                move |id| match id {
-                    HK_CAPTURE => {
-                        let _ = hk_ctx.trigger_region_capture(CaptureRequest::default());
-                    }
-                    HK_SCREEN => {
-                        hk_ctx.spawn_immediate_capture(CaptureRequest {
-                            target: CaptureTarget::Screen,
-                            ..Default::default()
-                        });
-                    }
-                    HK_PIN => {
-                        if let Ok(frame) = load_clipboard_frame() {
-                            hk_ctx.spawn_pin(frame);
-                        }
-                    }
-                    HK_RESTORE_PINS => {
-                        hk_ctx.restore_all_pins();
-                    }
-                    _ => {}
-                },
-            )
-        } else {
-            None
-        }
-    };
-
     let result = app.try_run();
     #[cfg(target_os = "windows")]
-    drop(_win_hotkeys);
+    {
+        *win_hotkeys.lock().unwrap() = None;
+    }
     ctx.shutdown_active_sessions();
     shutdown.store(true, Ordering::SeqCst);
     wake.signal();
     let _ = ipc_thread.join();
     wake.close();
     result
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_hotkeys(
+    ctx: &DaemonContext,
+    hk: &veil_core::config::HotkeysConfig,
+) -> Option<veil_platform::windows::GlobalHotkeyListener> {
+    if !hk.enabled {
+        return None;
+    }
+    const HK_CAPTURE: i32 = 1;
+    const HK_SCREEN: i32 = 2;
+    const HK_WINDOW: i32 = 3;
+    const HK_PIN: i32 = 4;
+    const HK_RESTORE_PINS: i32 = 5;
+    let hk_ctx = ctx.clone();
+    veil_platform::windows::GlobalHotkeyListener::start(
+        vec![
+            (HK_CAPTURE, hk.capture.clone()),
+            (HK_SCREEN, hk.screen.clone()),
+            (HK_WINDOW, hk.window.clone()),
+            (HK_PIN, hk.pin.clone()),
+            (HK_RESTORE_PINS, hk.restore_pins.clone()),
+        ],
+        move |id| match id {
+            HK_CAPTURE => {
+                let _ = hk_ctx.trigger_region_capture(CaptureRequest::default());
+            }
+            HK_SCREEN => {
+                hk_ctx.spawn_immediate_capture(CaptureRequest {
+                    target: CaptureTarget::Screen,
+                    ..Default::default()
+                });
+            }
+            HK_WINDOW => {
+                hk_ctx.spawn_immediate_capture(CaptureRequest {
+                    target: CaptureTarget::Window,
+                    ..Default::default()
+                });
+            }
+            HK_PIN => {
+                if let Ok(frame) = load_clipboard_frame() {
+                    hk_ctx.spawn_pin(frame);
+                }
+            }
+            HK_RESTORE_PINS => {
+                hk_ctx.restore_all_pins();
+            }
+            _ => {}
+        },
+    )
 }
 
 /// Cross-platform zero-CPU-wakeup signaler for the daemon IPC accept loop.

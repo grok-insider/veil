@@ -49,8 +49,8 @@ One Cargo workspace, hexagonal boundaries:
   `127.0.0.1` loopback TCP (`%LOCALAPPDATA%\veil\ipc.addr` on Windows) for
   `capture`, `pin`, `edit`, `record`, `scroll`, `settings`, `status`, `stop`.
 - **`veil`** (`crates/veil`, Rune): Single binary with `daemon`, `capture`,
-  `pin`, `edit`, `record`, `scroll`, `settings`, `status`, `stop`, `--snap`,
-  and `--list-scenes`. Resident daemon uses `App::windowless().keep_running()` +
+  `pin`, `edit`, `record`, `scroll`, `settings`, `setup`, `status`, `stop`,
+  `--snap`, and `--list-scenes`. Resident daemon uses `App::windowless().keep_running()` +
   `rune::tray::Tray` + fullscreen `veil-overlay`, floating `veil-pin`,
   bottom-right `veil-toast`, top-center `veil-hud`, and click-through
   `veil-frame` slots (all with `release_gpu_when_hidden()` = 0 MB idle VRAM).

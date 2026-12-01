@@ -319,30 +319,47 @@ impl Default for SylConfig {
     }
 }
 
-/// Global desktop hotkeys registered by `veil daemon` on Windows (`RegisterHotKey`).
-/// On Linux/Wayland, configure keybindings natively in your compositor (Hyprland, Sway, Niri, KDE).
+/// Global desktop hotkeys (`RegisterHotKey` on Windows, compositor drop-in config via
+/// `veil setup` / `veil settings` on Hyprland, Sway, and Niri).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeysConfig {
     pub enabled: bool,
-    /// Interactive region capture overlay (default: `Alt+Shift+S`).
+    /// Interactive region capture overlay.
     pub capture: String,
-    /// Instant focused-monitor screenshot to clipboard (default: `Alt+Shift+F`).
+    /// Instant focused-monitor screenshot to clipboard.
     pub screen: String,
-    /// Pin current clipboard image as a floating pin (default: `Alt+Shift+P`).
+    /// Instant active window screenshot to clipboard.
+    pub window: String,
+    /// Pin current clipboard image as a floating pin.
     pub pin: String,
-    /// Restore click-through (ghost) pins (default: `Alt+Shift+G`).
+    /// Restore click-through (ghost) pins.
     pub restore_pins: String,
 }
 
 impl Default for HotkeysConfig {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            capture: "Alt+Shift+S".into(),
-            screen: "Alt+Shift+F".into(),
-            pin: "Alt+Shift+P".into(),
-            restore_pins: "Alt+Shift+G".into(),
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                enabled: true,
+                capture: "Alt+Shift+S".into(),
+                screen: "Alt+Shift+F".into(),
+                window: "Alt+Shift+W".into(),
+                pin: "Alt+Shift+P".into(),
+                restore_pins: "Alt+Shift+G".into(),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {
+                enabled: true,
+                capture: "Print".into(),
+                screen: "Shift+Print".into(),
+                window: "Ctrl+Print".into(),
+                pin: "Super+Shift+P".into(),
+                restore_pins: "Super+Shift+G".into(),
+            }
         }
     }
 }

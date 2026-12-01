@@ -4,6 +4,7 @@ mod overlay;
 mod pin;
 mod record_hud;
 mod settings;
+mod setup;
 mod startup;
 mod theme;
 mod toast;
@@ -100,6 +101,18 @@ enum Command {
     },
     /// Open the Veil settings window.
     Settings,
+    /// Configure desktop autostart (`veil.service`) and compositor shortcuts (Hyprland, Sway, Niri, KDE).
+    Setup {
+        /// Target compositor (`auto`, `hyprland`, `sway`, `niri`, `kde`).
+        #[arg(long)]
+        compositor: Option<String>,
+        /// Print what would be written without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove Veil's compositor drop-in and disable `veil.service`.
+        #[arg(long)]
+        uninstall: bool,
+    },
     /// Query resident daemon status.
     Status,
     /// Stop resident daemon cleanly.
@@ -336,6 +349,11 @@ fn main() {
                 daemon::run_standalone_settings(load_config())
             }
         },
+        Command::Setup {
+            compositor,
+            dry_run,
+            uninstall,
+        } => setup::run_cli(&load_config(), compositor.as_deref(), dry_run, uninstall),
         Command::Capture {
             screen,
             window,

@@ -20,6 +20,10 @@ contents:
     dst: /usr/share/applications/dev.fabrials.veil.desktop
     file_info:
       mode: 0644
+  - src: packaging/linux/veil.service
+    dst: /usr/lib/systemd/user/veil.service
+    file_info:
+      mode: 0644
   - src: packaging/windows/msix/Assets/Square44x44Logo.targetsize-256.png
     dst: /usr/share/icons/hicolor/256x256/apps/dev.fabrials.veil.png
     file_info:

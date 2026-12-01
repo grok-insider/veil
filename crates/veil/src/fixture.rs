@@ -39,6 +39,11 @@ pub const SETTINGS_SCENES: &[SettingsScene] = &[
         *s = SettingsState::from_config(Config::default(), None);
         s.dark = Some(false);
     }),
+    ("settings-shortcuts", |s| {
+        *s = SettingsState::from_config(Config::default(), None);
+        s.tab = SettingsTab::Shortcuts;
+        s.dark = Some(true);
+    }),
     ("settings-extras", |s| {
         *s = SettingsState::from_config(Config::default(), None);
         s.tab = SettingsTab::Extras;

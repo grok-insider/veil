@@ -109,6 +109,7 @@ jobs:
           cp target/release/veil "$STAGE/veil"
           cp LICENSE "$STAGE/LICENSE"
           cp packaging/linux/dev.fabrials.veil.desktop "$STAGE/dev.fabrials.veil.desktop"
+          cp packaging/linux/veil.service "$STAGE/veil.service"
           cp packaging/windows/msix/Assets/Square44x44Logo.targetsize-256.png "$STAGE/dev.fabrials.veil.png"
           cp packaging/windows/assets/veil-icon.svg "$STAGE/dev.fabrials.veil.svg"
           tar -C dist -czf "dist/linux/veil-v${VER}-linux-x86_64.tar.gz" "veil-v${VER}-linux-x86_64"

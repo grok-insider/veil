@@ -25,7 +25,7 @@ const CLIPBOARD_COPY_SUBTITLE: &str = "Also place the saved capture on the Wayla
 #[cfg(target_os = "windows")]
 const WINDOW_SNAP_TITLE: &str = "Hover window snap (Windows DWM)";
 #[cfg(not(target_os = "windows"))]
-const WINDOW_SNAP_TITLE: &str = "Hover window snap (Hyprland IPC)";
+const WINDOW_SNAP_TITLE: &str = "Hover window snap (Compositor IPC / 2D)";
 
 pub type SaveCallback = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
 
@@ -35,14 +35,16 @@ pub enum SettingsTab {
     General,
     Capture,
     Appearance,
+    Shortcuts,
     Extras,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [
+    const ALL: [SettingsTab; 5] = [
         SettingsTab::General,
         SettingsTab::Capture,
         SettingsTab::Appearance,
+        SettingsTab::Shortcuts,
         SettingsTab::Extras,
     ];
 
@@ -51,6 +53,7 @@ impl SettingsTab {
             Self::General => "General",
             Self::Capture => "Capture",
             Self::Appearance => "Appearance",
+            Self::Shortcuts => "Shortcuts",
             Self::Extras => "Extras",
         }
     }
@@ -61,6 +64,11 @@ pub struct SettingsState {
     pub config: Config,
     pub save_dir: TextEdit,
     pub filename_template: TextEdit,
+    pub hk_capture: TextEdit,
+    pub hk_screen: TextEdit,
+    pub hk_window: TextEdit,
+    pub hk_pin: TextEdit,
+    pub hk_restore_pins: TextEdit,
     pub ocr_command: TextEdit,
     pub upload_endpoint: TextEdit,
     pub upload_public_base: TextEdit,
@@ -79,6 +87,11 @@ impl SettingsState {
     pub fn from_config(config: Config, on_save: Option<SaveCallback>) -> Self {
         let save_dir = TextEdit::new(&config.general.save_dir);
         let filename_template = TextEdit::new(&config.general.filename_template);
+        let hk_capture = TextEdit::new(&config.hotkeys.capture);
+        let hk_screen = TextEdit::new(&config.hotkeys.screen);
+        let hk_window = TextEdit::new(&config.hotkeys.window);
+        let hk_pin = TextEdit::new(&config.hotkeys.pin);
+        let hk_restore_pins = TextEdit::new(&config.hotkeys.restore_pins);
         let ocr_command = TextEdit::new(&config.ocr.command);
         let upload_endpoint = TextEdit::new(&config.upload.endpoint);
         let upload_public_base = TextEdit::new(&config.upload.public_base_url);
@@ -92,6 +105,11 @@ impl SettingsState {
             config,
             save_dir,
             filename_template,
+            hk_capture,
+            hk_screen,
+            hk_window,
+            hk_pin,
+            hk_restore_pins,
             ocr_command,
             upload_endpoint,
             upload_public_base,
@@ -104,6 +122,11 @@ impl SettingsState {
     pub fn sync_fields(&mut self) {
         self.config.general.save_dir = self.save_dir.text.trim().to_string();
         self.config.general.filename_template = self.filename_template.text.trim().to_string();
+        self.config.hotkeys.capture = self.hk_capture.text.trim().to_string();
+        self.config.hotkeys.screen = self.hk_screen.text.trim().to_string();
+        self.config.hotkeys.window = self.hk_window.text.trim().to_string();
+        self.config.hotkeys.pin = self.hk_pin.text.trim().to_string();
+        self.config.hotkeys.restore_pins = self.hk_restore_pins.text.trim().to_string();
         self.config.ocr.command = self.ocr_command.text.trim().to_string();
         self.config.upload.endpoint = self.upload_endpoint.text.trim().to_string();
         self.config.upload.public_base_url = self.upload_public_base.text.trim().to_string();
@@ -198,6 +221,39 @@ fn text_field_row(
         .child(text(label_str).font(theme::LABEL).color(p.ink_muted))
         .child(
             el().w_full()
+                .h(30.0)
+                .px(8.0)
+                .center_y()
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.well)
+                .border(1.0, p.border)
+                .child(
+                    text_input(edit, theme::MONO_READOUT)
+                        .key(key)
+                        .label(label_str)
+                        .single_line()
+                        .color(p.ink)
+                        .on_edit(getter),
+                ),
+        )
+}
+
+fn hotkey_field_row(
+    key: &'static str,
+    label_str: &'static str,
+    edit: &TextEdit,
+    p: Palette,
+    getter: fn(&mut SettingsState) -> &mut TextEdit,
+) -> El {
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(text(label_str).font(theme::LABEL).color(p.ink))
+        .child(spacer())
+        .child(
+            row()
+                .w(210.0)
                 .h(30.0)
                 .px(8.0)
                 .center_y()
@@ -456,6 +512,107 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                 p,
                 |s| s.config.appearance.clean_frame = !s.config.appearance.clean_frame,
             )),
+        SettingsTab::Shortcuts => {
+            let comp = crate::setup::Compositor::detect();
+            let subtitle = match comp {
+                crate::setup::Compositor::Windows => {
+                    "Registered live by veil daemon via Win32 RegisterHotKey (0% idle CPU)"
+                }
+                crate::setup::Compositor::Hyprland
+                | crate::setup::Compositor::Sway
+                | crate::setup::Compositor::Niri => {
+                    "Click Apply below (or run `veil setup`) to sync directly into your compositor"
+                }
+                _ => "Bind `veil` in your desktop keyboard settings (or use `veil setup`)",
+            };
+            let mut body_col = col()
+                .w_full()
+                .gap(8.0)
+                .child(checkbox_row(
+                    "chk-hotkeys-enabled",
+                    "Enable global shortcuts",
+                    subtitle,
+                    state.config.hotkeys.enabled,
+                    p,
+                    |s| s.config.hotkeys.enabled = !s.config.hotkeys.enabled,
+                ))
+                .child(hotkey_field_row(
+                    "field-hk-capture",
+                    "Interactive region capture",
+                    &state.hk_capture,
+                    p,
+                    |s| &mut s.hk_capture,
+                ))
+                .child(hotkey_field_row(
+                    "field-hk-screen",
+                    "Focused monitor capture",
+                    &state.hk_screen,
+                    p,
+                    |s| &mut s.hk_screen,
+                ))
+                .child(hotkey_field_row(
+                    "field-hk-window",
+                    "Active window capture",
+                    &state.hk_window,
+                    p,
+                    |s| &mut s.hk_window,
+                ))
+                .child(hotkey_field_row(
+                    "field-hk-pin",
+                    "Pin clipboard image",
+                    &state.hk_pin,
+                    p,
+                    |s| &mut s.hk_pin,
+                ))
+                .child(hotkey_field_row(
+                    "field-hk-restore",
+                    "Restore click-through (ghost) pins",
+                    &state.hk_restore_pins,
+                    p,
+                    |s| &mut s.hk_restore_pins,
+                ));
+            if comp.supports_dropin() {
+                let apply_label = format!("Apply to {}", comp.label());
+                body_col = body_col.child(
+                    row()
+                        .w_full()
+                        .pt(2.0)
+                        .center_y()
+                        .child(
+                            text(format!("Detected compositor: {}", comp.label()))
+                                .font(theme::MONO_READOUT)
+                                .color(p.ink_muted),
+                        )
+                        .child(spacer())
+                        .child(
+                            row()
+                                .key("btn-apply-compositor")
+                                .role("button")
+                                .h(28.0)
+                                .px(12.0)
+                                .center()
+                                .radius(theme::RADIUS_CONTROL)
+                                .fill(p.surface)
+                                .hover(p.raised)
+                                .border(1.0, p.border)
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |s: &mut SettingsState| {
+                                    s.sync_fields();
+                                    match crate::setup::apply_compositor_config(
+                                        comp,
+                                        &s.config.hotkeys,
+                                        false,
+                                    ) {
+                                        Ok(msg) => s.status = Some(msg),
+                                        Err(err) => s.status = Some(err),
+                                    }
+                                })
+                                .child(text(apply_label).font(theme::LABEL).color(p.ink)),
+                        ),
+                );
+            }
+            body_col
+        }
         SettingsTab::Extras => col()
             .w_full()
             .gap(8.0)
@@ -704,5 +861,17 @@ mod tests {
                 .map(|e| (e.key, e.rect))
                 .collect::<Vec<_>>()
         );
+
+        let (sx, sy) = rt.find("tab-Shortcuts").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.tab, SettingsTab::Shortcuts);
+        let (hx, hy) = rt.find("chk-hotkeys-enabled").unwrap();
+        assert!(rt.state.config.hotkeys.enabled);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.0);
+        assert!(!rt.state.config.hotkeys.enabled);
     }
 }
