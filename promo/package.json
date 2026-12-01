@@ -1,0 +1,13 @@
+{
+  "name": "veil-promo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "audio": "node gen-audio.mjs",
+    "render": "node gen-audio.mjs && node render.mjs",
+    "keyframes": "node render.mjs --keyframes-only"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  }
+}
