@@ -366,6 +366,7 @@ fn main() {
             };
 
             if stdout || target != CaptureTarget::Region {
+                startup::prepare();
                 daemon::capture_immediate(&load_config(), &req).map(|_| ())
             } else if !oneshot {
                 match send_ipc(&Request::Capture(req.clone()), Duration::from_secs(1)) {

@@ -1,0 +1,58 @@
+name: Windows MSIX
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-msix:
+    name: Build Windows x64 MSIX
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release veil.exe
+        run: cargo build --release -p veil
+
+      - name: Package MSIX (unsigned, Microsoft Store-ready)
+        shell: pwsh
+        run: |
+          .\packaging\windows\msix\build-msix.ps1 `
+            -BinaryPath target\release\veil.exe `
+            -OutDir dist\windows
+
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veil-windows-x64-msix
+          path: |
+            dist/windows/*.msix
+            dist/windows/*.msix.sha256
+
+      - name: Attach MSIX to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/windows/*.msix
+            dist/windows/*.msix.sha256
