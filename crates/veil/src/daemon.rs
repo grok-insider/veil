@@ -1328,6 +1328,8 @@ fn present_captures(
                                 sess.crop = None;
                                 sess.extra_crops.clear();
                                 sess.detected_qr = None;
+                                sess.last_crop_from_snap = false;
+                                sess.snap_level = 0;
                                 sess.phase = veil_core::SelectionPhase::Idle;
                                 sess.annotations.clear();
                                 sess.undo_stack.clear();

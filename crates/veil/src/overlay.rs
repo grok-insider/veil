@@ -525,6 +525,8 @@ impl OverlayState {
                         | SelectionPhase::Adjusting { .. }
                         | SelectionPhase::Drawing { .. }
                         | SelectionPhase::MovingAnnotation { .. }
+                        | SelectionPhase::ResizingAnnotation { .. }
+                        | SelectionPhase::Erasing { .. }
                 ) || s.crop.is_some_and(|c| !c.is_empty())
             });
             cb(has_crop);
@@ -924,17 +926,27 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             session.adjust_stroke_width(delta);
             true
         })
-        .on_double_press(|s: &mut OverlayState| {
+        .on_double_press_tx(|s: &mut OverlayState, tx| {
+            tx.instant();
             s.notify_focus();
+            let mut selected_full = false;
             if let Some(session) = &mut s.session {
-                if session.crop.is_none() {
-                    session.select_fullscreen();
-                } else if let Some(pt) = session.cursor
+                if let Some(pt) = session.cursor
                     && let Some(existing) = session.try_begin_edit_text_at(pt)
                 {
                     s.text_edit = TextEdit::new(existing);
                     s.text_edit.focused = true;
+                } else if session.crop.is_none()
+                    || (session.last_crop_from_snap
+                        && session.active_tool == Tool::Select
+                        && session.annotations.is_empty())
+                {
+                    session.select_fullscreen();
+                    selected_full = true;
                 }
+            }
+            if selected_full {
+                s.scan_qr_in_crop();
             }
             s.notify_selection_state();
         })
@@ -2678,6 +2690,7 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
             }
             "f" | "F" => {
                 session.select_fullscreen();
+                state.scan_qr_in_crop();
                 state.notify_selection_state();
                 true
             }
@@ -3384,6 +3397,75 @@ mod tests {
         assert!(
             cached_us * 5 < uncached_us,
             "expected StrokeAreaCache to be >5x faster: uncached={uncached_us}us cached={cached_us}us"
+        );
+    }
+
+    #[test]
+    fn single_click_full_display_and_double_click_window_select_entire_monitor() {
+        // 1. Empty monitor (no windows): single click immediately selects full DP-1.
+        let mut state = OverlayState::default();
+        let frame = Arc::new(CaptureFrame::new(1280, 720, vec![28u8; 1280 * 720 * 4]).unwrap());
+        let monitor = MonitorGeometry {
+            display_id: 1,
+            name: "DP-1".into(),
+            logical: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+            physical_width: 1280,
+            physical_height: 720,
+            scale: 1.0,
+            transform: MonitorTransform::Normal,
+            focused: true,
+        };
+        state.load_capture(monitor, frame, Vec::new(), &Config::default(), None);
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (1280.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        rt.pointer_move(640.0, 360.0);
+        rt.frame(0.0);
+        assert!(rt.find("window-snap-pill").is_some());
+
+        rt.pointer_down(640.0, 360.0);
+        rt.pointer_up(640.0, 360.0);
+        rt.frame(0.0);
+        let sess = rt.state.session.as_ref().unwrap();
+        assert_eq!(sess.phase, SelectionPhase::Selected);
+        assert_eq!(sess.crop, Some(RectF::new(0.0, 0.0, 1280.0, 720.0)));
+        assert!(rt.find("action-bar").is_some());
+
+        // 2. Over a smaller window: single click snaps to window; rapid 2nd click (double-click)
+        //    promotes to the entire monitor.
+        let mut rt_win = make_runtime();
+        rt_win.pointer_move(200.0, 200.0);
+        rt_win.frame(0.0);
+        rt_win.pointer_down(200.0, 200.0);
+        rt_win.pointer_up(200.0, 200.0);
+        rt_win.frame(0.02);
+        let crop_after_first = rt_win.state.session.as_ref().unwrap().crop.unwrap();
+        assert!(
+            crop_after_first.w < 1280.0,
+            "first click should snap to hovered window, got {crop_after_first:?}"
+        );
+
+        rt_win.pointer_down(200.0, 200.0);
+        rt_win.pointer_up(200.0, 200.0);
+        rt_win.frame(0.04);
+        assert_eq!(
+            rt_win.state.session.as_ref().unwrap().crop,
+            Some(RectF::new(0.0, 0.0, 1280.0, 720.0)),
+            "double-click over a snapped window must select the full monitor"
         );
     }
 }

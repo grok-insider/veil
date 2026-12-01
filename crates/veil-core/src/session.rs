@@ -32,7 +32,12 @@ pub enum SelectionPhase {
     /// No region selected yet; hovering with crosshair, window snap, and 11x11 loupe.
     Idle,
     /// Dragging out a new rectangular selection from `anchor`.
-    DraggingNew { anchor: Pt },
+    /// `snap_candidate` records the exact hover-snap rectangle shown on `on_drag_down`
+    /// so a single click (`< MIN_CROP_PT`) always selects the highlighted target 1:1.
+    DraggingNew {
+        anchor: Pt,
+        snap_candidate: Option<RectF>,
+    },
     /// A region is selected; handles, annotations, and floating toolbar are visible.
     Selected,
     /// Resizing or moving the crop rectangle from `origin`.
@@ -151,6 +156,10 @@ pub struct SelectionSession {
     pub window_snap_enabled: bool,
     /// Hierarchy level controlled by scroll wheel in `Idle` (0 = finest visual box / window).
     pub snap_level: usize,
+    /// `true` when the active `crop` was produced by a single-click hover snap and has not yet
+    /// been manually moved/resized/annotated; allows a double-click on a window/panel to promote
+    /// cleanly to full-monitor selection.
+    pub last_crop_from_snap: bool,
     /// When `true` (or while `alt_held` in `Idle`), displays the 4-way auto pixel ruler.
     pub ruler_active: bool,
     pub alt_held: bool,
@@ -208,6 +217,7 @@ impl SelectionSession {
             windows: Vec::new(),
             window_snap_enabled: config.capture.window_snap,
             snap_level: 0,
+            last_crop_from_snap: false,
             ruler_active: false,
             alt_held: false,
             detected_qr: None,
@@ -483,6 +493,7 @@ impl SelectionSession {
         if !logical.is_empty() {
             self.crop = Some(logical);
             self.extra_crops.clear();
+            self.last_crop_from_snap = false;
             self.phase = SelectionPhase::Selected;
         }
     }
@@ -812,6 +823,7 @@ impl SelectionSession {
         self.annotations.push(ann.clone());
         self.undo_stack.push(Command::Push(ann));
         self.redo_stack.clear();
+        self.last_crop_from_snap = false;
         self.annotations_rev += 1;
         if affects_px {
             self.redact_revision += 1;
@@ -839,6 +851,7 @@ impl SelectionSession {
         // When no annotation is selected and multiple regions exist, Delete removes the active region.
         if !self.extra_crops.is_empty() && self.crop.is_some() {
             self.crop = self.extra_crops.pop();
+            self.last_crop_from_snap = false;
             if self.crop.is_none() {
                 self.phase = SelectionPhase::Idle;
             }
@@ -1202,10 +1215,30 @@ impl SelectionSession {
             }
         }
 
-        // Start a brand-new region drag (or window/box snap on click-release if no drag).
+        // Snapshot the exact hovered target while in `Idle` so a single click without dragging
+        // always selects what the user saw highlighted (including `Display <name>` or a
+        // maximized/fullscreen window). When clicking outside an existing crop, only snap to a
+        // non-fullscreen window under the cursor (empty desktop clicks clear/restore cleanly).
+        let snap_candidate = if !self.window_snap_enabled {
+            None
+        } else if self.phase == SelectionPhase::Idle {
+            self.hovered_snap().map(|(rect, _)| rect)
+        } else {
+            let (vw, vh) = self.view_size();
+            self.windows
+                .iter()
+                .find(|w| w.rect.contains(pt))
+                .map(|w| w.rect.clamped(vw, vh))
+                .filter(|r| !r.is_empty() && ((r.w - vw).abs() >= 4.0 || (r.h - vh).abs() >= 4.0))
+        };
+
+        // Start a brand-new region drag (or window/box/display snap on click-release if no drag).
         self.selected_annotation = None;
         self.detected_qr = None;
-        self.phase = SelectionPhase::DraggingNew { anchor: pt };
+        self.phase = SelectionPhase::DraggingNew {
+            anchor: pt,
+            snap_candidate,
+        };
         self.crop = Some(RectF::new(pt.x, pt.y, 0.0, 0.0));
     }
 
@@ -1214,7 +1247,7 @@ impl SelectionSession {
         let pt = self.cursor.unwrap_or(pt);
         let (vw, vh) = self.view_size();
         match &self.phase {
-            SelectionPhase::DraggingNew { anchor } => {
+            SelectionPhase::DraggingNew { anchor, .. } => {
                 let anchor = *anchor;
                 let r = if self.aspect_preset != AspectPreset::Free {
                     constrain_aspect(anchor, pt, self.aspect_preset)
@@ -1399,42 +1432,37 @@ impl SelectionSession {
         }
 
         match self.phase.clone() {
-            SelectionPhase::DraggingNew { anchor } => {
+            SelectionPhase::DraggingNew { snap_candidate, .. } => {
                 if let Some(crop) = self.crop {
                     if crop.w < MIN_CROP_PT || crop.h < MIN_CROP_PT {
-                        // Single click without drag: snap to active snap candidate (window or visual box).
-                        let snapped = if self.window_snap_enabled {
-                            let want_visual = self.snap_level > 0
-                                || self.windows.iter().all(|w| !w.rect.contains(anchor));
-                            let candidates = self.snap_candidates_at_mode(anchor, want_visual);
-                            let idx = self.snap_level.min(candidates.len().saturating_sub(1));
-                            // Avoid snapping to fullscreen monitor accidentally unless user scrolled to it or explicitly wants it.
-                            candidates.get(idx).and_then(|(rect, _)| {
-                                let (vw, vh) = self.view_size();
-                                let is_full = (rect.w - vw).abs() < 4.0 && (rect.h - vh).abs() < 4.0;
-                                (!is_full || self.snap_level > 0).then_some(*rect)
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(rect) = snapped {
+                        // Single click without drag: select the exact target that was highlighted
+                        // at press time (window, visual panel, or full display).
+                        if let Some(rect) = snap_candidate {
                             self.crop = Some(rect);
                             self.phase = SelectionPhase::Selected;
+                            self.last_crop_from_snap = true;
                         } else if let Some(prev) = self.extra_crops.pop() {
                             self.crop = Some(prev);
                             self.phase = SelectionPhase::Selected;
+                            self.last_crop_from_snap = false;
                         } else {
                             self.crop = None;
                             self.phase = SelectionPhase::Idle;
+                            self.last_crop_from_snap = false;
                         }
                     } else {
                         self.phase = SelectionPhase::Selected;
+                        self.last_crop_from_snap = false;
                     }
                 } else {
                     self.phase = SelectionPhase::Idle;
+                    self.last_crop_from_snap = false;
                 }
             }
-            SelectionPhase::Adjusting { .. } => {
+            SelectionPhase::Adjusting { start, .. } => {
+                if pt.dist(start) >= MIN_CROP_PT {
+                    self.last_crop_from_snap = false;
+                }
                 self.phase = if self.crop.is_some() {
                     SelectionPhase::Selected
                 } else {
@@ -1529,6 +1557,7 @@ impl SelectionSession {
         let (vw, vh) = self.view_size();
         self.extra_crops.clear();
         self.crop = Some(RectF::new(0.0, 0.0, vw, vh));
+        self.last_crop_from_snap = false;
         self.phase = SelectionPhase::Selected;
     }
 
@@ -1565,6 +1594,7 @@ impl SelectionSession {
         };
         let (vw, vh) = self.view_size();
         self.crop = Some(crop.translated_clamped(dx, dy, vw, vh));
+        self.last_crop_from_snap = false;
         true
     }
 
@@ -1739,6 +1769,8 @@ impl SelectionSession {
         if self.crop.is_some() {
             self.crop = None;
             self.detected_qr = None;
+            self.last_crop_from_snap = false;
+            self.snap_level = 0;
             self.phase = SelectionPhase::Idle;
             self.annotations.clear();
             self.undo_stack.clear();
@@ -1952,5 +1984,48 @@ mod tests {
         assert_eq!((rot.width, rot.height), (100, 64));
         let flp = flip_horizontal(&c1);
         assert_eq!(flp.sample(0, 0), c1.sample(63, 0));
+    }
+
+    #[test]
+    fn single_click_selects_full_monitor_and_fullscreen_window_on_first_try() {
+        // 1. Empty desktop on DP-1: hovered_snap highlights "Display DP-1", 1st click selects it.
+        let mut s = test_session(false);
+        s.on_pointer_move(Pt::new(640.0, 360.0));
+        let (rect, label) = s.hovered_snap().expect("Display DP-1 snap expected");
+        assert_eq!(rect, RectF::new(0.0, 0.0, 1280.0, 720.0));
+        assert!(label.contains("Display DP-1"));
+
+        s.on_drag_down(Pt::new(640.0, 360.0));
+        s.on_drag_up(Pt::new(640.0, 360.0), false);
+        assert_eq!(s.phase, SelectionPhase::Selected);
+        assert_eq!(s.crop, Some(RectF::new(0.0, 0.0, 1280.0, 720.0)));
+
+        // 2. Fullscreen / gapless maximized window: 1st click selects it too.
+        let mut s_max = test_session(false);
+        s_max.set_windows(vec![WindowCandidate {
+            address: "0xfull".into(),
+            class: "firefox".into(),
+            title: "Docs".into(),
+            rect: RectF::new(0.0, 0.0, 1280.0, 720.0),
+        }]);
+        s_max.on_pointer_move(Pt::new(400.0, 300.0));
+        assert!(s_max.hovered_snap().is_some());
+        s_max.on_drag_down(Pt::new(400.0, 300.0));
+        s_max.on_drag_up(Pt::new(400.0, 300.0), false);
+        assert_eq!(s_max.phase, SelectionPhase::Selected);
+        assert_eq!(s_max.crop, Some(RectF::new(0.0, 0.0, 1280.0, 720.0)));
+
+        // 3. Clicking outside an existing manual crop on empty desktop clears back to Idle
+        //    rather than unexpectedly snapping to fullscreen.
+        let mut s_clear = test_session(false);
+        s_clear.on_drag_down(Pt::new(100.0, 100.0));
+        s_clear.on_drag_move(Pt::new(300.0, 260.0));
+        s_clear.on_drag_up(Pt::new(300.0, 260.0), false);
+        assert_eq!(s_clear.phase, SelectionPhase::Selected);
+
+        s_clear.on_drag_down(Pt::new(900.0, 500.0));
+        s_clear.on_drag_up(Pt::new(900.0, 500.0), false);
+        assert_eq!(s_clear.phase, SelectionPhase::Idle);
+        assert_eq!(s_clear.crop, None);
     }
 }
