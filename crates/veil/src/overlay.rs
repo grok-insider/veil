@@ -175,7 +175,7 @@ impl Default for OverlayState {
             loupe_enabled: true,
             ocr_enabled: false,
             upload_enabled: false,
-            syl_enabled: true,
+            syl_enabled: false,
             dark: None,
             on_action: None,
             on_focus: None,
@@ -216,7 +216,7 @@ impl OverlayState {
         self.loupe_enabled = config.capture.loupe_enabled;
         self.ocr_enabled = config.ocr.enabled;
         self.upload_enabled = config.upload.enabled;
-        self.syl_enabled = config.syl.enabled;
+        self.syl_enabled = config.syl.enabled && veil_platform::syl::is_available();
         self.dark = match config.appearance.theme {
             veil_core::ThemeMode::System => None,
             veil_core::ThemeMode::Dark => Some(true),
@@ -2591,17 +2591,17 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
             state.emit(action);
             true
         }
-        Key::Command('o') => {
+        Key::Command('o') if state.ocr_enabled => {
             let action = session.confirm_ocr();
             state.emit(action);
             true
         }
-        Key::Command('u') => {
+        Key::Command('u') if state.upload_enabled => {
             let action = session.confirm_upload();
             state.emit(action);
             true
         }
-        Key::Command('i') => {
+        Key::Command('i') if state.syl_enabled => {
             let action = session.confirm_ask_syl();
             state.emit(action);
             true

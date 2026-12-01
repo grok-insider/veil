@@ -684,7 +684,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .child(checkbox_row(
                 "chk-syl",
                 "Enable Ask Syl shortcut (Ctrl+I)",
-                "Send rendered screenshot directly to `syl ask`",
+                "Auto-shown when `syl` is installed on PATH",
                 state.config.syl.enabled,
                 p,
                 |s| s.config.syl.enabled = !s.config.syl.enabled,

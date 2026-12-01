@@ -111,6 +111,7 @@ fn base_state(dark: bool) -> OverlayState {
         focused: true,
     };
     state.load_capture(monitor, frame, mock_windows(), &Config::default(), None);
+    state.syl_enabled = false;
     state.dark = Some(dark);
     state
 }
