@@ -1790,7 +1790,51 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         })
         .map_err(|e| format!("failed spawning IPC thread: {e}"))?;
 
+    #[cfg(target_os = "windows")]
+    let _win_hotkeys = {
+        const HK_CAPTURE: i32 = 1;
+        const HK_SCREEN: i32 = 2;
+        const HK_PIN: i32 = 3;
+        const HK_RESTORE_PINS: i32 = 4;
+        let hk = ctx.config.lock().unwrap().hotkeys.clone();
+        if hk.enabled {
+            let hk_ctx = ctx.clone();
+            veil_platform::windows::GlobalHotkeyListener::start(
+                vec![
+                    (HK_CAPTURE, hk.capture),
+                    (HK_SCREEN, hk.screen),
+                    (HK_PIN, hk.pin),
+                    (HK_RESTORE_PINS, hk.restore_pins),
+                ],
+                move |id| match id {
+                    HK_CAPTURE => {
+                        let _ = hk_ctx.trigger_region_capture(CaptureRequest::default());
+                    }
+                    HK_SCREEN => {
+                        hk_ctx.spawn_immediate_capture(CaptureRequest {
+                            target: CaptureTarget::Screen,
+                            ..Default::default()
+                        });
+                    }
+                    HK_PIN => {
+                        if let Ok(frame) = load_clipboard_frame() {
+                            hk_ctx.spawn_pin(frame);
+                        }
+                    }
+                    HK_RESTORE_PINS => {
+                        hk_ctx.restore_all_pins();
+                    }
+                    _ => {}
+                },
+            )
+        } else {
+            None
+        }
+    };
+
     let result = app.try_run();
+    #[cfg(target_os = "windows")]
+    drop(_win_hotkeys);
     ctx.shutdown_active_sessions();
     shutdown.store(true, Ordering::SeqCst);
     wake.signal();

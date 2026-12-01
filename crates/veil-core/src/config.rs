@@ -319,6 +319,34 @@ impl Default for SylConfig {
     }
 }
 
+/// Global desktop hotkeys registered by `veil daemon` on Windows (`RegisterHotKey`).
+/// On Linux/Wayland, configure keybindings natively in your compositor (Hyprland, Sway, Niri, KDE).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub enabled: bool,
+    /// Interactive region capture overlay (default: `Alt+Shift+S`).
+    pub capture: String,
+    /// Instant focused-monitor screenshot to clipboard (default: `Alt+Shift+F`).
+    pub screen: String,
+    /// Pin current clipboard image as a floating pin (default: `Alt+Shift+P`).
+    pub pin: String,
+    /// Restore click-through (ghost) pins (default: `Alt+Shift+G`).
+    pub restore_pins: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capture: "Alt+Shift+S".into(),
+            screen: "Alt+Shift+F".into(),
+            pin: "Alt+Shift+P".into(),
+            restore_pins: "Alt+Shift+G".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -326,6 +354,7 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub appearance: AppearanceConfig,
     pub record: RecordConfig,
+    pub hotkeys: HotkeysConfig,
     pub syl: SylConfig,
     pub ocr: OcrConfig,
     pub upload: UploadConfig,

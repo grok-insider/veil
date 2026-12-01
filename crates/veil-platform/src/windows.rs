@@ -39,18 +39,22 @@ use windows_sys::Win32::System::Memory::{
     GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, EnumWindows, GWL_EXSTYLE, GetClassNameW,
-    GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, ICONINFO, IsIconic, IsWindowVisible,
-    MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
+    GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, GetMessageW, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, ICONINFO, IsIconic, IsWindowVisible,
+    MONITORINFOF_PRIMARY, MSG, PeekMessageW, PM_NOREMOVE, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
+    WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -973,9 +977,151 @@ pub fn active_window_physical() -> Option<(String, PhysicalRect)> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Native Windows Global Hotkeys (`RegisterHotKey` + zero-CPU `GetMessageW`)
+// ---------------------------------------------------------------------------
+
+/// Parse a human-readable hotkey combo (e.g. `"Alt+Shift+S"`, `"PrintScreen"`,
+/// `"Ctrl+Alt+F12"`) into `(win32_modifiers, virtual_key)`.
+pub fn parse_hotkey(combo: &str) -> Option<(u32, u32)> {
+    let mut mods: u32 = 0;
+    let mut vk: Option<u32> = None;
+    for part in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" => mods |= MOD_WIN,
+            "printscreen" | "prtsc" | "prtscr" | "print" | "snapshot" => vk = Some(0x2C),
+            "space" => vk = Some(0x20),
+            "tab" => vk = Some(0x09),
+            "insert" | "ins" => vk = Some(0x2D),
+            "delete" | "del" => vk = Some(0x2E),
+            "home" => vk = Some(0x24),
+            "end" => vk = Some(0x23),
+            key if key.len() == 1 => {
+                let b = key.as_bytes()[0].to_ascii_uppercase();
+                if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                    vk = Some(u32::from(b));
+                } else {
+                    return None;
+                }
+            }
+            key if key.starts_with('f') && key.len() <= 3 => {
+                let n: u32 = key[1..].parse().ok()?;
+                if (1..=24).contains(&n) {
+                    vk = Some(0x70 + (n - 1));
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((mods | MOD_NOREPEAT, vk?))
+}
+
+/// Zero-CPU background thread owning registered Win32 global hotkeys (`WM_HOTKEY`).
+/// Dropping the handle posts `WM_QUIT`, unregisters all bindings, and joins cleanly.
+pub struct GlobalHotkeyListener {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GlobalHotkeyListener {
+    pub fn start<F>(bindings: Vec<(i32, String)>, on_trigger: F) -> Option<Self>
+    where
+        F: Fn(i32) + Send + 'static,
+    {
+        let parsed: Vec<(i32, u32, u32)> = bindings
+            .into_iter()
+            .filter_map(|(id, combo)| {
+                let (mods, vk) = parse_hotkey(&combo)?;
+                Some((id, mods, vk))
+            })
+            .collect();
+        if parsed.is_empty() {
+            return None;
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+        let join = std::thread::Builder::new()
+            .name("veil-win-hotkeys".into())
+            .spawn(move || {
+                // Force creation of this thread's Win32 message queue before signaling ready.
+                let mut msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                }
+                let mut active_ids = Vec::with_capacity(parsed.len());
+                for (id, mods, vk) in parsed {
+                    if unsafe { RegisterHotKey(null_mut(), id, mods, vk) } != 0 {
+                        active_ids.push(id);
+                    }
+                }
+                let tid = unsafe { GetCurrentThreadId() };
+                let _ = tx.send(tid);
+                if active_ids.is_empty() {
+                    return;
+                }
+                loop {
+                    let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+                    if ret <= 0 {
+                        break;
+                    }
+                    if msg.message == WM_HOTKEY {
+                        on_trigger(msg.wParam as i32);
+                    }
+                }
+                for id in active_ids {
+                    unsafe {
+                        let _ = UnregisterHotKey(null_mut(), id);
+                    }
+                }
+            })
+            .ok()?;
+
+        let thread_id = rx.recv().ok()?;
+        Some(Self {
+            thread_id,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for GlobalHotkeyListener {
+    fn drop(&mut self) {
+        if self.thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+        }
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_windows_global_hotkeys() {
+        assert_eq!(
+            parse_hotkey("Alt+Shift+S"),
+            Some((MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'S')))
+        );
+        assert_eq!(
+            parse_hotkey("PrintScreen"),
+            Some((MOD_NOREPEAT, 0x2C))
+        );
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+F12"),
+            Some((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x7B))
+        );
+        assert_eq!(parse_hotkey("Ctrl+Alt"), None);
+    }
 
     #[test]
     fn bgra_fast_unpack_swizzles_and_forces_opaque_alpha() {
