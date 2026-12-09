@@ -43,7 +43,10 @@ One Cargo workspace, hexagonal boundaries:
   `HGLOBAL` `CF_DIB` + `CF_UNICODETEXT`), `ffmpeg` `gdigrab` MP4 & 2-pass GIF
   recording, embedded PE icon/manifest/`VERSIONINFO`, and MSIX packaging.
   Cross-platform opt-in `OcrPort` (`CommandOcr`), opt-in `UploadPort`
-  (`CurlUpload`), and Syl integration.
+  (`CurlUpload` + `FabrialsCloudUpload` for `POST /v1/shares` with E2EE
+  XChaCha20-Poly1305 `#<key>` fragment and public modes), non-blocking
+  `ditox_bridge` (`clipboard.ingest` JSON-RPC sibling sync for OCR & QR), and
+  Syl integration.
 - **`veil-ipc`** (`crates/veil-ipc`): Newline-framed JSON protocol over
   `$XDG_RUNTIME_DIR/veil/ipc.sock` (mode `0600` on Unix) or authenticated
   `127.0.0.1` loopback TCP (`%LOCALAPPDATA%\veil\ipc.addr` on Windows) for

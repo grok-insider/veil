@@ -6,6 +6,7 @@
 //! - Cross-platform optional OCR, Upload, Syl, and MP4/GIF recording.
 
 pub mod clipboard;
+pub mod ditox_bridge;
 #[cfg(target_os = "linux")]
 pub mod hyprland;
 #[cfg(target_os = "linux")]

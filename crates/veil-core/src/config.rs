@@ -250,33 +250,167 @@ impl Default for OcrConfig {
     }
 }
 
-/// Optional HTTP/S3 upload (`Ctrl+U`), disabled by default.
+/// Upload backend provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadProvider {
+    /// Generic `curl` PUT/POST upload (default, backwards-compatible).
+    #[default]
+    Generic,
+    /// Fabrials Cloud Share (`POST /v1/shares` on `ditox-sync` / Veil Cloud Share).
+    FabrialsCloud,
+}
+
+impl UploadProvider {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::FabrialsCloud => "fabrials_cloud",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Generic => "Generic HTTP",
+            Self::FabrialsCloud => "Fabrials Cloud",
+        }
+    }
+}
+
+/// Visibility & encryption mode for Veil Cloud Share uploads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareMode {
+    /// Client-side XChaCha20-Poly1305 encryption; random 256-bit key stays in `#<base64url-key>` fragment.
+    #[default]
+    E2ee,
+    /// Plaintext upload suitable for OpenGraph embeds and direct browser previews.
+    Public,
+}
+
+impl ShareMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::E2ee => "e2ee",
+            Self::Public => "public",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::E2ee => "E2EE",
+            Self::Public => "Public",
+        }
+    }
+}
+
+/// Expiration policy for Veil Cloud Share links.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShareExpiry {
+    #[serde(rename = "24h")]
+    Hours24,
+    #[default]
+    #[serde(rename = "7d")]
+    Days7,
+    #[serde(rename = "30d")]
+    Days30,
+    #[serde(rename = "burn_after_read")]
+    BurnAfterRead,
+}
+
+impl ShareExpiry {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hours24 => "24h",
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::BurnAfterRead => "burn_after_read",
+        }
+    }
+
+    pub const fn ttl_secs(self) -> Option<u64> {
+        match self {
+            Self::Hours24 => Some(24 * 60 * 60),
+            Self::Days7 => Some(7 * 24 * 60 * 60),
+            Self::Days30 => Some(30 * 24 * 60 * 60),
+            Self::BurnAfterRead => None,
+        }
+    }
+
+    pub const fn is_burn_after_read(self) -> bool {
+        matches!(self, Self::BurnAfterRead)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hours24 => "24 hours",
+            Self::Days7 => "7 days",
+            Self::Days30 => "30 days",
+            Self::BurnAfterRead => "Burn after read",
+        }
+    }
+}
+
+/// Optional HTTP/S3 or Fabrials Cloud Share upload (`Ctrl+U`), disabled by default.
 /// Credentials are read from `auth_header_env` at runtime, never stored in config.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UploadConfig {
     pub enabled: bool,
-    /// Target URL (PUT with `{filename}` template or POST endpoint).
+    /// Upload backend (`"generic"` for curl PUT/POST or `"fabrials_cloud"` for `POST /v1/shares`).
+    pub provider: UploadProvider,
+    /// Target URL (PUT with `{filename}` template, POST endpoint, or Fabrials Cloud base URL).
     pub endpoint: String,
-    /// `"PUT"` or `"POST"`.
+    /// `"PUT"` or `"POST"` (used by `Generic` provider).
     pub method: String,
-    /// Name of an environment variable holding the `Authorization` header value (optional).
+    /// Name of an environment variable holding the `Authorization` header value or Bearer token.
     pub auth_header_env: String,
-    /// Base URL prefixed to the uploaded filename when the endpoint returns no JSON URL.
+    /// Base URL prefixed to the uploaded filename/share id when the endpoint returns no JSON URL.
     pub public_base_url: String,
     /// JSON field name to extract a URL from response body (e.g. `"url"`).
     pub response_url_field: String,
+    /// Fabrials Cloud Share mode (`"e2ee"` or `"public"`).
+    pub share_mode: ShareMode,
+    /// Fabrials Cloud Share link expiry (`"24h"`, `"7d"`, `"30d"`, or `"burn_after_read"`).
+    pub share_expiry: ShareExpiry,
 }
 
 impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: UploadProvider::Generic,
             endpoint: String::new(),
             method: "PUT".into(),
             auth_header_env: "VEIL_UPLOAD_AUTH".into(),
             public_base_url: String::new(),
             response_url_field: "url".into(),
+            share_mode: ShareMode::E2ee,
+            share_expiry: ShareExpiry::Days7,
+        }
+    }
+}
+
+/// Optional integration with Ditox clipboard manager (`ditoxd` JSON-RPC socket).
+/// When `ditoxd` is running, Veil pushes searchable OCR text and/or decoded QR payloads
+/// as text siblings alongside copied screenshots without overwriting the clipboard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DitoxConfig {
+    /// Enable automatic sibling ingestion into a running `ditoxd` daemon (silent no-op if not running).
+    pub enabled: bool,
+    /// Automatically scan copied screenshots for QR codes and push decoded payloads to Ditox.
+    pub ingest_qr_sibling: bool,
+    /// Automatically run configured OCR command (when `[ocr] enabled = true`) and push extracted text to Ditox.
+    pub ingest_ocr_sibling: bool,
+}
+
+impl Default for DitoxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ingest_qr_sibling: true,
+            ingest_ocr_sibling: true,
         }
     }
 }
@@ -373,6 +507,7 @@ pub struct Config {
     pub record: RecordConfig,
     pub hotkeys: HotkeysConfig,
     pub syl: SylConfig,
+    pub ditox: DitoxConfig,
     pub ocr: OcrConfig,
     pub upload: UploadConfig,
 }
@@ -487,5 +622,66 @@ mod tests {
             path,
             PathBuf::from("/home/friend/Pictures/Screenshots/2026-11-27_16-45-09.png")
         );
+    }
+
+    #[test]
+    fn legacy_upload_config_parses_with_safe_defaults() {
+        let legacy_toml = r#"
+[upload]
+enabled = true
+endpoint = "https://uploads.example.com/{filename}"
+method = "PUT"
+auth_header_env = "MY_TOKEN"
+public_base_url = "https://cdn.example.com"
+response_url_field = "url"
+"#;
+        let cfg = Config::parse(legacy_toml).unwrap();
+        assert!(cfg.upload.enabled);
+        assert_eq!(cfg.upload.provider, UploadProvider::Generic);
+        assert_eq!(cfg.upload.share_mode, ShareMode::E2ee);
+        assert_eq!(cfg.upload.share_expiry, ShareExpiry::Days7);
+        assert!(cfg.ditox.enabled);
+        assert!(cfg.ditox.ingest_qr_sibling);
+        assert!(cfg.ditox.ingest_ocr_sibling);
+    }
+
+    #[test]
+    fn fabrials_cloud_upload_and_ditox_config_roundtrip() {
+        let input = r#"
+[ditox]
+enabled = true
+ingest_qr_sibling = true
+ingest_ocr_sibling = false
+
+[upload]
+enabled = true
+provider = "fabrials_cloud"
+endpoint = "https://share.fabrials.com"
+auth_header_env = "FABRIALS_TOKEN"
+share_mode = "public"
+share_expiry = "burn_after_read"
+"#;
+        let cfg = Config::parse(input).unwrap();
+        assert_eq!(cfg.upload.provider, UploadProvider::FabrialsCloud);
+        assert_eq!(cfg.upload.share_mode, ShareMode::Public);
+        assert_eq!(cfg.upload.share_expiry, ShareExpiry::BurnAfterRead);
+        assert!(cfg.upload.share_expiry.is_burn_after_read());
+        assert_eq!(cfg.upload.share_expiry.ttl_secs(), None);
+        assert!(!cfg.ditox.ingest_ocr_sibling);
+
+        let rendered = cfg.render().unwrap();
+        let reparsed = Config::parse(&rendered).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        for (raw, expected) in [
+            ("24h", ShareExpiry::Hours24),
+            ("7d", ShareExpiry::Days7),
+            ("30d", ShareExpiry::Days30),
+            ("burn_after_read", ShareExpiry::BurnAfterRead),
+        ] {
+            let parsed = Config::parse(&format!("[upload]\nshare_expiry = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.upload.share_expiry, expected);
+            assert_eq!(expected.as_str(), raw);
+        }
     }
 }

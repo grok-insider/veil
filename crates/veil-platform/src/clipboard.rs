@@ -58,6 +58,35 @@ pub fn copy_png_with_rgba(
     }
 }
 
+/// Write an already-encoded PNG alongside its source RGBA8 pixels to the clipboard,
+/// and optionally push a searchable text sibling (OCR text or decoded QR payload)
+/// to a running `ditoxd` daemon without overwriting the clipboard's image payload.
+///
+/// When `VEIL_CLIPBOARD_MOCK=<file>` is set, writes the PNG bytes to `<file>` and
+/// any non-empty sibling text to `<file>.sibling.txt`, and still notifies `DITOX_SOCKET`
+/// if explicitly configured. Falls back silently if `ditoxd` is not running.
+pub fn copy_png_with_text_sibling(
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    sibling_text: Option<&str>,
+) -> Result<(), PlatformError> {
+    copy_png_with_rgba(png_bytes, width, height, rgba)?;
+    if let Some(text) = sibling_text.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(mock_path) = std::env::var_os("VEIL_CLIPBOARD_MOCK").filter(|s| !s.is_empty()) {
+            let mut sib = mock_path;
+            sib.push(".sibling.txt");
+            fs::write(&sib, text.as_bytes()).map_err(|e| {
+                PlatformError::Clipboard(format!("mock sibling write failed: {e}"))
+            })?;
+        }
+        // Best-effort, short-timeout JSON-RPC ingest into ditoxd; silent no-op if unavailable.
+        let _ = crate::ditox_bridge::ingest_text(text);
+    }
+    Ok(())
+}
+
 /// Read PNG image bytes from the system clipboard.
 /// Respects `VEIL_CLIPBOARD_MOCK=<file>` for deterministic tests.
 pub fn read_png() -> Result<Vec<u8>, PlatformError> {
@@ -489,18 +518,50 @@ mod win32_clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static MOCK_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     #[allow(unsafe_code)]
     fn mock_clipboard_writes_exact_bytes() {
+        let _guard = MOCK_ENV_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!("veil-clip-mock-{}", std::process::id()));
         let _ = fs::remove_file(&tmp);
-        // SAFETY: isolated single-thread test env check.
+        // SAFETY: serialized via MOCK_ENV_LOCK across clipboard tests.
         unsafe { std::env::set_var("VEIL_CLIPBOARD_MOCK", &tmp) };
         copy_text("#9CC4FF").unwrap();
         let got = fs::read_to_string(&tmp).unwrap();
         assert_eq!(got, "#9CC4FF");
         let _ = fs::remove_file(&tmp);
+        unsafe { std::env::remove_var("VEIL_CLIPBOARD_MOCK") };
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn mock_clipboard_png_with_sibling_writes_image_and_sibling_text() {
+        let _guard = MOCK_ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("veil-clip-sib-{}", std::process::id()));
+        let mut sib = tmp.clone().into_os_string();
+        sib.push(".sibling.txt");
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&sib);
+
+        // SAFETY: serialized via MOCK_ENV_LOCK across clipboard tests.
+        unsafe {
+            std::env::set_var("VEIL_CLIPBOARD_MOCK", &tmp);
+            std::env::remove_var("DITOX_SOCKET");
+        }
+        let png = b"\x89PNG\r\n\x1a\nfake";
+        let rgba = [255u8; 4];
+        copy_png_with_text_sibling(png, 1, 1, &rgba, Some("  QR: https://fabrials.com  "))
+            .unwrap();
+
+        assert_eq!(fs::read(&tmp).unwrap(), png);
+        assert_eq!(fs::read_to_string(&sib).unwrap(), "QR: https://fabrials.com");
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&sib);
         unsafe { std::env::remove_var("VEIL_CLIPBOARD_MOCK") };
     }
 

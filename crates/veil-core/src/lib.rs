@@ -9,8 +9,9 @@ pub mod pixel;
 pub mod session;
 
 pub use config::{
-    AppearanceConfig, AudioMode, CaptureConfig, Config, ExportScale, GeneralConfig, ImageFormat,
-    OcrConfig, RecordConfig, RedactMode, SylConfig, ThemeMode, UploadConfig,
+    AppearanceConfig, AudioMode, CaptureConfig, Config, DitoxConfig, ExportScale, GeneralConfig,
+    ImageFormat, OcrConfig, RecordConfig, RedactMode, ShareExpiry, ShareMode, SylConfig, ThemeMode,
+    UploadConfig, UploadProvider,
 };
 pub use document::{
     Annotation, AspectPreset, Command, Document, MultiLayout, PALETTE_6, RecordKind, RedactKind,

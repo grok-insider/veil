@@ -31,8 +31,8 @@ use veil_ipc::{CaptureRequest, CaptureTarget, Request, Response};
 use veil_platform::last_region::{self, LastRegion};
 use veil_platform::ocr::{CommandOcr, OcrPort};
 use veil_platform::record::{ActiveRecording, RecordSpec};
-use veil_platform::upload::{CurlUpload, UploadPort};
-use veil_platform::{MonitorCapture, clipboard, syl};
+use veil_platform::upload::uploader_from_config;
+use veil_platform::{MonitorCapture, clipboard, ditox_bridge, syl};
 
 use crate::overlay::{self, OVERLAY_NAMESPACE, OverlayState};
 use crate::pin::{self, PIN_NAMESPACE, PinState};
@@ -668,6 +668,46 @@ pub struct ActionReport {
     pub pins: Vec<RenderedPin>,
 }
 
+fn collect_ditox_siblings(
+    rendered: &CaptureFrame,
+    png_bytes: &[u8],
+    config: &Config,
+    ocr_port: Option<&dyn OcrPort>,
+) -> Vec<String> {
+    if !config.ditox.enabled {
+        return Vec::new();
+    }
+    let qr = if config.ditox.ingest_qr_sibling {
+        let full = PhysicalRect::new(0, 0, rendered.width, rendered.height);
+        veil_export::detect_qr_in_crop(rendered, full)
+    } else {
+        None
+    };
+    let ocr = if config.ditox.ingest_ocr_sibling && config.ocr.enabled {
+        ocr_port.and_then(|port| port.extract_text(png_bytes).ok())
+    } else {
+        None
+    };
+    ditox_bridge::build_sibling_texts(qr.as_deref(), ocr.as_deref())
+}
+
+fn spawn_ditox_siblings(rendered: Arc<CaptureFrame>, png_bytes: Vec<u8>, config: &Config) {
+    if !config.ditox.enabled || !ditox_bridge::is_available() {
+        return;
+    }
+    if !config.ditox.ingest_qr_sibling && !(config.ditox.ingest_ocr_sibling && config.ocr.enabled) {
+        return;
+    }
+    let cfg = config.clone();
+    std::thread::spawn(move || {
+        let ocr = CommandOcr::from_config(&cfg.ocr);
+        let siblings = collect_ditox_siblings(&rendered, &png_bytes, &cfg, Some(&ocr));
+        for text in siblings {
+            let _ = ditox_bridge::ingest_text(&text);
+        }
+    });
+}
+
 fn save_rendered_frame(
     rendered: Arc<CaptureFrame>,
     config: &Config,
@@ -686,6 +726,7 @@ fn save_rendered_frame(
         };
         clipboard::copy_png_with_rgba(&png_bytes, rendered.width, rendered.height, &rendered.rgba)
             .map_err(|e| e.to_string())?;
+        spawn_ditox_siblings(rendered.clone(), png_bytes, config);
     }
     Ok(ActionReport {
         title: format!("Saved {dims}"),
@@ -743,7 +784,8 @@ pub fn execute_action(
             let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
                 .map_err(|e| e.to_string())?;
             clipboard::copy_png_with_rgba(&png_bytes, rendered.width, rendered.height, &rendered.rgba)
-            .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?;
+            spawn_ditox_siblings(rendered.clone(), png_bytes, config);
             Ok(Some(ActionReport {
                 title: format!("Copied {dims}"),
                 subtitle: "PNG ready on clipboard".into(),
@@ -808,6 +850,9 @@ pub fn execute_action(
             let ocr = CommandOcr::from_config(&config.ocr);
             let text = ocr.extract_text(&png_bytes).map_err(|e| e.to_string())?;
             clipboard::copy_text(&text).map_err(|e| e.to_string())?;
+            if config.ditox.enabled {
+                ditox_bridge::spawn_ingest_image(png_bytes);
+            }
             let chars = text.chars().count();
             Ok(Some(ActionReport {
                 title: format!("OCR copied ({chars} chars)"),
@@ -825,7 +870,7 @@ pub fn execute_action(
                 Local::now().format(&config.general.filename_template),
                 config.general.format.extension()
             );
-            let uploader = CurlUpload::from_config(&config.upload);
+            let uploader = uploader_from_config(&config.upload);
             let url = uploader
                 .upload(&filename, config.general.format.mime(), &bytes)
                 .map_err(|e| e.to_string())?;
@@ -2058,4 +2103,107 @@ pub fn run_standalone_settings(config: Config) -> Result<(), String> {
         .init(move || initial)
         .float_on_open()
         .try_run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veil_platform::PlatformError;
+
+    struct StaticOcr(Result<String, &'static str>);
+
+    impl OcrPort for StaticOcr {
+        fn extract_text(&self, _png_bytes: &[u8]) -> Result<String, PlatformError> {
+            match &self.0 {
+                Ok(text) => Ok(text.clone()),
+                Err(msg) => Err(PlatformError::Ocr((*msg).into())),
+            }
+        }
+    }
+
+    #[test]
+    fn collect_ditox_siblings_respects_ditox_and_ocr_config_gates() {
+        let frame = CaptureFrame::new(32, 32, vec![255u8; 32 * 32 * 4]).unwrap();
+        let ocr = StaticOcr(Ok("Captured error code E-42".into()));
+
+        // Default config has ocr.enabled = false, so OCR sibling is skipped.
+        let mut cfg = Config::default();
+        assert!(collect_ditox_siblings(&frame, b"png", &cfg, Some(&ocr)).is_empty());
+
+        // Enabling OCR produces the searchable text sibling.
+        cfg.ocr.enabled = true;
+        assert_eq!(
+            collect_ditox_siblings(&frame, b"png", &cfg, Some(&ocr)),
+            vec!["Captured error code E-42"]
+        );
+
+        // Disabling ditox integration silences all sibling collection.
+        cfg.ditox.enabled = false;
+        assert!(collect_ditox_siblings(&frame, b"png", &cfg, Some(&ocr)).is_empty());
+
+        // Re-enabling ditox but disabling ingest_ocr_sibling skips OCR.
+        cfg.ditox.enabled = true;
+        cfg.ditox.ingest_ocr_sibling = false;
+        assert!(collect_ditox_siblings(&frame, b"png", &cfg, Some(&ocr)).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn copy_png_action_writes_mock_clipboard_and_notifies_mock_ditox_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let pid = std::process::id();
+        let mock_clip = std::env::temp_dir().join(format!("veil-daemon-clip-{pid}.png"));
+        let mock_sock = std::env::temp_dir().join(format!("veil-daemon-ditox-{pid}.sock"));
+        let _ = std::fs::remove_file(&mock_clip);
+        let _ = std::fs::remove_file(&mock_sock);
+
+        let listener = UnixListener::bind(&mock_sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = ditox_bridge::read_frame(&mut stream).unwrap().unwrap();
+            let reply = br#"{"jsonrpc":"2.0","id":1,"result":{"stored":true,"id":7,"reason":""}}"#;
+            stream
+                .write_all(&ditox_bridge::encode_frame(reply))
+                .unwrap();
+            String::from_utf8(req).unwrap()
+        });
+
+        let mut cfg = Config::default();
+        cfg.ocr.enabled = true;
+        cfg.ocr.command = "echo hello-from-veil-ocr".into();
+        cfg.ditox.enabled = true;
+        cfg.ditox.ingest_qr_sibling = false;
+        cfg.ditox.ingest_ocr_sibling = true;
+
+        // SAFETY: unique test env vars scoped to this single daemon test.
+        unsafe {
+            std::env::set_var("VEIL_CLIPBOARD_MOCK", &mock_clip);
+            std::env::set_var("DITOX_SOCKET", &mock_sock);
+        }
+
+        let frame = Arc::new(CaptureFrame::new(8, 8, vec![128u8; 8 * 8 * 4]).unwrap());
+        let doc = Document::new(frame, PhysicalRect::new(0, 0, 8, 8));
+        let report = execute_action(SessionAction::CopyPng(doc), &cfg, &CaptureRequest::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.title, "Copied 8 × 8");
+
+        let clip_bytes = std::fs::read(&mock_clip).unwrap();
+        assert!(clip_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let rpc_body = server.join().unwrap();
+        assert!(rpc_body.contains("\"method\":\"clipboard.ingest\""));
+        assert!(rpc_body.contains("\"kind\":\"text\""));
+        // "hello-from-veil-ocr" in standard base64 is "aGVsbG8tZnJvbS12ZWlsLW9jcg==".
+        assert!(rpc_body.contains("aGVsbG8tZnJvbS12ZWlsLW9jcg=="));
+
+        unsafe {
+            std::env::remove_var("VEIL_CLIPBOARD_MOCK");
+            std::env::remove_var("DITOX_SOCKET");
+        }
+        let _ = std::fs::remove_file(&mock_clip);
+        let _ = std::fs::remove_file(&mock_sock);
+    }
 }

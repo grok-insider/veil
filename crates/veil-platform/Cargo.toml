@@ -12,11 +12,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
 image.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 veil-core.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
@@ -28,6 +32,7 @@ wayland-protocols-wlr.workspace = true
 zbus.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+uds_windows.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

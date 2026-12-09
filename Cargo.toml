@@ -25,6 +25,8 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 ab_glyph = "0.2.32"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.6.9", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 fabrials-theme = { git = "https://github.com/grok-insider/fabrials-ui", rev = "9df1da32d9e7a688c90be1a905dc17d57e35677f" }
@@ -32,6 +34,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 libc = "0.2.191"
 memmap2 = "0.9.12"
 png = "0.18.1"
+rand_core = { version = "0.6", features = ["getrandom"] }
 rqrr = "0.11.0"
 rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", default-features = false }
 rustix = { version = "1.1.6", features = ["fs", "mm", "pipe", "shm"] }
@@ -40,12 +43,14 @@ serde_json = { version = "1.0.154", default-features = false, features = ["std"]
 thiserror = "2.0.21"
 tiny-skia = "0.12.0"
 toml = { version = "1.2.2", default-features = false, features = ["parse", "display", "serde"] }
+uds_windows = "1.2"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 windows = "0.62.2"
 windows-sys = "0.61.2"
 zbus = { version = "5.19.0", default-features = false, features = ["blocking-api"] }
+zeroize = { version = "1", features = ["derive"] }
 
 veil-core = { path = "crates/veil-core" }
 veil-export = { path = "crates/veil-export" }
