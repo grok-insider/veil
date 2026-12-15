@@ -4890,14 +4890,17 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("ocr-drawer").is_some());
         assert!(rt.state.ocr_busy);
-        rt.state.receive_ocr_result(Ok("Line 1\nLine 2".into()));
+        rt.update(|s, _| s.receive_ocr_result(Ok("Line 1\nLine 2".into())));
         rt.frame(0.0);
         assert!(!rt.state.ocr_busy);
         assert_eq!(rt.state.ocr_text_edit.text, "Line 1\nLine 2");
-        rt.state.ocr_text_edit = TextEdit::new("Edited draft");
-        rt.state.trigger_inline_ocr();
+        rt.update(|s, _| {
+            s.ocr_text_edit = TextEdit::new("Edited draft");
+            s.trigger_inline_ocr();
+        });
+        rt.frame(0.0);
         assert!(rt.state.ocr_busy);
-        rt.state.receive_ocr_result(Err("Synthetic OCR failure".into()));
+        rt.update(|s, _| s.receive_ocr_result(Err("Synthetic OCR failure".into())));
         rt.frame(0.0);
         assert_eq!(rt.state.ocr_text_edit.text, "Edited draft");
         assert!(rt.find("ocr-text-input").is_some());
