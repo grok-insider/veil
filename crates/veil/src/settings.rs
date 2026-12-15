@@ -4,9 +4,12 @@
 use std::sync::Arc;
 
 use rune::{
-    Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
+    Cursor, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text,
+    text_input,
 };
-use veil_core::{AudioMode, Config, ExportScale, ImageFormat, RedactMode, ThemeMode};
+use veil_core::{
+    AudioMode, Config, ExportScale, FramePreset, ImageFormat, OcrEngine, RedactMode, ThemeMode,
+};
 
 use crate::theme::{self, Palette};
 
@@ -69,6 +72,7 @@ pub struct SettingsState {
     pub hk_window: TextEdit,
     pub hk_pin: TextEdit,
     pub hk_restore_pins: TextEdit,
+    pub ocr_language: TextEdit,
     pub ocr_command: TextEdit,
     pub upload_endpoint: TextEdit,
     pub upload_public_base: TextEdit,
@@ -92,6 +96,7 @@ impl SettingsState {
         let hk_window = TextEdit::new(&config.hotkeys.window);
         let hk_pin = TextEdit::new(&config.hotkeys.pin);
         let hk_restore_pins = TextEdit::new(&config.hotkeys.restore_pins);
+        let ocr_language = TextEdit::new(&config.ocr.language);
         let ocr_command = TextEdit::new(&config.ocr.command);
         let upload_endpoint = TextEdit::new(&config.upload.endpoint);
         let upload_public_base = TextEdit::new(&config.upload.public_base_url);
@@ -110,6 +115,7 @@ impl SettingsState {
             hk_window,
             hk_pin,
             hk_restore_pins,
+            ocr_language,
             ocr_command,
             upload_endpoint,
             upload_public_base,
@@ -127,6 +133,7 @@ impl SettingsState {
         self.config.hotkeys.window = self.hk_window.text.trim().to_string();
         self.config.hotkeys.pin = self.hk_pin.text.trim().to_string();
         self.config.hotkeys.restore_pins = self.hk_restore_pins.text.trim().to_string();
+        self.config.ocr.language = self.ocr_language.text.trim().to_string();
         self.config.ocr.command = self.ocr_command.text.trim().to_string();
         self.config.upload.endpoint = self.upload_endpoint.text.trim().to_string();
         self.config.upload.public_base_url = self.upload_public_base.text.trim().to_string();
@@ -272,7 +279,7 @@ fn hotkey_field_row(
 }
 
 fn choice_pill(
-    key: &'static str,
+    key: impl Into<String>,
     label_str: &'static str,
     active: bool,
     p: Palette,
@@ -502,15 +509,99 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                         state.config.appearance.redact_mode == RedactMode::Blur,
                         p,
                         |s| s.config.appearance.redact_mode = RedactMode::Blur,
+                    ))
+                    .child(choice_pill(
+                        "redact-solid",
+                        RedactMode::Solid.label(),
+                        state.config.appearance.redact_mode == RedactMode::Solid,
+                        p,
+                        |s| s.config.appearance.redact_mode = RedactMode::Solid,
                     )),
             )
             .child(checkbox_row(
                 "chk-clean-frame",
                 "Clean Frame enabled by default (K)",
-                "Wrap exported crop with architectural padding, neutral backdrop, and soft shadow",
+                "Wrap exported crop with architectural padding, gradient backdrop, and soft shadow",
                 state.config.appearance.clean_frame,
                 p,
                 |s| s.config.appearance.clean_frame = !s.config.appearance.clean_frame,
+            ))
+            .child({
+                let mut row_presets = row()
+                    .w_full()
+                    .gap(5.0)
+                    .center_y()
+                    .child(text("Frame preset").font(theme::LABEL).color(p.ink_muted))
+                    .child(spacer());
+                for preset in FramePreset::ALL_BUILTINS {
+                    let active = state.config.appearance.clean_frame_preset == preset;
+                    row_presets = row_presets.child(choice_pill(
+                        format!("cf-preset-{}", preset.label()),
+                        preset.label(),
+                        active,
+                        p,
+                        move |s| s.config.appearance.clean_frame_preset = preset,
+                    ));
+                }
+                row_presets
+            })
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text("Frame padding / radius").font(theme::LABEL).color(p.ink_muted))
+                    .child(spacer())
+                    .child(choice_pill(
+                        "cf-pad-16",
+                        "16px",
+                        state.config.appearance.clean_frame_padding == 16,
+                        p,
+                        |s| s.config.appearance.clean_frame_padding = 16,
+                    ))
+                    .child(choice_pill(
+                        "cf-pad-32",
+                        "32px",
+                        state.config.appearance.clean_frame_padding == 32,
+                        p,
+                        |s| s.config.appearance.clean_frame_padding = 32,
+                    ))
+                    .child(choice_pill(
+                        "cf-pad-48",
+                        "48px",
+                        state.config.appearance.clean_frame_padding == 48,
+                        p,
+                        |s| s.config.appearance.clean_frame_padding = 48,
+                    ))
+                    .child(choice_pill(
+                        "cf-rad-0",
+                        "Sharp",
+                        state.config.appearance.clean_frame_radius == 0,
+                        p,
+                        |s| s.config.appearance.clean_frame_radius = 0,
+                    ))
+                    .child(choice_pill(
+                        "cf-rad-8",
+                        "8px",
+                        state.config.appearance.clean_frame_radius == 8,
+                        p,
+                        |s| s.config.appearance.clean_frame_radius = 8,
+                    ))
+                    .child(choice_pill(
+                        "cf-rad-16",
+                        "16px",
+                        state.config.appearance.clean_frame_radius == 16,
+                        p,
+                        |s| s.config.appearance.clean_frame_radius = 16,
+                    )),
+            )
+            .child(checkbox_row(
+                "chk-clean-shadow",
+                "Clean Frame drop shadow",
+                "Draw soft ambient elevation shadow behind wrapped card",
+                state.config.appearance.clean_frame_shadow,
+                p,
+                |s| s.config.appearance.clean_frame_shadow = !s.config.appearance.clean_frame_shadow,
             )),
         SettingsTab::Shortcuts => {
             let comp = crate::setup::Compositor::detect();
@@ -682,6 +773,14 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                     )),
             )
             .child(checkbox_row(
+                "chk-open-trim",
+                "Open Video / GIF Trimmer after recording",
+                "Launches the fast trimmer window automatically once a recording finishes",
+                state.config.record.open_trim_after_record,
+                p,
+                |s| s.config.record.open_trim_after_record = !s.config.record.open_trim_after_record,
+            ))
+            .child(checkbox_row(
                 "chk-syl",
                 "Enable Ask Syl shortcut (Ctrl+I)",
                 "Auto-shown when `syl` is installed on PATH",
@@ -692,15 +791,51 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             .child(el().w_full().h(1.0).fill(p.separator))
             .child(checkbox_row(
                 "chk-ocr",
-                "Enable OCR shortcut (Ctrl+O)",
-                "Runs external command with PNG on stdin; copies extracted text",
+                "Enable inline OCR (Ctrl+Shift+C / Ctrl+O)",
+                "Offline recognition (Windows Media OCR or Tesseract) + copyable OCR drawer",
                 state.config.ocr.enabled,
                 p,
                 |s| s.config.ocr.enabled = !s.config.ocr.enabled,
             ))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text("OCR engine").font(theme::LABEL).color(p.ink_muted))
+                    .child(spacer())
+                    .child(choice_pill(
+                        "ocr-eng-auto",
+                        OcrEngine::Auto.label(),
+                        state.config.ocr.engine == OcrEngine::Auto,
+                        p,
+                        |s| s.config.ocr.engine = OcrEngine::Auto,
+                    ))
+                    .child(choice_pill(
+                        "ocr-eng-sys",
+                        OcrEngine::System.label(),
+                        state.config.ocr.engine == OcrEngine::System,
+                        p,
+                        |s| s.config.ocr.engine = OcrEngine::System,
+                    ))
+                    .child(choice_pill(
+                        "ocr-eng-cmd",
+                        OcrEngine::Command.label(),
+                        state.config.ocr.engine == OcrEngine::Command,
+                        p,
+                        |s| s.config.ocr.engine = OcrEngine::Command,
+                    )),
+            )
+            .child(text_field_row(
+                "field-ocr-lang",
+                "OCR language (e.g. eng, spa, jpn)",
+                &state.ocr_language,
+                p,
+                |s| &mut s.ocr_language,
+            ))
             .child(text_field_row(
                 "field-ocr-cmd",
-                "OCR command",
+                "Custom OCR command",
                 &state.ocr_command,
                 p,
                 |s| &mut s.ocr_command,
@@ -759,6 +894,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                 .min_h(0.0)
                 .px(16.0)
                 .py(14.0)
+                .scroll(ScrollSpec::default())
                 .child(body),
         )
         .child(

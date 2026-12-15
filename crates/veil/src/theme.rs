@@ -332,3 +332,123 @@ stroke_icon!(
     "veil-stop",
     r#"<rect x="6" y="6" width="12" height="12" rx="2"/>"#
 );
+stroke_icon!(
+    ICON_LAYERS,
+    "veil-layers",
+    r#"<path d="m12 2 9 4.5-9 4.5L3 6.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 17.5 9 4.5 9-4.5"/>"#
+);
+stroke_icon!(
+    ICON_EYE,
+    "veil-eye",
+    r#"<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>"#
+);
+stroke_icon!(
+    ICON_EYE_OFF,
+    "veil-eye-off",
+    r#"<path d="M9.9 4.2A10.9 10.9 0 0 1 12 4c6.4 0 10 8 10 8a17 17 0 0 1-4.2 5"/><path d="M14.1 14.1A3 3 0 0 1 9.9 9.9"/><path d="m2 2 20 20"/><path d="M6.6 6.6A17 17 0 0 0 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/>"#
+);
+stroke_icon!(
+    ICON_LOCK,
+    "veil-lock",
+    r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#
+);
+stroke_icon!(
+    ICON_UNLOCK,
+    "veil-unlock",
+    r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>"#
+);
+stroke_icon!(
+    ICON_UP,
+    "veil-up",
+    r#"<path d="m18 15-6-6-6 6"/>"#
+);
+stroke_icon!(
+    ICON_DOWN,
+    "veil-down",
+    r#"<path d="m6 9 6 6 6-6"/>"#
+);
+stroke_icon!(
+    ICON_FLIP_H,
+    "veil-flip-h",
+    r#"<path d="M12 3v18"/><path d="m8 7-5 5 5 5Z"/><path d="m16 7 5 5-5 5Z"/>"#
+);
+stroke_icon!(
+    ICON_FLIP_V,
+    "veil-flip-v",
+    r#"<path d="M3 12h18"/><path d="m7 8 5-5 5 5Z"/><path d="m7 16 5 5 5-5Z"/>"#
+);
+stroke_icon!(
+    ICON_ROTATE_CCW,
+    "veil-rotate-ccw",
+    r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>"#
+);
+stroke_icon!(
+    ICON_EYEDROPPER,
+    "veil-eyedropper",
+    r#"<path d="m13 2 9 9-2.8 2.8-1.4-1.4-8.3 8.3H5v-4.5l8.3-8.3-1.4-1.4Z"/><path d="m3 21 2-2"/>"#
+);
+stroke_icon!(
+    ICON_IMAGE,
+    "veil-image",
+    r#"<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5-8 8"/>"#
+);
+stroke_icon!(
+    ICON_ELLIPSE,
+    "veil-ellipse",
+    r#"<ellipse cx="12" cy="12" rx="9" ry="7"/>"#
+);
+stroke_icon!(
+    ICON_PLAY,
+    "veil-play",
+    r#"<polygon points="6 4 20 12 6 20 6 4"/>"#
+);
+stroke_icon!(
+    ICON_PAUSE,
+    "veil-pause",
+    r#"<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>"#
+);
+stroke_icon!(
+    ICON_SCISSORS,
+    "veil-scissors",
+    r#"<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9"/><path d="M14.5 14.5 20 20"/><path d="M8.1 8.1 12 12"/>"#
+);
+stroke_icon!(
+    ICON_TRIM,
+    "veil-trim",
+    r#"<path d="M6 3v18"/><path d="M18 3v18"/><rect x="6" y="6" width="12" height="12"/>"#
+);
+stroke_icon!(
+    ICON_LOOP,
+    "veil-loop",
+    r#"<path d="m17 2 4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>"#
+);
+stroke_icon!(
+    ICON_VOLUME,
+    "veil-volume",
+    r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/>"#
+);
+stroke_icon!(
+    ICON_VOLUME_OFF,
+    "veil-volume-off",
+    r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/>"#
+);
+stroke_icon!(
+    ICON_PLUS,
+    "veil-plus",
+    r#"<path d="M12 5v14"/><path d="M5 12h14"/>"#
+);
+stroke_icon!(
+    ICON_MINUS,
+    "veil-minus",
+    r#"<path d="M5 12h14"/>"#
+);
+stroke_icon!(
+    ICON_RESET,
+    "veil-reset",
+    r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>"#
+);
+stroke_icon!(
+    ICON_RESIZE,
+    "veil-resize",
+    r#"<path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/>"#
+);

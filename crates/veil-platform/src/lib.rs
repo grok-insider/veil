@@ -19,6 +19,7 @@ pub mod record;
 #[cfg(target_os = "linux")]
 pub mod sway;
 pub mod syl;
+pub mod trim;
 pub mod upload;
 #[cfg(target_os = "linux")]
 pub mod wayland;
@@ -87,6 +88,8 @@ pub enum PlatformError {
     Record(String),
     #[error("Syl integration error: {0}")]
     Syl(String),
+    #[error("command failed: {0}")]
+    CommandFailed(String),
 }
 
 /// Captured RGBA frame paired with its monitor geometry.
@@ -386,5 +389,53 @@ pub fn capture_with_windows(
             let cap_res = windows::capture_outputs_for_monitors(&win_mons, include_cursor, None);
             (cap_res, win_handle.join().unwrap_or_default())
         })
+    }
+}
+
+/// Open an `http://` or `https://` URL in the desktop default browser (detached).
+pub fn open_url(url: &str) -> Result<(), PlatformError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(PlatformError::CommandFailed(format!(
+            "refusing non-HTTP(S) URL: {trimmed}"
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", trimmed]);
+        hide_console(&mut c);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(trimmed);
+        c
+    };
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| PlatformError::CommandFailed(format!("failed opening URL `{trimmed}`: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_url_rejects_non_http_schemes() {
+        assert!(open_url("file:///etc/passwd").is_err());
+        assert!(open_url("javascript:alert(1)").is_err());
+        assert!(open_url("").is_err());
     }
 }

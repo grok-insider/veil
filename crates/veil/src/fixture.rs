@@ -2,17 +2,21 @@
 //! idle/window-snap + loupe, selection + flip, all 9 annotation tools, Clean Frame,
 //! floating pin, post-capture toast, and dark/light settings.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use veil_core::document::{FillStyle, ShapeKind, TextBg, TransformOp};
 use veil_core::{
-    Annotation, CaptureFrame, Config, LogicalRect, MonitorGeometry, MonitorTransform, PALETTE_6,
-    Pt, RectF, RedactKind, SelectionPhase, WindowCandidate,
+    Annotation, CaptureFrame, Config, FramePreset, LogicalRect, MediaInfo, MonitorGeometry,
+    MonitorTransform, PALETTE_6, Pt, RectF, RedactKind, SelectionPhase, TrimMediaKind,
+    WindowCandidate,
 };
 
-use crate::overlay::OverlayState;
+use crate::overlay::{DitoxThumbRaw, OverlayState, ToolbarDrawer};
 use crate::pin::PinState;
 use crate::settings::{SettingsState, SettingsTab};
 use crate::toast::ToastState;
+use crate::trim::TrimState;
 
 pub const VIEWPORT: (f32, f32) = (1280.0, 720.0);
 
@@ -24,6 +28,11 @@ pub const SCENES: &[Scene] = &[
     ("region-toolbar-flip", |s| *s = region_toolbar_flip()),
     ("region-tight-inside", |s| *s = region_tight_inside()),
     ("annotated-all", |s| *s = annotated_all()),
+    ("layers-panel", |s| *s = layers_panel_scene()),
+    ("ditox-picker", |s| *s = ditox_picker_scene()),
+    ("tool-options", |s| *s = tool_options_scene()),
+    ("photo-transform", |s| *s = photo_transform_scene()),
+    ("ocr-drawer", |s| *s = ocr_drawer_scene()),
     ("clean-frame", |s| *s = clean_frame()),
     ("light-hud", |s| *s = light_hud()),
 ];
@@ -62,18 +71,99 @@ pub const PIN_SCENES: &[PinScene] = &[("pin-floating", |s| {
 
 pub type ToastScene = (&'static str, fn(&mut ToastState));
 
-pub const TOAST_SCENES: &[ToastScene] = &[("toast-copied", |s| {
-    let frame = Arc::new(synthetic_desktop(480, 300));
-    s.show_capture(
-        "Copied 620 × 360",
-        "PNG ready on clipboard",
-        Some(frame),
-        false,
-        None,
-        None,
-    );
-    s.dark = Some(true);
-})];
+pub const TOAST_SCENES: &[ToastScene] = &[
+    ("toast-copied", |s| {
+        let frame = Arc::new(synthetic_desktop(480, 300));
+        s.show_capture(
+            "Copied 620 × 360",
+            "PNG ready on clipboard",
+            Some(frame),
+            false,
+            None,
+            None,
+        );
+        s.dark = Some(true);
+    }),
+    ("toast-recorded", |s| {
+        s.show_capture(
+            "Saved MP4",
+            "recording_2026.mp4",
+            None,
+            false,
+            None,
+            None,
+        );
+        s.set_trim(
+            PathBuf::from("/tmp/recording_2026.mp4"),
+            Arc::new(|_| {}),
+        );
+        s.dark = Some(true);
+    }),
+];
+
+pub type TrimScene = (&'static str, fn(&mut TrimState));
+
+pub const TRIM_SCENES: &[TrimScene] = &[
+    ("trim-video", |s| {
+        let media = MediaInfo {
+            path: PathBuf::from("/home/friend/Videos/veil-demo-capture.mp4"),
+            kind: TrimMediaKind::Video,
+            duration_ms: 12_400,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            frame_count: 744,
+            has_audio: true,
+            codec: "h264".into(),
+            file_size_bytes: 4_820_000,
+        };
+        let thumbs = (0..12)
+            .map(|i| Arc::new(synthetic_thumb(96, 46, i)))
+            .collect();
+        s.load_mock(
+            media,
+            Arc::new(synthetic_desktop(640, 360)),
+            thumbs,
+            |sess| {
+                sess.set_in(1_600);
+                sess.set_out(10_400);
+                let _ = sess.add_cut(4_800, 6_200);
+                sess.set_playhead(3_450);
+            },
+        );
+        s.dark = Some(true);
+    }),
+    ("trim-gif", |s| {
+        let media = MediaInfo {
+            path: PathBuf::from("/home/friend/Pictures/ui-hover-loop.gif"),
+            kind: TrimMediaKind::Gif,
+            duration_ms: 4_600,
+            width: 960,
+            height: 600,
+            fps: 15.0,
+            frame_count: 69,
+            has_audio: false,
+            codec: "gif".into(),
+            file_size_bytes: 940_000,
+        };
+        let thumbs = (0..12)
+            .map(|i| Arc::new(synthetic_thumb(96, 46, i + 4)))
+            .collect();
+        s.load_mock(
+            media,
+            Arc::new(synthetic_desktop(576, 360)),
+            thumbs,
+            |sess| {
+                sess.set_in(400);
+                sess.set_out(3_900);
+                sess.set_playhead(1_850);
+                sess.set_gif_fps(15);
+                sess.set_gif_max_width(720);
+            },
+        );
+        s.dark = Some(true);
+    }),
+];
 
 pub fn mock_windows() -> Vec<WindowCandidate> {
     vec![
@@ -154,21 +244,36 @@ fn region_tight_inside() -> OverlayState {
 fn annotated_all() -> OverlayState {
     let mut s = region_toolbar_bottom();
     if let Some(session) = &mut s.session {
-        // 1. Arrow
+        // 1. Arrow (single)
         session.push_annotation(Annotation::Arrow {
             from: Pt::new(300.0, 180.0),
             to: Pt::new(425.0, 258.0),
             color: PALETTE_6[0],
             width: 3.5,
+            double_headed: false,
+            dashed: false,
         });
-        // 2. Rect
+        // 2. Rounded Rect (Tinted)
         session.push_annotation(Annotation::Rect {
             rect: RectF::new(455.0, 165.0, 190.0, 86.0),
             color: PALETTE_6[4],
             width: 3.0,
-            filled: true,
+            fill: FillStyle::Tinted,
+            corner_radius: 8.0,
+            dashed: false,
+            shape: ShapeKind::Rect,
         });
-        // 3. Freehand
+        // 3. Ellipse dashed
+        session.push_annotation(Annotation::Rect {
+            rect: RectF::new(660.0, 370.0, 180.0, 74.0),
+            color: PALETTE_6[1],
+            width: 2.5,
+            fill: FillStyle::Outline,
+            corner_radius: 0.0,
+            dashed: true,
+            shape: ShapeKind::Ellipse,
+        });
+        // 4. Freehand
         session.push_annotation(Annotation::Freehand {
             points: vec![
                 Pt::new(295.0, 420.0),
@@ -178,27 +283,30 @@ fn annotated_all() -> OverlayState {
             ],
             color: PALETTE_6[3],
             width: 3.5,
+            opacity: 1.0,
         });
-        // 4. Highlighter
+        // 5. Highlighter
         session.push_annotation(Annotation::Highlighter {
             points: vec![Pt::new(750.0, 232.0), Pt::new(895.0, 232.0)],
             color: PALETTE_6[2],
             width: 16.0,
+            opacity: 0.34,
         });
-        // 5. Redact (Pixelate)
+        // 6. Redact (Pixelate)
         session.push_annotation(Annotation::Redact {
             rect: RectF::new(750.0, 286.0, 145.0, 62.0),
             kind: RedactKind::Pixelate { block_px: 10 },
         });
-        // 6. Text
+        // 7. Text (Mono dark pill)
         session.push_annotation(Annotation::Text {
             pos: Pt::new(470.0, 315.0),
             text: "Freeze-first 1:1".into(),
             color: PALETTE_6[5],
             size: 16.0,
-            bg: true,
+            bg: TextBg::DarkPill,
+            mono: true,
         });
-        // 7. Steps 1 & 2
+        // 8. Steps 1 & 2
         session.push_annotation(Annotation::Step {
             pos: Pt::new(305.0, 175.0),
             number: 1,
@@ -213,7 +321,89 @@ fn annotated_all() -> OverlayState {
         });
         session.select_tool(veil_core::Tool::Arrow);
     }
+    s.active_drawer = ToolbarDrawer::ToolOptions;
     s.sync_redacts();
+    s
+}
+
+fn layers_panel_scene() -> OverlayState {
+    let mut s = annotated_all();
+    if let Some(sess) = &mut s.session {
+        let patch = Arc::new(synthetic_thumb(120, 80, 2));
+        sess.paste_image_layer(patch, Some(Pt::new(560.0, 260.0)));
+        sess.select_tool(veil_core::Tool::Select);
+        sess.selected_annotation = Some(sess.layers.len().saturating_sub(1));
+    }
+    s.ditox_installed = true;
+    s.layers_panel_open = true;
+    s.active_drawer = ToolbarDrawer::None;
+    s.sync_image_layers();
+    s.sync_redacts();
+    s
+}
+
+fn ditox_picker_scene() -> OverlayState {
+    let mut s = layers_panel_scene();
+    s.ditox_installed = true;
+    s.ditox_available = true;
+    s.ditox_picker_open = true;
+    let items: Vec<DitoxThumbRaw> = [
+        (1, 640, 360, "firefox", 0u32),
+        (2, 1280, 720, "veil", 1),
+        (3, 420, 280, "kitty", 2),
+        (4, 800, 500, "figma", 0),
+    ]
+    .into_iter()
+    .map(|(id, w, h, app, kind)| {
+        let th = synthetic_thumb(120, 72, kind);
+        DitoxThumbRaw {
+            id,
+            width: w,
+            height: h,
+            source_app: Some(app.into()),
+            thumb_w: th.width,
+            thumb_h: th.height,
+            thumb_rgba: th.rgba,
+        }
+    })
+    .collect();
+    s.receive_ditox_list(Ok(items));
+    s
+}
+
+fn tool_options_scene() -> OverlayState {
+    let mut s = annotated_all();
+    if let Some(sess) = &mut s.session {
+        sess.select_tool(veil_core::Tool::Rect);
+        sess.set_shape_kind(ShapeKind::Ellipse);
+        sess.set_rect_fill(FillStyle::Tinted);
+        sess.set_rect_dashed(true);
+    }
+    s.active_drawer = ToolbarDrawer::ToolOptions;
+    s
+}
+
+fn photo_transform_scene() -> OverlayState {
+    let mut s = annotated_all();
+    if let Some(sess) = &mut s.session {
+        sess.apply_transform(TransformOp::RotateCw);
+        sess.set_resize_percent(150);
+    }
+    s.active_drawer = ToolbarDrawer::Transform;
+    s.sync_transform_preview();
+    s.sync_redacts();
+    s.sync_resize_edits();
+    s
+}
+
+fn ocr_drawer_scene() -> OverlayState {
+    let mut s = annotated_all();
+    s.ocr_enabled = true;
+    s.ocr_drawer_visible = true;
+    s.ocr_busy = false;
+    s.ocr_copied_flash = true;
+    s.ocr_text = "cargo test --workspace\n39 passed · 0 failed".into();
+    s.ocr_text_edit = rune::TextEdit::new(&s.ocr_text);
     s
 }
 
@@ -221,8 +411,26 @@ fn clean_frame() -> OverlayState {
     let mut s = annotated_all();
     if let Some(session) = &mut s.session {
         session.clean_frame = true;
+        session.clean_frame_style.preset = FramePreset::Stormlight;
+        session.clean_frame_style.padding = 24;
     }
+    s.active_drawer = ToolbarDrawer::CleanFrame;
     s
+}
+
+fn synthetic_thumb(w: u32, h: u32, seed: u32) -> CaptureFrame {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize * 4;
+            let bar = ((x + seed * 11) % 32 < 12) as u8;
+            rgba[idx] = 24 + bar * 40;
+            rgba[idx + 1] = 36 + ((y * 120 / h.max(1)) as u8) / 2;
+            rgba[idx + 2] = 64 + (seed as u8 * 17) % 120;
+            rgba[idx + 3] = 255;
+        }
+    }
+    CaptureFrame::new(w, h, rgba).expect("synthetic thumb dimensions valid")
 }
 
 fn light_hud() -> OverlayState {

@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document::{Annotation, AspectPreset};
+use crate::document::{
+    Annotation, AspectPreset, FillStyle, ImageTransform, RedactKind, ShapeKind, TextBg, TransformOp,
+};
+use crate::pixel::apply_image_transform;
 
 /// 2D point in logical display points (or physical pixels depending on space).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -562,6 +565,139 @@ pub fn arrow_geometry(from: Pt, to: Pt, width: f32) -> Option<(Pt, [Pt; 3])> {
     Some((shaft_end, [to, left, right]))
 }
 
+/// Double-headed arrow geometry `(shaft_start, shaft_end, start_head, end_head)`
+/// shared 1:1 between Rune GPU preview and `veil-export`.
+pub fn double_arrow_geometry(
+    from: Pt,
+    to: Pt,
+    width: f32,
+) -> Option<(Pt, Pt, [Pt; 3], [Pt; 3])> {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 2.0 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let head = (width * 4.2).clamp(11.0, 34.0).min(len * 0.38);
+    let wing = head * 0.56;
+    let shaft_start = Pt::new(from.x + ux * (head * 0.72), from.y + uy * (head * 0.72));
+    let shaft_end = Pt::new(to.x - ux * (head * 0.72), to.y - uy * (head * 0.72));
+
+    let s_base_x = from.x + ux * head;
+    let s_base_y = from.y + uy * head;
+    let start_head = [
+        from,
+        Pt::new(s_base_x + uy * wing, s_base_y - ux * wing),
+        Pt::new(s_base_x - uy * wing, s_base_y + ux * wing),
+    ];
+
+    let e_base_x = to.x - ux * head;
+    let e_base_y = to.y - uy * head;
+    let end_head = [
+        to,
+        Pt::new(e_base_x - uy * wing, e_base_y + ux * wing),
+        Pt::new(e_base_x + uy * wing, e_base_y - ux * wing),
+    ];
+    Some((shaft_start, shaft_end, start_head, end_head))
+}
+
+/// Polygon vertices for a rectangle with clamped corner radius `radius`.
+pub fn rounded_rect_polygon(rect: RectF, radius: f32) -> Vec<Pt> {
+    if rect.w < 1.0 || rect.h < 1.0 {
+        return Vec::new();
+    }
+    let r = radius.max(0.0).min(rect.w * 0.5).min(rect.h * 0.5);
+    if r <= 0.5 {
+        return vec![
+            Pt::new(rect.x, rect.y),
+            Pt::new(rect.right(), rect.y),
+            Pt::new(rect.right(), rect.bottom()),
+            Pt::new(rect.x, rect.bottom()),
+        ];
+    }
+    const ARC_STEPS: usize = 6;
+    let mut pts = Vec::with_capacity((ARC_STEPS + 1) * 4);
+    let corners = [
+        (Pt::new(rect.right() - r, rect.y + r), -std::f32::consts::FRAC_PI_2, 0.0),
+        (Pt::new(rect.right() - r, rect.bottom() - r), 0.0, std::f32::consts::FRAC_PI_2),
+        (Pt::new(rect.x + r, rect.bottom() - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (Pt::new(rect.x + r, rect.y + r), std::f32::consts::PI, std::f32::consts::PI * 1.5),
+    ];
+    for (center, a0, a1) in corners {
+        for s in 0..=ARC_STEPS {
+            let a = a0 + (a1 - a0) * (s as f32 / ARC_STEPS as f32);
+            let (sa, ca) = a.sin_cos();
+            pts.push(Pt::new(center.x + r * ca, center.y + r * sa));
+        }
+    }
+    pts
+}
+
+/// Polygon vertices approximating an axis-aligned ellipse inside `rect`.
+pub fn ellipse_polygon(rect: RectF, segments: usize) -> Vec<Pt> {
+    if rect.w < 1.0 || rect.h < 1.0 {
+        return Vec::new();
+    }
+    let segs = segments.max(12);
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let rx = rect.w * 0.5;
+    let ry = rect.h * 0.5;
+    let mut pts = Vec::with_capacity(segs);
+    for i in 0..segs {
+        let theta = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let (s, c) = theta.sin_cos();
+        pts.push(Pt::new(cx + rx * c, cy + ry * s));
+    }
+    pts
+}
+
+/// Subdivide a polyline into discrete `(start, end)` dash segments of length `dash` separated by `gap`.
+pub fn dash_polyline(points: &[Pt], closed: bool, dash: f32, gap: f32) -> Vec<(Pt, Pt)> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let dash = dash.max(2.0);
+    let gap = gap.max(2.0);
+    let period = dash + gap;
+    let mut out = Vec::new();
+    let edge_count = if closed { points.len() } else { points.len() - 1 };
+    let mut phase = 0.0f32;
+    for i in 0..edge_count {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        let seg_len = a.dist(b);
+        if seg_len < 1e-3 {
+            continue;
+        }
+        let ux = (b.x - a.x) / seg_len;
+        let uy = (b.y - a.y) / seg_len;
+        let mut t = 0.0f32;
+        while t < seg_len {
+            let mod_p = phase % period;
+            if mod_p < dash {
+                let rem_dash = dash - mod_p;
+                let step = rem_dash.min(seg_len - t);
+                let p0 = Pt::new(a.x + ux * t, a.y + uy * t);
+                let p1 = Pt::new(a.x + ux * (t + step), a.y + uy * (t + step));
+                if p0.dist(p1) >= 0.5 {
+                    out.push((p0, p1));
+                }
+                t += step;
+                phase += step;
+            } else {
+                let rem_gap = period - mod_p;
+                let step = rem_gap.min(seg_len - t);
+                t += step;
+                phase += step;
+            }
+        }
+    }
+    out
+}
+
 /// Perpendicular distance from `p` to line segment `a..b`.
 pub fn point_to_segment_dist(p: Pt, a: Pt, b: Pt) -> f32 {
     let vx = b.x - a.x;
@@ -995,13 +1131,26 @@ pub fn highlighter_outline(points: &[Pt], width: f32, last: bool) -> Vec<Pt> {
 pub fn annotation_bounds(ann: &Annotation) -> RectF {
     match ann {
         Annotation::Arrow {
-            from, to, width, ..
+            from,
+            to,
+            width,
+            double_headed,
+            ..
         } => {
             let mut min_x = from.x.min(to.x);
             let mut min_y = from.y.min(to.y);
             let mut max_x = from.x.max(to.x);
             let mut max_y = from.y.max(to.y);
-            if let Some((_, head)) = arrow_geometry(*from, *to, *width) {
+            if *double_headed {
+                if let Some((_, _, h0, h1)) = double_arrow_geometry(*from, *to, *width) {
+                    for p in h0.into_iter().chain(h1) {
+                        min_x = min_x.min(p.x);
+                        min_y = min_y.min(p.y);
+                        max_x = max_x.max(p.x);
+                        max_y = max_y.max(p.y);
+                    }
+                }
+            } else if let Some((_, head)) = arrow_geometry(*from, *to, *width) {
                 for p in head {
                     min_x = min_x.min(p.x);
                     min_y = min_y.min(p.y);
@@ -1048,8 +1197,9 @@ pub fn annotation_bounds(ann: &Annotation) -> RectF {
             )
         }
         Annotation::Redact { rect, .. }
-        | Annotation::Spotlight { rect }
-        | Annotation::SmartErase { rect } => *rect,
+        | Annotation::Spotlight { rect, .. }
+        | Annotation::SmartErase { rect }
+        | Annotation::Image { rect, .. } => *rect,
         Annotation::Text {
             pos,
             text,
@@ -1062,8 +1212,9 @@ pub fn annotation_bounds(ann: &Annotation) -> RectF {
                 .lines()
                 .map(|l| estimate_text_line_width(l, *size))
                 .fold(0.0f32, f32::max);
-            let pad_x = if *bg { 8.0 } else { 2.0 };
-            let pad_y = if *bg { 5.0 } else { 2.0 };
+            let has_bg = *bg != TextBg::None;
+            let pad_x = if has_bg { 8.0 } else { 2.0 };
+            let pad_y = if has_bg { 5.0 } else { 2.0 };
             let w = max_w.max(24.0) + pad_x * 2.0;
             let h = lines * (*size * 1.25).round() + pad_y * 2.0;
             RectF::new(pos.x - pad_x, pos.y - pad_y, w, h)
@@ -1122,8 +1273,9 @@ pub fn annotation_handles(ann: &Annotation) -> Vec<(AnnotationHandle, Pt)> {
         ],
         Annotation::Rect { rect, .. }
         | Annotation::Redact { rect, .. }
-        | Annotation::Spotlight { rect }
-        | Annotation::SmartErase { rect } => Handle::PERIMETER
+        | Annotation::Spotlight { rect, .. }
+        | Annotation::SmartErase { rect }
+        | Annotation::Image { rect, .. } => Handle::PERIMETER
             .iter()
             .map(|&h| (AnnotationHandle::Box(h), h.center(*rect)))
             .collect(),
@@ -1174,6 +1326,8 @@ pub fn resize_annotation(
                 to,
                 color,
                 width,
+                double_headed,
+                dashed,
                 ..
             },
             AnnotationHandle::ArrowStart,
@@ -1188,6 +1342,8 @@ pub fn resize_annotation(
                 to: *to,
                 color: *color,
                 width: *width,
+                double_headed: *double_headed,
+                dashed: *dashed,
             }
         }
         (
@@ -1195,6 +1351,8 @@ pub fn resize_annotation(
                 from,
                 color,
                 width,
+                double_headed,
+                dashed,
                 ..
             },
             AnnotationHandle::ArrowEnd,
@@ -1209,6 +1367,8 @@ pub fn resize_annotation(
                 to: new_to,
                 color: *color,
                 width: *width,
+                double_headed: *double_headed,
+                dashed: *dashed,
             }
         }
         (
@@ -1216,25 +1376,53 @@ pub fn resize_annotation(
                 rect,
                 color,
                 width,
-                filled,
+                fill,
+                corner_radius,
+                dashed,
+                shape,
             },
             AnnotationHandle::Box(h),
         ) => Annotation::Rect {
             rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
             color: *color,
             width: *width,
-            filled: *filled,
+            fill: *fill,
+            corner_radius: *corner_radius,
+            dashed: *dashed,
+            shape: *shape,
         },
         (Annotation::Redact { rect, kind }, AnnotationHandle::Box(h)) => Annotation::Redact {
             rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
             kind: *kind,
         },
-        (Annotation::Spotlight { rect }, AnnotationHandle::Box(h)) => Annotation::Spotlight {
-            rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
-        },
+        (Annotation::Spotlight { rect, dim_opacity }, AnnotationHandle::Box(h)) => {
+            Annotation::Spotlight {
+                rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
+                dim_opacity: *dim_opacity,
+            }
+        }
         (Annotation::SmartErase { rect }, AnnotationHandle::Box(h)) => Annotation::SmartErase {
             rect: resize_box_rect(*rect, h, clamped, keep_aspect, max_w, max_h),
         },
+        (
+            Annotation::Image {
+                rect,
+                frame,
+                opacity,
+            },
+            AnnotationHandle::Box(h),
+        ) => {
+            let lock = keep_aspect
+                || matches!(
+                    h,
+                    Handle::NorthWest | Handle::NorthEast | Handle::SouthEast | Handle::SouthWest
+                );
+            Annotation::Image {
+                rect: resize_box_rect(*rect, h, clamped, lock, max_w, max_h),
+                frame: frame.clone(),
+                opacity: *opacity,
+            }
+        }
         (
             Annotation::Text {
                 pos,
@@ -1242,6 +1430,7 @@ pub fn resize_annotation(
                 color,
                 size,
                 bg,
+                mono,
             },
             AnnotationHandle::Box(h),
         ) => {
@@ -1263,6 +1452,7 @@ pub fn resize_annotation(
                 color: *color,
                 size: new_size,
                 bg: *bg,
+                mono: *mono,
             }
         }
         (
@@ -1289,24 +1479,28 @@ pub fn resize_annotation(
                 points,
                 color,
                 width,
+                opacity,
             },
             AnnotationHandle::Box(h),
         ) => Annotation::Freehand {
             points: scale_stroke_points(points, annotation_bounds(original), h, clamped, keep_aspect),
             color: *color,
             width: *width,
+            opacity: *opacity,
         },
         (
             Annotation::Highlighter {
                 points,
                 color,
                 width,
+                opacity,
             },
             AnnotationHandle::Box(h),
         ) => Annotation::Highlighter {
             points: scale_stroke_points(points, annotation_bounds(original), h, clamped, keep_aspect),
             color: *color,
             width: *width,
+            opacity: *opacity,
         },
         _ => original.clone(),
     }
@@ -1492,26 +1686,49 @@ pub fn hit_test_annotation(ann: &Annotation, pt: Pt, tolerance: f32) -> bool {
         Annotation::Rect {
             rect,
             width,
-            filled,
+            fill,
+            shape,
             ..
         } => {
-            if *filled {
-                rect.contains(pt)
-            } else {
-                let tol = tolerance.max(*width);
-                let outer = RectF::new(
-                    rect.x - tol,
-                    rect.y - tol,
-                    rect.w + 2.0 * tol,
-                    rect.h + 2.0 * tol,
-                );
-                let inner = RectF::new(
-                    rect.x + tol,
-                    rect.y + tol,
-                    (rect.w - 2.0 * tol).max(0.0),
-                    (rect.h - 2.0 * tol).max(0.0),
-                );
-                outer.contains(pt) && (inner.is_empty() || !inner.contains(pt))
+            let filled = *fill != FillStyle::Outline;
+            match shape {
+                ShapeKind::Rect => {
+                    if filled {
+                        rect.contains(pt)
+                    } else {
+                        let tol = tolerance.max(*width);
+                        let outer = RectF::new(
+                            rect.x - tol,
+                            rect.y - tol,
+                            rect.w + 2.0 * tol,
+                            rect.h + 2.0 * tol,
+                        );
+                        let inner = RectF::new(
+                            rect.x + tol,
+                            rect.y + tol,
+                            (rect.w - 2.0 * tol).max(0.0),
+                            (rect.h - 2.0 * tol).max(0.0),
+                        );
+                        outer.contains(pt) && (inner.is_empty() || !inner.contains(pt))
+                    }
+                }
+                ShapeKind::Ellipse => {
+                    let rx = (rect.w * 0.5).max(1.0);
+                    let ry = (rect.h * 0.5).max(1.0);
+                    let cx = rect.x + rx;
+                    let cy = rect.y + ry;
+                    let tol = tolerance.max(*width);
+                    let nx = (pt.x - cx) / rx;
+                    let ny = (pt.y - cy) / ry;
+                    let d = (nx * nx + ny * ny).sqrt();
+                    let min_r = rx.min(ry).max(1.0);
+                    let norm_tol = tol / min_r;
+                    if filled {
+                        d <= 1.0 + norm_tol
+                    } else {
+                        (d - 1.0).abs() <= norm_tol
+                    }
+                }
             }
         }
         Annotation::Freehand { points, width, .. }
@@ -1525,8 +1742,9 @@ pub fn hit_test_annotation(ann: &Annotation, pt: Pt, tolerance: f32) -> bool {
                 .any(|w| point_to_segment_dist(pt, w[0], w[1]) <= tol)
         }
         Annotation::Redact { rect, .. }
-        | Annotation::Spotlight { rect }
-        | Annotation::SmartErase { rect } => rect.contains(pt),
+        | Annotation::Spotlight { rect, .. }
+        | Annotation::SmartErase { rect }
+        | Annotation::Image { rect, .. } => rect.contains(pt),
         Annotation::Text { .. } => annotation_bounds(ann).contains(pt),
         Annotation::Step { pos, radius, .. } => pt.dist(*pos) <= *radius + tolerance * 0.5,
     }
@@ -1543,8 +1761,9 @@ pub fn translate_annotation(ann: &mut Annotation, dx: f32, dy: f32) {
         }
         Annotation::Rect { rect, .. }
         | Annotation::Redact { rect, .. }
-        | Annotation::Spotlight { rect }
-        | Annotation::SmartErase { rect } => {
+        | Annotation::Spotlight { rect, .. }
+        | Annotation::SmartErase { rect }
+        | Annotation::Image { rect, .. } => {
             rect.x += dx;
             rect.y += dy;
         }
@@ -1561,68 +1780,157 @@ pub fn translate_annotation(ann: &mut Annotation, dx: f32, dy: f32) {
     }
 }
 
-/// Scale an annotation from logical monitor space into physical capture pixels.
-pub fn scale_annotation_to_physical(ann: &Annotation, monitor: &MonitorGeometry) -> Annotation {
-    let (sx, sy) = monitor.scale_xy();
+fn transform_pt_in_rect(p: Pt, op: TransformOp, old_rect: RectF, new_rect: RectF) -> Pt {
+    let u = (p.x - old_rect.x) / old_rect.w.max(1.0);
+    let v = (p.y - old_rect.y) / old_rect.h.max(1.0);
+    let (u2, v2) = match op {
+        TransformOp::RotateCw => (1.0 - v, u),
+        TransformOp::RotateCcw => (v, 1.0 - u),
+        TransformOp::FlipH => (1.0 - u, v),
+        TransformOp::FlipV => (u, 1.0 - v),
+    };
+    Pt::new(new_rect.x + u2 * new_rect.w, new_rect.y + v2 * new_rect.h)
+}
+
+fn transform_rect_in_rect(r: RectF, op: TransformOp, old_rect: RectF, new_rect: RectF) -> RectF {
+    let p0 = transform_pt_in_rect(Pt::new(r.x, r.y), op, old_rect, new_rect);
+    let p1 = transform_pt_in_rect(Pt::new(r.right(), r.bottom()), op, old_rect, new_rect);
+    RectF::from_points(p0, p1)
+}
+
+/// Transform `ann` from `old_rect` coordinates into `new_rect` under discrete D4 `op`,
+/// keeping every vector, text, step, redaction, and image layer locked to the canvas pixels.
+pub fn transform_annotation_in_rect(
+    ann: &mut Annotation,
+    op: TransformOp,
+    old_rect: RectF,
+    new_rect: RectF,
+) {
+    match ann {
+        Annotation::Arrow { from, to, .. } => {
+            *from = transform_pt_in_rect(*from, op, old_rect, new_rect);
+            *to = transform_pt_in_rect(*to, op, old_rect, new_rect);
+        }
+        Annotation::Rect { rect, .. }
+        | Annotation::Redact { rect, .. }
+        | Annotation::Spotlight { rect, .. }
+        | Annotation::SmartErase { rect } => {
+            *rect = transform_rect_in_rect(*rect, op, old_rect, new_rect);
+        }
+        Annotation::Image { rect, frame, .. } => {
+            *rect = transform_rect_in_rect(*rect, op, old_rect, new_rect);
+            let t = ImageTransform::IDENTITY.compose(op);
+            *frame = std::sync::Arc::new(apply_image_transform(frame, t));
+        }
+        Annotation::Freehand { points, .. } | Annotation::Highlighter { points, .. } => {
+            for p in points {
+                *p = transform_pt_in_rect(*p, op, old_rect, new_rect);
+            }
+        }
+        Annotation::Text { pos, .. } | Annotation::Step { pos, .. } => {
+            *pos = transform_pt_in_rect(*pos, op, old_rect, new_rect);
+        }
+    }
+}
+
+/// Map an annotation from logical `src_rect` into physical output space anchored at
+/// `(dst_x, dst_y)` with size `(dst_w, dst_h)` (used for transformed crops).
+pub fn map_annotation_rect_to_physical(
+    ann: &Annotation,
+    src_rect: RectF,
+    dst_x: u32,
+    dst_y: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Annotation {
+    let sx = dst_w.max(1) as f32 / src_rect.w.max(1.0);
+    let sy = dst_h.max(1) as f32 / src_rect.h.max(1.0);
     let s = (sx + sy) * 0.5;
+    let dx = dst_x as f32;
+    let dy = dst_y as f32;
+    let map_pt = |p: Pt| Pt::new(dx + (p.x - src_rect.x) * sx, dy + (p.y - src_rect.y) * sy);
+    let map_rect = |r: RectF| {
+        RectF::new(
+            dx + (r.x - src_rect.x) * sx,
+            dy + (r.y - src_rect.y) * sy,
+            r.w * sx,
+            r.h * sy,
+        )
+    };
+    scale_annotation_with(ann, map_pt, map_rect, s)
+}
+
+fn scale_annotation_with(
+    ann: &Annotation,
+    map_pt: impl Fn(Pt) -> Pt,
+    map_rect: impl Fn(RectF) -> RectF,
+    s: f32,
+) -> Annotation {
     match ann {
         Annotation::Arrow {
             from,
             to,
             color,
             width,
+            double_headed,
+            dashed,
         } => Annotation::Arrow {
-            from: monitor.logical_pt_to_physical_f32(*from),
-            to: monitor.logical_pt_to_physical_f32(*to),
+            from: map_pt(*from),
+            to: map_pt(*to),
             color: *color,
             width: *width * s,
+            double_headed: *double_headed,
+            dashed: *dashed,
         },
         Annotation::Rect {
             rect,
             color,
             width,
-            filled,
+            fill,
+            corner_radius,
+            dashed,
+            shape,
         } => Annotation::Rect {
-            rect: monitor.logical_rect_to_physical_f32(*rect),
+            rect: map_rect(*rect),
             color: *color,
             width: *width * s,
-            filled: *filled,
+            fill: *fill,
+            corner_radius: *corner_radius * s,
+            dashed: *dashed,
+            shape: *shape,
         },
         Annotation::Freehand {
             points,
             color,
             width,
+            opacity,
         } => Annotation::Freehand {
-            points: points
-                .iter()
-                .map(|p| monitor.logical_pt_to_physical_f32(*p))
-                .collect(),
+            points: points.iter().map(|p| map_pt(*p)).collect(),
             color: *color,
             width: *width * s,
+            opacity: *opacity,
         },
         Annotation::Highlighter {
             points,
             color,
             width,
+            opacity,
         } => Annotation::Highlighter {
-            points: points
-                .iter()
-                .map(|p| monitor.logical_pt_to_physical_f32(*p))
-                .collect(),
+            points: points.iter().map(|p| map_pt(*p)).collect(),
             color: *color,
             width: *width * s,
+            opacity: *opacity,
         },
         Annotation::Redact { rect, kind } => Annotation::Redact {
-            rect: monitor.logical_rect_to_physical_f32(*rect),
+            rect: map_rect(*rect),
             kind: match *kind {
-                crate::document::RedactKind::Pixelate { block_px } => {
-                    crate::document::RedactKind::Pixelate {
-                        block_px: ((block_px as f32) * s).round().max(2.0) as u32,
-                    }
-                }
-                crate::document::RedactKind::Blur { radius } => crate::document::RedactKind::Blur {
+                RedactKind::Pixelate { block_px } => RedactKind::Pixelate {
+                    block_px: ((block_px as f32) * s).round().max(2.0) as u32,
+                },
+                RedactKind::Blur { radius } => RedactKind::Blur {
                     radius: ((radius as f32) * s).round().max(1.0) as u32,
                 },
+                RedactKind::Solid { color } => RedactKind::Solid { color },
             },
         },
         Annotation::Text {
@@ -1631,12 +1939,14 @@ pub fn scale_annotation_to_physical(ann: &Annotation, monitor: &MonitorGeometry)
             color,
             size,
             bg,
+            mono,
         } => Annotation::Text {
-            pos: monitor.logical_pt_to_physical_f32(*pos),
+            pos: map_pt(*pos),
             text: text.clone(),
             color: *color,
             size: *size * s,
             bg: *bg,
+            mono: *mono,
         },
         Annotation::Step {
             pos,
@@ -1644,18 +1954,40 @@ pub fn scale_annotation_to_physical(ann: &Annotation, monitor: &MonitorGeometry)
             color,
             radius,
         } => Annotation::Step {
-            pos: monitor.logical_pt_to_physical_f32(*pos),
+            pos: map_pt(*pos),
             number: *number,
             color: *color,
             radius: *radius * s,
         },
-        Annotation::Spotlight { rect } => Annotation::Spotlight {
-            rect: monitor.logical_rect_to_physical_f32(*rect),
+        Annotation::Spotlight { rect, dim_opacity } => Annotation::Spotlight {
+            rect: map_rect(*rect),
+            dim_opacity: *dim_opacity,
         },
         Annotation::SmartErase { rect } => Annotation::SmartErase {
-            rect: monitor.logical_rect_to_physical_f32(*rect),
+            rect: map_rect(*rect),
+        },
+        Annotation::Image {
+            rect,
+            frame,
+            opacity,
+        } => Annotation::Image {
+            rect: map_rect(*rect),
+            frame: frame.clone(),
+            opacity: *opacity,
         },
     }
+}
+
+/// Scale an annotation from logical monitor space into physical capture pixels.
+pub fn scale_annotation_to_physical(ann: &Annotation, monitor: &MonitorGeometry) -> Annotation {
+    let (sx, sy) = monitor.scale_xy();
+    let s = (sx + sy) * 0.5;
+    scale_annotation_with(
+        ann,
+        |p| monitor.logical_pt_to_physical_f32(p),
+        |r| monitor.logical_rect_to_physical_f32(r),
+        s,
+    )
 }
 
 /// Placement of the contextual floating action bar relative to the crop.
@@ -1963,6 +2295,8 @@ mod tests {
             to: Pt::new(110.0, 80.0),
             color: Rgba8::rgb(255, 0, 0),
             width: 4.0,
+            double_headed: false,
+            dashed: false,
         };
         let ab = annotation_bounds(&arrow);
         assert!(ab.x <= 10.0 && ab.right() >= 110.0 && ab.y <= 20.0 && ab.bottom() >= 80.0);
@@ -1971,6 +2305,7 @@ mod tests {
             points: vec![Pt::new(30.0, 40.0), Pt::new(90.0, 55.0)],
             color: Rgba8::rgb(0, 255, 0),
             width: 4.0,
+            opacity: 1.0,
         };
         let pb = annotation_bounds(&pen);
         assert!(pb.x < 30.0 && pb.right() > 90.0 && pb.y < 40.0 && pb.bottom() > 55.0);
@@ -1980,7 +2315,8 @@ mod tests {
             text: "Hello".into(),
             color: Rgba8::rgb(255, 255, 255),
             size: 18.0,
-            bg: true,
+            bg: TextBg::DarkPill,
+            mono: false,
         };
         let tb = annotation_bounds(&text);
         assert!(tb.w > 40.0 && tb.h > 20.0);
@@ -1991,14 +2327,16 @@ mod tests {
             text: "iiiiii".into(),
             color: Rgba8::rgb(255, 255, 255),
             size: 20.0,
-            bg: false,
+            bg: TextBg::None,
+            mono: false,
         });
         let wide = annotation_bounds(&Annotation::Text {
             pos: Pt::new(10.0, 10.0),
             text: "WWWWWW".into(),
             color: Rgba8::rgb(255, 255, 255),
             size: 20.0,
-            bg: false,
+            bg: TextBg::None,
+            mono: false,
         });
         assert!(wide.w > narrow.w * 2.0);
     }
@@ -2010,7 +2348,10 @@ mod tests {
             rect: RectF::new(100.0, 100.0, 120.0, 80.0),
             color: Rgba8::rgb(255, 0, 0),
             width: 3.0,
-            filled: false,
+            fill: FillStyle::Outline,
+            corner_radius: 0.0,
+            dashed: false,
+            shape: ShapeKind::Rect,
         };
         let handles = annotation_handles(&rect);
         assert_eq!(handles.len(), 8);
@@ -2038,6 +2379,8 @@ mod tests {
             to: Pt::new(200.0, 100.0),
             color: Rgba8::rgb(255, 0, 0),
             width: 3.5,
+            double_headed: false,
+            dashed: false,
         };
         assert_eq!(annotation_handles(&arrow).len(), 2);
         let aimed = resize_annotation(
@@ -2061,7 +2404,8 @@ mod tests {
             text: "Scale me".into(),
             color: Rgba8::rgb(255, 255, 255),
             size: 18.0,
-            bg: true,
+            bg: TextBg::DarkPill,
+            mono: false,
         };
         let tb = annotation_bounds(&txt);
         let bigger_txt = resize_annotation(
@@ -2083,6 +2427,7 @@ mod tests {
             points: vec![Pt::new(100.0, 100.0), Pt::new(150.0, 150.0)],
             color: Rgba8::rgb(0, 255, 0),
             width: 3.5,
+            opacity: 1.0,
         };
         let sb = annotation_bounds(&stroke);
         let scaled_stroke = resize_annotation(
@@ -2115,5 +2460,56 @@ mod tests {
             panic!("expected Step");
         };
         assert!((radius - 28.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn shared_shapes_and_transform_roundtrips_hold() {
+        let rr = rounded_rect_polygon(RectF::new(10.0, 20.0, 100.0, 60.0), 8.0);
+        assert!(rr.len() >= 16);
+        let el = ellipse_polygon(RectF::new(0.0, 0.0, 80.0, 40.0), 24);
+        assert_eq!(el.len(), 24);
+        let dashes = dash_polyline(&[Pt::new(0.0, 0.0), Pt::new(100.0, 0.0)], false, 10.0, 10.0);
+        assert_eq!(dashes.len(), 5);
+        assert!(double_arrow_geometry(Pt::new(0.0, 0.0), Pt::new(100.0, 0.0), 3.5).is_some());
+
+        // Ellipse hit-test excludes corners outside ellipse radius.
+        let ell_ann = Annotation::Rect {
+            rect: RectF::new(100.0, 100.0, 100.0, 100.0),
+            color: Rgba8::rgb(255, 0, 0),
+            width: 3.0,
+            fill: FillStyle::Solid,
+            corner_radius: 0.0,
+            dashed: false,
+            shape: ShapeKind::Ellipse,
+        };
+        assert!(hit_test_annotation(&ell_ann, Pt::new(150.0, 150.0), 4.0));
+        assert!(!hit_test_annotation(&ell_ann, Pt::new(101.0, 101.0), 2.0));
+
+        // 4x RotateCw transforms an Arrow back to its exact original endpoints.
+        let orig = Annotation::Arrow {
+            from: Pt::new(120.0, 140.0),
+            to: Pt::new(340.0, 220.0),
+            color: Rgba8::rgb(255, 0, 0),
+            width: 3.5,
+            double_headed: true,
+            dashed: true,
+        };
+        let mut cur = orig.clone();
+        let r0 = RectF::new(100.0, 100.0, 400.0, 200.0);
+        let r1 = RectF::new(200.0, 50.0, 200.0, 400.0);
+        let rects = [r0, r1, r0, r1, r0];
+        for w in rects.windows(2) {
+            transform_annotation_in_rect(&mut cur, TransformOp::RotateCw, w[0], w[1]);
+        }
+        let Annotation::Arrow { from, to, .. } = cur else {
+            unreachable!();
+        };
+        let Annotation::Arrow {
+            from: f0, to: t0, ..
+        } = orig
+        else {
+            unreachable!();
+        };
+        assert!(from.dist(f0) < 1e-3 && to.dist(t0) < 1e-3);
     }
 }

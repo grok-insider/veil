@@ -69,25 +69,98 @@ impl ThemeMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum RedactMode {
     #[default]
     Pixelate,
     Blur,
+    Solid,
 }
 
 impl RedactMode {
     pub const fn toggled(self) -> Self {
         match self {
             Self::Pixelate => Self::Blur,
-            Self::Blur => Self::Pixelate,
+            Self::Blur => Self::Solid,
+            Self::Solid => Self::Pixelate,
         }
+    }
+
+    pub const fn next(self) -> Self {
+        self.toggled()
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pixelate => "Pixelate",
             Self::Blur => "Blur",
+            Self::Solid => "Black",
+        }
+    }
+}
+
+/// Curated Clean Frame presentation backdrop presets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FramePreset {
+    #[default]
+    Carbon,
+    Stormlight,
+    Verdigris,
+    AmberDusk,
+    Midnight,
+    Rose,
+    Paper,
+    Ocean,
+    Forest,
+    None,
+    Custom,
+}
+
+impl FramePreset {
+    pub const ALL_BUILTINS: [FramePreset; 10] = [
+        FramePreset::Carbon,
+        FramePreset::Stormlight,
+        FramePreset::Verdigris,
+        FramePreset::AmberDusk,
+        FramePreset::Midnight,
+        FramePreset::Rose,
+        FramePreset::Paper,
+        FramePreset::Ocean,
+        FramePreset::Forest,
+        FramePreset::None,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Carbon => "Carbon",
+            Self::Stormlight => "Storm",
+            Self::Verdigris => "Mint",
+            Self::AmberDusk => "Amber",
+            Self::Midnight => "Night",
+            Self::Rose => "Rose",
+            Self::Paper => "Paper",
+            Self::Ocean => "Ocean",
+            Self::Forest => "Forest",
+            Self::None => "Clear",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Top-left and bottom-right gradient swatch RGB stops for UI previews & export.
+    pub const fn swatch_rgb(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            Self::Carbon => ([24, 27, 34], [14, 16, 21]),
+            Self::Stormlight => ([36, 56, 94], [17, 26, 46]),
+            Self::Verdigris => ([22, 62, 50], [12, 31, 26]),
+            Self::AmberDusk => ([74, 48, 22], [32, 20, 12]),
+            Self::Midnight => ([28, 24, 52], [11, 11, 22]),
+            Self::Rose => ([72, 30, 44], [30, 14, 22]),
+            Self::Paper => ([244, 244, 246], [222, 225, 232]),
+            Self::Ocean => ([20, 56, 74], [10, 26, 38]),
+            Self::Forest => ([22, 46, 30], [11, 22, 16]),
+            Self::None => ([34, 36, 42], [22, 24, 28]),
+            Self::Custom => ([24, 27, 34], [24, 27, 34]),
         }
     }
 }
@@ -214,6 +287,10 @@ pub struct AppearanceConfig {
     pub blur_radius: u32,
     pub clean_frame: bool,
     pub clean_frame_padding: u32,
+    pub clean_frame_preset: FramePreset,
+    pub clean_frame_radius: u32,
+    pub clean_frame_shadow: bool,
+    pub clean_frame_custom_color: String,
 }
 
 impl Default for AppearanceConfig {
@@ -228,15 +305,43 @@ impl Default for AppearanceConfig {
             blur_radius: 10,
             clean_frame: false,
             clean_frame_padding: 32,
+            clean_frame_preset: FramePreset::Carbon,
+            clean_frame_radius: 8,
+            clean_frame_shadow: true,
+            clean_frame_custom_color: "#181b22".into(),
         }
     }
 }
 
-/// Optional OCR command (`Ctrl+O`), disabled by default (zero mandatory deps).
+/// OCR engine selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngine {
+    #[default]
+    Auto,
+    System,
+    Command,
+}
+
+impl OcrEngine {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::System => "System",
+            Self::Command => "Command",
+        }
+    }
+}
+
+/// Offline OCR (`Ctrl+Shift+C` / `Ctrl+O`), enabled by default using system OCR on Windows
+/// (`Windows.Media.Ocr`) or `tesseract` / custom command on Linux.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OcrConfig {
     pub enabled: bool,
+    pub engine: OcrEngine,
+    /// Optional language code override (e.g. `"eng+spa"` for Tesseract; empty = system default).
+    pub language: String,
     /// Shell-free binary + args accepting PNG on stdin and writing UTF-8 text to stdout.
     pub command: String,
 }
@@ -244,7 +349,9 @@ pub struct OcrConfig {
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
+            engine: OcrEngine::Auto,
+            language: String::new(),
             command: "tesseract stdin stdout --psm 6".into(),
         }
     }
@@ -423,6 +530,7 @@ pub struct RecordConfig {
     pub fps: u32,
     pub gif_fps: u32,
     pub audio: AudioMode,
+    pub open_trim_after_record: bool,
 }
 
 impl Default for RecordConfig {
@@ -432,6 +540,7 @@ impl Default for RecordConfig {
             fps: 60,
             gif_fps: 15,
             audio: AudioMode::System,
+            open_trim_after_record: false,
         }
     }
 }
@@ -531,6 +640,7 @@ impl Config {
         self.appearance.pixelate_block_px = self.appearance.pixelate_block_px.clamp(4, 64);
         self.appearance.blur_radius = self.appearance.blur_radius.clamp(2, 48);
         self.appearance.clean_frame_padding = self.appearance.clean_frame_padding.clamp(8, 128);
+        self.appearance.clean_frame_radius = self.appearance.clean_frame_radius.clamp(0, 32);
         self.record.fps = self.record.fps.clamp(10, 120);
         self.record.gif_fps = self.record.gif_fps.clamp(5, 30);
     }
@@ -605,9 +715,14 @@ mod tests {
     fn default_config_roundtrips_cleanly() {
         let cfg = Config::default();
         assert!(!cfg.general.escape_always_cancels);
-        assert!(!cfg.ocr.enabled);
+        assert!(cfg.ocr.enabled);
+        assert_eq!(cfg.ocr.engine, OcrEngine::Auto);
         assert!(!cfg.upload.enabled);
         assert_eq!(cfg.appearance.veil_opacity, 0.48);
+        assert_eq!(cfg.appearance.clean_frame_preset, FramePreset::Carbon);
+        assert_eq!(cfg.appearance.clean_frame_radius, 8);
+        assert!(cfg.appearance.clean_frame_shadow);
+        assert!(!cfg.record.open_trim_after_record);
         let rendered = cfg.render().unwrap();
         let parsed = Config::parse(&rendered).unwrap();
         assert_eq!(parsed, cfg);

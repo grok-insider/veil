@@ -1,6 +1,7 @@
 mod daemon;
 mod fixture;
 mod overlay;
+mod overlay_panels;
 mod pin;
 mod record_hud;
 mod settings;
@@ -8,6 +9,7 @@ mod setup;
 mod startup;
 mod theme;
 mod toast;
+mod trim;
 
 use std::fs;
 use std::path::PathBuf;
@@ -99,6 +101,11 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Open the fast Video & GIF Trimmer editor on a clip (or drop zone).
+    Trim {
+        /// Optional MP4, MOV, WebM, or GIF file path.
+        path: Option<PathBuf>,
+    },
     /// Open the Veil settings window.
     Settings,
     /// Configure desktop autostart (`veil.service`) and compositor shortcuts (Hyprland, Sway, Niri, KDE).
@@ -175,6 +182,23 @@ fn run_headless_snap() {
                     toast::TOAST_SIZE,
                     toast::ToastState::default,
                     toast::view,
+                )
+            };
+            App::new(spec).try_run()
+        }
+        Some("trim") => {
+            let spec = AppSpec {
+                scenes: fixture::TRIM_SCENES,
+                fonts: theme::FONTS,
+                families: theme::FAMILIES,
+                on_key: Some(trim::on_key),
+                poll: Some(trim::poll),
+                setup: Some(trim::setup),
+                ..AppSpec::new(
+                    "Veil Trimmer",
+                    trim::TRIM_SIZE,
+                    trim::TrimState::default,
+                    trim::view,
                 )
             };
             App::new(spec).try_run()
@@ -341,6 +365,17 @@ fn main() {
             Duration::from_secs(2),
             "veil daemon required for `veil scroll` (start `veil daemon`)",
         ),
+        Command::Trim { path } => {
+            let abs = path.map(|p| fs::canonicalize(&p).unwrap_or(p));
+            match send_ipc(&Request::Trim { path: abs.clone() }, Duration::from_secs(1)) {
+                IpcOutcome::Ok => Ok(()),
+                IpcOutcome::DaemonError(msg) => Err(msg),
+                IpcOutcome::Unreachable(_) => {
+                    prepare_ui();
+                    daemon::run_standalone_trim(abs)
+                }
+            }
+        }
         Command::Settings => match send_ipc(&Request::Settings, Duration::from_secs(1)) {
             IpcOutcome::Ok => Ok(()),
             IpcOutcome::DaemonError(msg) => Err(msg),

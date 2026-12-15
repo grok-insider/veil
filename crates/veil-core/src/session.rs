@@ -1,20 +1,23 @@
 //! Pure interaction state machine for the capture & in-place annotation overlay.
-//! Drives window snap, region selection, 8-handle resize/move, all 9 annotation
-//! tools, undo/redo, annotation selection/move/recolor/delete, hex picking,
-//! Clean Frame toggle, and 2-step Escape without touching Rune.
+//! Drives window snap, region selection, 8-handle resize/move, all 11 annotation
+//! tools, layered composition (visibility, lock, opacity, Z-order), image
+//! rotation/flip/resize, undo/redo, hex picking, Clean Frame presets, and
+//! 2-step Escape without touching Rune.
 
 use std::sync::Arc;
 
-use crate::config::{AudioMode, Config, ExportScale, RedactMode};
+use crate::config::{AudioMode, Config, ExportScale, FramePreset, ImageFormat, RedactMode};
 use crate::document::{
-    Annotation, AspectPreset, Command, Document, MultiLayout, PALETTE_6, RecordKind, RedactKind,
-    Tool,
+    Annotation, AspectPreset, CleanFrameStyle, Command, Document, FillStyle, ImageResize,
+    ImageTransform, Layer, MultiLayout, PALETTE_6, RecordKind, RedactKind, ShapeKind, TextBg,
+    Tool, TransformOp,
 };
 use crate::geometry::{
     AnnotationHandle, Handle, LogicalRect, MonitorGeometry, PhysicalRect, Pt, RectF,
     WindowCandidate, apply_handle_drag, constrain_angle_45, constrain_aspect, constrain_square,
-    hit_test_annotation, hit_test_annotation_handle, hit_test_crop, resize_annotation,
-    scale_annotation_to_physical, translate_annotation,
+    hit_test_annotation, hit_test_annotation_handle, hit_test_crop, map_annotation_rect_to_physical,
+    resize_annotation, scale_annotation_to_physical, transform_annotation_in_rect,
+    translate_annotation,
 };
 use crate::pixel::{
     CaptureFrame, PixelRuler, Rgba8, detect_visual_boxes, measure_pixel_ruler,
@@ -46,22 +49,22 @@ pub enum SelectionPhase {
         origin: RectF,
         start: Pt,
     },
-    /// Drawing a new annotation (Arrow, Rect, Freehand, Highlighter, Redact).
+    /// Drawing a new annotation (Arrow, Rect, Freehand, Highlighter, Redact, Spotlight, SmartErase).
     Drawing { anchor: Pt },
     /// Moving an existing selected annotation via `Select` tool.
     MovingAnnotation {
         index: usize,
-        original: Annotation,
+        original: Layer,
         start: Pt,
     },
     /// Resizing or re-pointing an existing selected annotation via its interactive handles.
     ResizingAnnotation {
         index: usize,
         handle: AnnotationHandle,
-        original: Annotation,
+        original: Layer,
         start: Pt,
     },
-    /// Swiping across annotations with `Tool::Eraser`; `pending` holds indices marked for
+    /// Swiping across layers with `Tool::Eraser`; `pending` holds indices marked for
     /// atomic deletion on release (`Esc` or cancelled drag discards without deleting).
     Erasing {
         trail: Vec<Pt>,
@@ -130,8 +133,8 @@ struct SnapCache {
 }
 
 /// Pure per-monitor capture & annotation session state.
-/// Annotations live in monitor-local logical points during editing and are
-/// scaled cleanly to physical capture pixels when exporting a `Document`.
+/// Layers live in monitor-local logical points during editing and are mapped cleanly
+/// to physical output pixels when exporting a `Document`.
 #[derive(Clone, Debug)]
 pub struct SelectionSession {
     pub monitor: MonitorGeometry,
@@ -145,7 +148,7 @@ pub struct SelectionSession {
     pub multi_region_mode: bool,
     /// Layout mode when exporting multiple regions.
     pub multi_layout: MultiLayout,
-    /// Optional aspect ratio lock (`Free`, `16:9`, `4:3`, `1:1`).
+    /// Optional aspect ratio lock (`Free`, `1:1`, `4:3`, `16:9`, `9:16`).
     pub aspect_preset: AspectPreset,
     /// Optional export resolution scaling (`Native`, `@1x`, `50%`).
     pub export_scale: ExportScale,
@@ -157,8 +160,7 @@ pub struct SelectionSession {
     /// Hierarchy level controlled by scroll wheel in `Idle` (0 = finest visual box / window).
     pub snap_level: usize,
     /// `true` when the active `crop` was produced by a single-click hover snap and has not yet
-    /// been manually moved/resized/annotated; allows a double-click on a window/panel to promote
-    /// cleanly to full-monitor selection.
+    /// been manually moved/resized/annotated.
     pub last_crop_from_snap: bool,
     /// When `true` (or while `alt_held` in `Idle`), displays the 4-way auto pixel ruler.
     pub ruler_active: bool,
@@ -166,35 +168,60 @@ pub struct SelectionSession {
     /// Decoded QR payload detected in the current crop (populated lazily by UI/worker).
     pub detected_qr: Option<String>,
     pub active_tool: Tool,
+    pub prev_draw_tool: Tool,
     pub active_color: Rgba8,
     pub stroke_width: f32,
-    pub rect_filled: bool,
+    // Per-tool options
+    pub arrow_double: bool,
+    pub arrow_dashed: bool,
+    pub shape_kind: ShapeKind,
+    pub rect_fill: FillStyle,
+    pub rect_corner_radius: f32,
+    pub rect_dashed: bool,
+    pub stroke_opacity: f32,
+    pub highlighter_opacity: f32,
     pub redact_mode: RedactMode,
     pub pixelate_block_px: u32,
     pub blur_radius: u32,
-    pub text_bg: bool,
+    pub solid_redact_color: Rgba8,
+    pub text_bg: TextBg,
+    pub text_mono: bool,
+    pub text_size: f32,
+    pub step_radius: f32,
+    pub step_next_override: Option<u32>,
+    pub spotlight_dim: f32,
+    // Frame, export, and transform/resize state
     pub clean_frame: bool,
     pub clean_frame_padding: u32,
+    pub clean_frame_style: CleanFrameStyle,
+    pub export_format: ImageFormat,
+    pub jpeg_quality: u8,
+    pub transform: ImageTransform,
+    pub source_crop_phys: Option<PhysicalRect>,
+    pub transform_rev: u64,
+    pub resize: ImageResize,
+    pub resize_lock_aspect: bool,
     pub escape_always_cancels: bool,
     pub shift_held: bool,
-    /// Committed annotations in monitor-local logical points.
-    pub annotations: Vec<Annotation>,
+    /// Non-destructive Eyedropper feedback (`("#RRGGBB", Rgba8)`).
+    pub picked_color_feedback: Option<(String, Rgba8)>,
+    /// Ordered layer stack (bottom -> top Z-order) in monitor-local logical points.
+    pub layers: Vec<Layer>,
+    pub next_layer_id: u64,
     pub undo_stack: Vec<Command>,
     pub redo_stack: Vec<Command>,
     /// Currently dragged (uncommitted) annotation preview.
     pub draft: Option<Annotation>,
-    /// Currently selected annotation index when in `Tool::Select`.
+    /// Currently selected layer index when in `Tool::Select`.
     pub selected_annotation: Option<usize>,
     /// Active inline text placement point (while user types into Rune `TextEdit`).
     pub editing_text_pos: Option<Pt>,
     /// When `Some(idx)`, the active inline `TextEdit` is re-editing an existing `Annotation::Text`.
     pub editing_text_index: Option<usize>,
-    /// Incremented whenever pixel-modifying annotations (`Redact`, `Spotlight`, `SmartErase`) change.
+    /// Incremented whenever pixel-modifying layers (`Redact`, `Spotlight`, `SmartErase`) change.
     pub redact_revision: u64,
-    /// Incremented whenever `annotations` mutates (drives pre-triangulated GPU `Area` cache).
+    /// Incremented whenever `layers` mutates (drives pre-triangulated GPU `Area` cache).
     pub annotations_rev: u64,
-    /// Cached snap hierarchy candidates for the last physical cursor position in `Idle`
-    /// so high-refresh-rate redraws do not re-run 2D edge projection every frame.
     cached_snap: Option<SnapCache>,
 }
 
@@ -202,6 +229,15 @@ impl SelectionSession {
     pub fn new(monitor: MonitorGeometry, frame: Arc<CaptureFrame>, config: &Config) -> Self {
         let active_color =
             Rgba8::from_hex(&config.appearance.default_color).unwrap_or(PALETTE_6[0]);
+        let custom_frame_col =
+            Rgba8::from_hex(&config.appearance.clean_frame_custom_color).unwrap_or(Rgba8::rgb(24, 27, 34));
+        let clean_frame_style = CleanFrameStyle {
+            preset: config.appearance.clean_frame_preset,
+            custom_color: custom_frame_col,
+            padding: config.appearance.clean_frame_padding,
+            corner_radius: config.appearance.clean_frame_radius,
+            shadow: config.appearance.clean_frame_shadow,
+        };
         Self {
             monitor,
             frame,
@@ -222,18 +258,42 @@ impl SelectionSession {
             alt_held: false,
             detected_qr: None,
             active_tool: Tool::Select,
+            prev_draw_tool: Tool::Select,
             active_color,
             stroke_width: config.appearance.default_stroke_width,
-            rect_filled: false,
+            arrow_double: false,
+            arrow_dashed: false,
+            shape_kind: ShapeKind::Rect,
+            rect_fill: FillStyle::Outline,
+            rect_corner_radius: 0.0,
+            rect_dashed: false,
+            stroke_opacity: 1.0,
+            highlighter_opacity: 0.34,
             redact_mode: config.appearance.redact_mode,
             pixelate_block_px: config.appearance.pixelate_block_px,
             blur_radius: config.appearance.blur_radius,
-            text_bg: true,
+            solid_redact_color: Rgba8::rgb(10, 10, 12),
+            text_bg: TextBg::DarkPill,
+            text_mono: false,
+            text_size: 18.0,
+            step_radius: 14.0,
+            step_next_override: None,
+            spotlight_dim: 0.58,
             clean_frame: config.appearance.clean_frame,
             clean_frame_padding: config.appearance.clean_frame_padding,
+            clean_frame_style,
+            export_format: config.general.format,
+            jpeg_quality: config.general.jpeg_quality,
+            transform: ImageTransform::IDENTITY,
+            source_crop_phys: None,
+            transform_rev: 0,
+            resize: ImageResize::Original,
+            resize_lock_aspect: true,
             escape_always_cancels: config.general.escape_always_cancels,
             shift_held: false,
-            annotations: Vec::new(),
+            picked_color_feedback: None,
+            layers: Vec::new(),
+            next_layer_id: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             draft: None,
@@ -295,14 +355,39 @@ impl SelectionSession {
     }
 
     pub fn physical_crop(&self) -> Option<PhysicalRect> {
+        if let Some(src) = self.source_crop_phys {
+            return (!src.is_empty()).then_some(src);
+        }
         let rect = self.crop?;
         let phys = self.monitor.logical_to_physical(rect);
         (!phys.is_empty()).then_some(phys)
     }
 
+    /// Effective physical pixel dimensions after transform + resize/export_scale.
+    pub fn output_pixel_dims(&self) -> (u32, u32) {
+        let phys = self.physical_crop().unwrap_or_else(|| {
+            PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
+        });
+        let (tw, th) = self.transform.transformed_dims(phys.width, phys.height);
+        self.resize.resolve_dimensions(
+            tw,
+            th,
+            self.export_scale,
+            self.monitor.scale.max(1.0) as f32,
+        )
+    }
+
+    /// Post-transform (before resize) physical dimensions of the active crop.
+    pub fn transformed_crop_dims(&self) -> (u32, u32) {
+        let phys = self.physical_crop().unwrap_or_else(|| {
+            PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
+        });
+        self.transform.transformed_dims(phys.width, phys.height)
+    }
+
     /// Snap hierarchy at the current cursor in `Idle`:
-    /// level 0 = exact Hyprland window (when under cursor), then verified straight-border
-    /// visual UI panels inside that window (smallest → largest), then full display.
+    /// level 0 = exact compositor window (when under cursor), then verified straight-border
+    /// visual UI panels inside that window (smallest -> largest), then full display.
     pub fn snap_candidates_at(&self, pt: Pt) -> Vec<(RectF, String)> {
         self.snap_candidates_at_mode(pt, true)
     }
@@ -455,9 +540,23 @@ impl SelectionSession {
         Some(measure_pixel_ruler(&self.frame, px, py, 18))
     }
 
-    /// Physical pixel coordinate and color directly under the cursor.
+    /// Physical pixel coordinate and color directly under the cursor (accounting for active transform).
     pub fn cursor_pixel(&self) -> Option<(u32, u32, Rgba8)> {
         let pt = self.cursor?;
+        if let (Some(crop), Some(phys)) = (self.crop, self.source_crop_phys)
+            && !self.transform.is_identity()
+            && crop.contains(pt)
+        {
+            let u = ((pt.x - crop.x) / crop.w.max(1.0)).clamp(0.0, 0.9999);
+            let v = ((pt.y - crop.y) / crop.h.max(1.0)).clamp(0.0, 0.9999);
+            let (tw, th) = self.transform.transformed_dims(phys.width, phys.height);
+            let tx = (u * tw as f32).floor() as u32;
+            let ty = (v * th as f32).floor() as u32;
+            let (ox, oy) = map_transformed_pixel_to_source(tx, ty, phys.width, phys.height, self.transform);
+            let sx = (phys.x + ox).min(self.frame.width.saturating_sub(1));
+            let sy = (phys.y + oy).min(self.frame.height.saturating_sub(1));
+            return Some((sx, sy, self.frame.sample(sx, sy)));
+        }
         let (px, py) = self.monitor.logical_point_to_physical(pt);
         Some((px, py, self.frame.sample(px, py)))
     }
@@ -471,11 +570,55 @@ impl SelectionSession {
     }
 
     pub fn cycle_aspect_preset(&mut self) {
-        self.aspect_preset = self.aspect_preset.next();
+        let next = self.aspect_preset.next();
+        self.set_aspect_preset(next);
+    }
+
+    pub fn set_aspect_preset(&mut self, preset: AspectPreset) {
+        self.aspect_preset = preset;
+        if let Some(ratio) = preset.ratio()
+            && self.source_crop_phys.is_none()
+            && let Some(crop) = self.crop
+            && !crop.is_empty()
+        {
+            let (vw, vh) = self.view_size();
+            let cx = crop.x + crop.w * 0.5;
+            let cy = crop.y + crop.h * 0.5;
+            let mut nw = crop.w;
+            let mut nh = (nw / ratio).max(16.0);
+            if nh > vh {
+                nh = vh;
+                nw = (nh * ratio).min(vw);
+            }
+            if nw > vw {
+                nw = vw;
+                nh = (nw / ratio).min(vh);
+            }
+            let nx = (cx - nw * 0.5).clamp(0.0, (vw - nw).max(0.0));
+            let ny = (cy - nh * 0.5).clamp(0.0, (vh - nh).max(0.0));
+            self.crop = Some(RectF::new(nx, ny, nw, nh));
+            self.last_crop_from_snap = false;
+        }
     }
 
     pub fn cycle_export_scale(&mut self) {
         self.export_scale = self.export_scale.next();
+    }
+
+    pub fn cycle_export_format(&mut self) {
+        self.export_format = match self.export_format {
+            ImageFormat::Png => ImageFormat::Webp,
+            ImageFormat::Webp => ImageFormat::Jpeg,
+            ImageFormat::Jpeg => ImageFormat::Png,
+        };
+    }
+
+    pub fn set_export_format(&mut self, fmt: ImageFormat) {
+        self.export_format = fmt;
+    }
+
+    pub fn set_jpeg_quality(&mut self, q: u8) {
+        self.jpeg_quality = q.clamp(1, 100);
     }
 
     pub fn cycle_record_audio(&mut self) {
@@ -493,24 +636,28 @@ impl SelectionSession {
         if !logical.is_empty() {
             self.crop = Some(logical);
             self.extra_crops.clear();
+            self.source_crop_phys = None;
+            self.transform = ImageTransform::IDENTITY;
             self.last_crop_from_snap = false;
             self.phase = SelectionPhase::Selected;
         }
     }
 
-    /// Interactive handle currently hovered on the selected annotation (`Tool::Select`, `Selected`).
+    /// Interactive handle currently hovered on the selected layer (`Tool::Select`, `Selected`).
     pub fn hovered_annotation_handle(&self) -> Option<(usize, AnnotationHandle)> {
         if self.active_tool != Tool::Select || self.phase != SelectionPhase::Selected {
             return None;
         }
         let idx = self.selected_annotation?;
-        let ann = self.annotations.get(idx)?;
+        let layer = self.layers.get(idx)?;
+        if !layer.visible || layer.locked {
+            return None;
+        }
         let pt = self.cursor?;
-        hit_test_annotation_handle(ann, pt, HANDLE_HIT_RADIUS).map(|h| (idx, h))
+        hit_test_annotation_handle(&layer.annotation, pt, HANDLE_HIT_RADIUS).map(|h| (idx, h))
     }
 
-    /// Top-most annotation under the cursor when in `Tool::Select` and `Selected`
-    /// (matches the exact priority of `on_drag_down` so hover outlines match what clicking grabs).
+    /// Top-most visible, unlocked layer under the cursor when in `Tool::Select` and `Selected`.
     pub fn hovered_annotation(&self) -> Option<usize> {
         if self.active_tool != Tool::Select || self.phase != SelectionPhase::Selected {
             return None;
@@ -519,50 +666,60 @@ impl SelectionSession {
         if self.hovered_annotation_handle().is_some() {
             return self.selected_annotation;
         }
-        // Perimeter crop resize handles win over annotations touching the crop border.
         if let Some(crop) = self.crop
+            && self.source_crop_phys.is_none()
             && matches!(hit_test_crop(crop, pt, HANDLE_HIT_RADIUS), Some(h) if h != Handle::Move)
         {
             return None;
         }
-        self.annotations
+        self.layers
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, ann)| hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE))
+            .find(|(_, l)| {
+                l.visible && !l.locked && hit_test_annotation(&l.annotation, pt, ANNOTATION_HIT_TOLERANCE)
+            })
             .map(|(i, _)| i)
     }
 
-    /// Top-most annotation under the cursor when in `Tool::Eraser` and `Selected`
-    /// (shown with a red erase-preview outline before clicking or swiping).
+    /// Top-most visible, unlocked layer under the cursor when in `Tool::Eraser` and `Selected`.
     pub fn hovered_erasable(&self) -> Option<usize> {
         if self.active_tool != Tool::Eraser || self.phase != SelectionPhase::Selected {
             return None;
         }
         let pt = self.cursor?;
-        self.annotations
+        self.layers
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, ann)| hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE))
+            .find(|(_, l)| {
+                l.visible && !l.locked && hit_test_annotation(&l.annotation, pt, ANNOTATION_HIT_TOLERANCE)
+            })
             .map(|(i, _)| i)
     }
 
-    /// Current hovered handle (only when in `Tool::Select` and `Selected`).
+    /// Current hovered crop handle (only when in `Tool::Select` and `Selected`).
     pub fn hovered_handle(&self) -> Option<Handle> {
         if self.active_tool != Tool::Select || self.phase != SelectionPhase::Selected {
             return None;
         }
         let pt = self.cursor?;
         let crop = self.crop?;
-        hit_test_crop(crop, pt, HANDLE_HIT_RADIUS)
+        let h = hit_test_crop(crop, pt, HANDLE_HIT_RADIUS)?;
+        if self.source_crop_phys.is_some() && h != Handle::Move {
+            return None;
+        }
+        Some(h)
     }
 
     pub fn next_step_number(&self) -> u32 {
-        self.annotations
+        if let Some(n) = self.step_next_override {
+            return n;
+        }
+        self.layers
             .iter()
-            .filter_map(|a| match a {
-                Annotation::Step { number, .. } => Some(*number),
+            .filter_map(|l| match l.annotation {
+                Annotation::Step { number, .. } => Some(number),
                 _ => None,
             })
             .max()
@@ -570,7 +727,14 @@ impl SelectionSession {
             + 1
     }
 
+    pub fn reset_step_counter(&mut self) {
+        self.step_next_override = Some(1);
+    }
+
     pub fn select_tool(&mut self, tool: Tool) {
+        if self.active_tool != Tool::Eyedropper {
+            self.prev_draw_tool = self.active_tool;
+        }
         self.active_tool = tool;
         self.draft = None;
         if matches!(self.phase, SelectionPhase::Erasing { .. }) {
@@ -580,7 +744,7 @@ impl SelectionSession {
                 SelectionPhase::Idle
             };
         }
-        if tool != Tool::Select {
+        if tool != Tool::Select && tool != Tool::Eyedropper {
             self.selected_annotation = None;
         }
         if tool != Tool::Text {
@@ -589,33 +753,51 @@ impl SelectionSession {
         }
     }
 
+    fn update_selected_layer(&mut self, mutator: impl FnOnce(&mut Layer) -> (bool, bool)) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        let Some(existing) = self.layers.get(idx).cloned() else {
+            return false;
+        };
+        if existing.locked {
+            return false;
+        }
+        let mut updated = existing.clone();
+        let (changed, touched_px) = mutator(&mut updated);
+        if changed && updated != existing {
+            self.layers[idx] = updated.clone();
+            self.undo_stack.push(Command::Replace {
+                index: idx,
+                old: existing,
+                new: updated,
+            });
+            self.redo_stack.clear();
+            self.annotations_rev += 1;
+            if touched_px {
+                self.redact_revision += 1;
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn set_color(&mut self, color: Rgba8) {
         self.active_color = color;
-        if let Some(idx) = self.selected_annotation
-            && let Some(existing) = self.annotations.get(idx).cloned()
-        {
-            let mut updated = existing.clone();
-            if updated.set_color(color) && updated != existing {
-                self.annotations[idx] = updated.clone();
-                self.undo_stack.push(Command::Replace {
-                    index: idx,
-                    old: existing,
-                    new: updated,
-                });
-                self.redo_stack.clear();
-                self.annotations_rev += 1;
-            }
+        if self.redact_mode == RedactMode::Solid {
+            self.solid_redact_color = color;
         }
+        self.update_selected_layer(|l| {
+            let changed = l.annotation.set_color(color);
+            (changed, false)
+        });
     }
 
     pub fn set_stroke_width(&mut self, width: f32) {
         let w = width.clamp(1.5, 24.0);
         self.stroke_width = w;
-        if let Some(idx) = self.selected_annotation
-            && let Some(existing) = self.annotations.get(idx).cloned()
-        {
-            let mut updated = existing.clone();
-            let changed = match &mut updated {
+        self.update_selected_layer(|l| {
+            let changed = match &mut l.annotation {
                 Annotation::Arrow { width: aw, .. }
                 | Annotation::Rect { width: aw, .. }
                 | Annotation::Freehand { width: aw, .. } => {
@@ -634,29 +816,19 @@ impl SelectionSession {
                     *radius = (w * 2.2 + 8.0).clamp(10.0, 40.0);
                     true
                 }
-                Annotation::Redact { .. }
-                | Annotation::Spotlight { .. }
-                | Annotation::SmartErase { .. } => false,
+                _ => false,
             };
-            if changed && updated != existing {
-                self.annotations[idx] = updated.clone();
-                self.undo_stack.push(Command::Replace {
-                    index: idx,
-                    old: existing,
-                    new: updated,
-                });
-                self.redo_stack.clear();
-                self.annotations_rev += 1;
-            }
-        }
+            (changed, false)
+        });
     }
 
     pub fn adjust_stroke_width(&mut self, delta: f32) {
         if let Some(idx) = self.selected_annotation
-            && let Some(existing) = self.annotations.get(idx).cloned()
+            && let Some(existing) = self.layers.get(idx).cloned()
+            && !existing.locked
         {
             let mut updated = existing.clone();
-            let changed = match &mut updated {
+            let changed = match &mut updated.annotation {
                 Annotation::Arrow { width, .. }
                 | Annotation::Rect { width, .. }
                 | Annotation::Freehand { width, .. } => {
@@ -675,13 +847,10 @@ impl SelectionSession {
                     *radius = (*radius + delta * 2.0).clamp(10.0, 40.0);
                     true
                 }
-                Annotation::Redact { .. }
-                | Annotation::Spotlight { .. }
-                | Annotation::SmartErase { .. } => false,
+                _ => false,
             };
             if changed && updated != existing {
-                self.annotations[idx] = updated.clone();
-                // Coalesce consecutive wheel ticks on the same selected annotation into one undo entry.
+                self.layers[idx] = updated.clone();
                 if let Some(Command::Replace { index, new, .. }) = self.undo_stack.last_mut()
                     && *index == idx
                 {
@@ -701,24 +870,238 @@ impl SelectionSession {
         self.stroke_width = (self.stroke_width + delta).clamp(1.5, 24.0);
     }
 
-    /// Toggle style (`Tab`) on the currently selected annotation (`Rect` fill, `Text` pill,
-    /// `Redact` Pixelate/Blur). Returns `true` if a selected annotation was toggled.
+    // --- Per-tool option setters (apply to both defaults and selected layer) ---
+
+    pub fn set_arrow_double(&mut self, double_headed: bool) {
+        self.arrow_double = double_headed;
+        self.update_selected_layer(|l| {
+            if let Annotation::Arrow {
+                double_headed: dh, ..
+            } = &mut l.annotation
+            {
+                *dh = double_headed;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_arrow_dashed(&mut self, dashed: bool) {
+        self.arrow_dashed = dashed;
+        self.update_selected_layer(|l| {
+            if let Annotation::Arrow { dashed: d, .. } = &mut l.annotation {
+                *d = dashed;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_shape_kind(&mut self, kind: ShapeKind) {
+        self.shape_kind = kind;
+        self.update_selected_layer(|l| {
+            if let Annotation::Rect { shape, .. } = &mut l.annotation {
+                *shape = kind;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_rect_fill(&mut self, fill_style: FillStyle) {
+        self.rect_fill = fill_style;
+        self.update_selected_layer(|l| {
+            if let Annotation::Rect { fill, .. } = &mut l.annotation {
+                *fill = fill_style;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_rect_corner_radius(&mut self, r: f32) {
+        let r = r.clamp(0.0, 32.0);
+        self.rect_corner_radius = r;
+        self.update_selected_layer(|l| {
+            if let Annotation::Rect { corner_radius, .. } = &mut l.annotation {
+                *corner_radius = r;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_rect_dashed(&mut self, dashed: bool) {
+        self.rect_dashed = dashed;
+        self.update_selected_layer(|l| {
+            if let Annotation::Rect { dashed: d, .. } = &mut l.annotation {
+                *d = dashed;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_stroke_opacity(&mut self, op: f32) {
+        let op = op.clamp(0.1, 1.0);
+        if self.active_tool == Tool::Highlighter {
+            self.highlighter_opacity = op;
+        } else {
+            self.stroke_opacity = op;
+        }
+        self.update_selected_layer(|l| match &mut l.annotation {
+            Annotation::Freehand { opacity, .. } | Annotation::Highlighter { opacity, .. } => {
+                *opacity = op;
+                (true, false)
+            }
+            _ => (false, false),
+        });
+    }
+
+    pub fn set_redact_mode(&mut self, mode: RedactMode) {
+        self.redact_mode = mode;
+        let new_kind = self.current_redact_kind();
+        self.update_selected_layer(|l| {
+            if let Annotation::Redact { kind, .. } = &mut l.annotation {
+                let touched_px =
+                    !matches!(kind, RedactKind::Solid { .. }) || !matches!(new_kind, RedactKind::Solid { .. });
+                *kind = new_kind;
+                return (true, touched_px);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn adjust_redact_strength(&mut self, delta: i32) {
+        match self.redact_mode {
+            RedactMode::Pixelate => {
+                self.pixelate_block_px =
+                    (self.pixelate_block_px as i32 + delta).clamp(4, 48) as u32;
+            }
+            RedactMode::Blur => {
+                self.blur_radius = (self.blur_radius as i32 + delta).clamp(2, 36) as u32;
+            }
+            RedactMode::Solid => {}
+        }
+        let next = self.current_redact_kind();
+        self.update_selected_layer(|l| {
+            if let Annotation::Redact { kind, .. } = &mut l.annotation {
+                *kind = next;
+                return (true, true);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_text_bg(&mut self, bg_mode: TextBg) {
+        self.text_bg = bg_mode;
+        self.update_selected_layer(|l| {
+            if let Annotation::Text { bg, .. } = &mut l.annotation {
+                *bg = bg_mode;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_text_mono(&mut self, mono_flag: bool) {
+        self.text_mono = mono_flag;
+        self.update_selected_layer(|l| {
+            if let Annotation::Text { mono, .. } = &mut l.annotation {
+                *mono = mono_flag;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_text_size(&mut self, sz: f32) {
+        let sz = sz.clamp(11.0, 72.0);
+        self.text_size = sz;
+        self.update_selected_layer(|l| {
+            if let Annotation::Text { size, .. } = &mut l.annotation {
+                *size = sz;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_step_radius(&mut self, rad: f32) {
+        let rad = rad.clamp(10.0, 36.0);
+        self.step_radius = rad;
+        self.update_selected_layer(|l| {
+            if let Annotation::Step { radius, .. } = &mut l.annotation {
+                *radius = rad;
+                return (true, false);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_spotlight_dim(&mut self, dim: f32) {
+        let dim = dim.clamp(0.2, 0.88);
+        self.spotlight_dim = dim;
+        self.update_selected_layer(|l| {
+            if let Annotation::Spotlight { dim_opacity, .. } = &mut l.annotation {
+                *dim_opacity = dim;
+                return (true, true);
+            }
+            (false, false)
+        });
+    }
+
+    pub fn set_clean_frame_preset(&mut self, preset: FramePreset) {
+        self.clean_frame_style.preset = preset;
+        self.clean_frame = true;
+    }
+
+    pub fn set_clean_frame_padding(&mut self, pad: u32) {
+        let p = pad.clamp(8, 128);
+        self.clean_frame_padding = p;
+        self.clean_frame_style.padding = p;
+        self.clean_frame = true;
+    }
+
+    pub fn set_clean_frame_radius(&mut self, r: u32) {
+        self.clean_frame_style.corner_radius = r.clamp(0, 32);
+        self.clean_frame = true;
+    }
+
+    pub fn toggle_clean_frame_shadow(&mut self) {
+        self.clean_frame_style.shadow = !self.clean_frame_style.shadow;
+        self.clean_frame = true;
+    }
+
+    pub fn set_resize_percent(&mut self, pct: u16) {
+        self.resize = ImageResize::ScalePercent(pct).clamped();
+    }
+
+    pub fn set_resize_custom(&mut self, width: u32, height: u32) {
+        self.resize = ImageResize::Custom { width, height }.clamped();
+    }
+
+    /// Toggle style (`Tab`) on the currently selected layer (`Rect` fill, `Text` pill,
+    /// `Redact` Pixelate/Blur/Solid). Returns `true` if a selected layer was toggled.
     pub fn toggle_selected_style(&mut self) -> bool {
         let Some(idx) = self.selected_annotation else {
             return false;
         };
-        let Some(existing) = self.annotations.get(idx).cloned() else {
+        let Some(existing) = self.layers.get(idx).cloned() else {
             return false;
         };
+        if existing.locked {
+            return false;
+        }
         let mut updated = existing.clone();
         let mut touched_px = false;
-        let changed = match &mut updated {
-            Annotation::Rect { filled, .. } => {
-                *filled = !*filled;
+        let changed = match &mut updated.annotation {
+            Annotation::Rect { fill, .. } => {
+                *fill = fill.next();
                 true
             }
             Annotation::Text { bg, .. } => {
-                *bg = !*bg;
+                *bg = bg.next();
                 true
             }
             Annotation::Redact { kind, .. } => {
@@ -726,7 +1109,10 @@ impl SelectionSession {
                     RedactKind::Pixelate { .. } => RedactKind::Blur {
                         radius: self.blur_radius,
                     },
-                    RedactKind::Blur { .. } => RedactKind::Pixelate {
+                    RedactKind::Blur { .. } => RedactKind::Solid {
+                        color: self.solid_redact_color,
+                    },
+                    RedactKind::Solid { .. } => RedactKind::Pixelate {
                         block_px: self.pixelate_block_px,
                     },
                 };
@@ -736,7 +1122,7 @@ impl SelectionSession {
             _ => false,
         };
         if changed && updated != existing {
-            self.annotations[idx] = updated.clone();
+            self.layers[idx] = updated.clone();
             self.undo_stack.push(Command::Replace {
                 index: idx,
                 old: existing,
@@ -752,21 +1138,22 @@ impl SelectionSession {
         false
     }
 
-    /// Duplicate the currently selected annotation (`Ctrl+D`) with a slight offset (+16, +16),
+    /// Duplicate the currently selected layer (`Ctrl+D`) with a slight offset (+16, +16),
     /// auto-incrementing `Step` numbers, and select the new copy.
     pub fn duplicate_selected_annotation(&mut self) -> bool {
         let Some(idx) = self.selected_annotation else {
             return false;
         };
-        let Some(mut copy) = self.annotations.get(idx).cloned() else {
+        let Some(layer) = self.layers.get(idx).cloned() else {
             return false;
         };
+        let mut copy = layer.annotation;
         translate_annotation(&mut copy, 16.0, 16.0);
         if let Annotation::Step { number, .. } = &mut copy {
             *number = self.next_step_number();
         }
-        self.push_annotation(copy);
-        self.selected_annotation = Some(self.annotations.len().saturating_sub(1));
+        let new_idx = self.push_layer_with_opacity(copy, layer.opacity);
+        self.selected_annotation = Some(new_idx);
         true
     }
 
@@ -777,16 +1164,18 @@ impl SelectionSession {
             return None;
         }
         let idx = self
-            .annotations
+            .layers
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, ann)| {
-                matches!(ann, Annotation::Text { .. })
-                    && hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE)
+            .find(|(_, l)| {
+                l.visible
+                    && !l.locked
+                    && matches!(l.annotation, Annotation::Text { .. })
+                    && hit_test_annotation(&l.annotation, pt, ANNOTATION_HIT_TOLERANCE)
             })
             .map(|(i, _)| i)?;
-        let Annotation::Text { pos, text, .. } = self.annotations.get(idx)? else {
+        let Annotation::Text { pos, text, .. } = &self.layers.get(idx)?.annotation else {
             return None;
         };
         let existing = text.clone();
@@ -798,15 +1187,18 @@ impl SelectionSession {
     }
 
     pub fn toggle_redact_mode(&mut self) {
-        self.redact_mode = self.redact_mode.toggled();
+        let next = self.redact_mode.toggled();
+        self.set_redact_mode(next);
     }
 
     pub fn toggle_rect_filled(&mut self) {
-        self.rect_filled = !self.rect_filled;
+        let next = self.rect_fill.next();
+        self.set_rect_fill(next);
     }
 
     pub fn toggle_text_bg(&mut self) {
-        self.text_bg = !self.text_bg;
+        let next = self.text_bg.next();
+        self.set_text_bg(next);
     }
 
     pub fn toggle_clean_frame(&mut self) {
@@ -818,28 +1210,291 @@ impl SelectionSession {
         self.cached_snap = None;
     }
 
-    pub fn push_annotation(&mut self, ann: Annotation) {
+    fn push_layer_with_opacity(&mut self, ann: Annotation, opacity: f32) -> usize {
         let affects_px = ann.affects_pixels();
-        self.annotations.push(ann.clone());
-        self.undo_stack.push(Command::Push(ann));
+        let id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let mut layer = Layer::new(id, ann);
+        layer.opacity = opacity.clamp(0.05, 1.0);
+        self.layers.push(layer.clone());
+        self.undo_stack.push(Command::Push(layer));
         self.redo_stack.clear();
         self.last_crop_from_snap = false;
         self.annotations_rev += 1;
         if affects_px {
             self.redact_revision += 1;
         }
+        self.layers.len() - 1
+    }
+
+    pub fn push_annotation(&mut self, ann: Annotation) {
+        self.push_layer_with_opacity(ann, 1.0);
+    }
+
+    /// Paste or drop an image onto the canvas as a movable, resizable layer.
+    pub fn paste_image_layer(&mut self, frame: Arc<CaptureFrame>, at: Option<Pt>) -> bool {
+        if frame.width == 0 || frame.height == 0 {
+            return false;
+        }
+        if self.crop.is_none() {
+            self.select_fullscreen();
+        }
+        let Some(crop) = self.crop else {
+            return false;
+        };
+        let (sx, sy) = self.monitor.scale_xy();
+        let mut lw = frame.width as f32 / sx;
+        let mut lh = frame.height as f32 / sy;
+        let max_w = (crop.w * 0.65).max(48.0);
+        let max_h = (crop.h * 0.65).max(48.0);
+        if lw > max_w || lh > max_h {
+            let k = (max_w / lw).min(max_h / lh);
+            lw *= k;
+            lh *= k;
+        }
+        lw = lw.max(24.0);
+        lh = lh.max(24.0);
+        let center = at.unwrap_or_else(|| Pt::new(crop.x + crop.w * 0.5, crop.y + crop.h * 0.5));
+        let x = (center.x - lw * 0.5).clamp(crop.x, (crop.right() - lw).max(crop.x));
+        let y = (center.y - lh * 0.5).clamp(crop.y, (crop.bottom() - lh).max(crop.y));
+        let idx = self.push_layer_with_opacity(
+            Annotation::Image {
+                rect: RectF::new(x, y, lw, lh),
+                frame,
+                opacity: 1.0,
+            },
+            1.0,
+        );
+        self.active_tool = Tool::Select;
+        self.selected_annotation = Some(idx);
+        self.phase = SelectionPhase::Selected;
+        true
+    }
+
+    // --- Layer management (Z-order, visibility, lock, opacity) ---
+
+    pub fn reorder_layer(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.layers.len() || to >= self.layers.len() || from == to {
+            return false;
+        }
+        let item = self.layers.remove(from);
+        let affects_px = item.annotation.affects_pixels();
+        self.layers.insert(to, item);
+        self.undo_stack.push(Command::Reorder { from, to });
+        self.redo_stack.clear();
+        if let Some(sel) = self.selected_annotation {
+            if sel == from {
+                self.selected_annotation = Some(to);
+            } else if from < to && sel > from && sel <= to {
+                self.selected_annotation = Some(sel - 1);
+            } else if to < from && sel >= to && sel < from {
+                self.selected_annotation = Some(sel + 1);
+            }
+        }
+        self.annotations_rev += 1;
+        if affects_px {
+            self.redact_revision += 1;
+        }
+        true
+    }
+
+    pub fn bring_selected_forward(&mut self) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        if idx + 1 >= self.layers.len() {
+            return false;
+        }
+        self.reorder_layer(idx, idx + 1)
+    }
+
+    pub fn send_selected_backward(&mut self) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        if idx == 0 {
+            return false;
+        }
+        self.reorder_layer(idx, idx - 1)
+    }
+
+    pub fn bring_selected_to_front(&mut self) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        let last = self.layers.len().saturating_sub(1);
+        self.reorder_layer(idx, last)
+    }
+
+    pub fn send_selected_to_back(&mut self) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        self.reorder_layer(idx, 0)
+    }
+
+    pub fn toggle_layer_visible(&mut self, index: usize) -> bool {
+        let Some(existing) = self.layers.get(index).cloned() else {
+            return false;
+        };
+        let mut updated = existing.clone();
+        updated.visible = !updated.visible;
+        let affects_px = updated.annotation.affects_pixels();
+        self.layers[index] = updated.clone();
+        self.undo_stack.push(Command::Replace {
+            index,
+            old: existing,
+            new: updated,
+        });
+        self.redo_stack.clear();
+        if self.selected_annotation == Some(index) && !self.layers[index].visible {
+            self.selected_annotation = None;
+        }
+        self.annotations_rev += 1;
+        if affects_px {
+            self.redact_revision += 1;
+        }
+        true
+    }
+
+    pub fn toggle_layer_locked(&mut self, index: usize) -> bool {
+        let Some(existing) = self.layers.get(index).cloned() else {
+            return false;
+        };
+        let mut updated = existing.clone();
+        updated.locked = !updated.locked;
+        self.layers[index] = updated.clone();
+        self.undo_stack.push(Command::Replace {
+            index,
+            old: existing,
+            new: updated,
+        });
+        self.redo_stack.clear();
+        true
+    }
+
+    pub fn set_layer_opacity(&mut self, index: usize, opacity: f32) -> bool {
+        let Some(existing) = self.layers.get(index).cloned() else {
+            return false;
+        };
+        let clamped = opacity.clamp(0.1, 1.0);
+        if (existing.opacity - clamped).abs() < 1e-3 {
+            return false;
+        }
+        let mut updated = existing.clone();
+        updated.opacity = clamped;
+        let affects_px = updated.annotation.affects_pixels();
+        self.layers[index] = updated.clone();
+        self.undo_stack.push(Command::Replace {
+            index,
+            old: existing,
+            new: updated,
+        });
+        self.redo_stack.clear();
+        self.annotations_rev += 1;
+        if affects_px {
+            self.redact_revision += 1;
+        }
+        true
+    }
+
+    /// Apply a discrete D4 transform (`RotateCw`, `RotateCcw`, `FlipH`, `FlipV`) to the
+    /// cropped image and keep every layer aligned 1:1.
+    pub fn apply_transform(&mut self, op: TransformOp) -> bool {
+        if self.crop.is_none() {
+            self.select_fullscreen();
+        }
+        let Some(old_crop) = self.crop else {
+            return false;
+        };
+        if old_crop.is_empty() {
+            return false;
+        }
+        let old_source_crop = self.source_crop_phys;
+        let base_phys = old_source_crop.unwrap_or_else(|| self.monitor.logical_to_physical(old_crop));
+        if base_phys.is_empty() {
+            return false;
+        }
+        let new_transform = self.transform.compose(op);
+        let new_source_crop = if new_transform.is_identity() && old_source_crop.is_some() {
+            None
+        } else {
+            Some(base_phys)
+        };
+
+        let (vw, vh) = self.view_size();
+        let new_crop = if new_source_crop.is_none() {
+            self.monitor.physical_to_logical(base_phys).clamped(vw, vh)
+        } else {
+            let (phys_w, phys_h) = new_transform.transformed_dims(base_phys.width, base_phys.height);
+            let (sx, sy) = self.monitor.scale_xy();
+            let mut nw = (phys_w as f32 / sx).max(16.0);
+            let mut nh = (phys_h as f32 / sy).max(16.0);
+            let max_w = (vw - 24.0).max(64.0);
+            let max_h = (vh - 124.0).max(64.0);
+            if nw > max_w || nh > max_h {
+                let k = (max_w / nw).min(max_h / nh);
+                nw *= k;
+                nh *= k;
+            }
+            let cx = old_crop.x + old_crop.w * 0.5;
+            let cy = old_crop.y + old_crop.h * 0.5;
+            let nx = (cx - nw * 0.5).clamp(0.0, (vw - nw).max(0.0));
+            let ny = (cy - nh * 0.5).clamp(0.0, (vh - nh).max(0.0));
+            RectF::new(nx, ny, nw, nh)
+        };
+
+        for layer in &mut self.layers {
+            transform_annotation_in_rect(&mut layer.annotation, op, old_crop, new_crop);
+        }
+        self.transform = new_transform;
+        self.source_crop_phys = new_source_crop;
+        self.crop = Some(new_crop);
+        self.extra_crops.clear();
+        self.last_crop_from_snap = false;
+        self.undo_stack.push(Command::Transform {
+            op,
+            old_crop,
+            new_crop,
+            old_source_crop,
+            new_source_crop,
+        });
+        self.redo_stack.clear();
+        self.transform_rev += 1;
+        self.annotations_rev += 1;
+        self.redact_revision += 1;
+        true
+    }
+
+    pub fn reset_transforms(&mut self) -> bool {
+        let mut changed = false;
+        if self.resize != ImageResize::Original {
+            self.resize = ImageResize::Original;
+            changed = true;
+        }
+        if !self.transform.is_identity() {
+            let k = self.transform.quarter_turns % 4;
+            for _ in 0..k {
+                self.apply_transform(TransformOp::RotateCcw);
+            }
+            if self.transform.flip_h {
+                self.apply_transform(TransformOp::FlipH);
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub fn delete_selected_annotation(&mut self) -> bool {
         if let Some(idx) = self.selected_annotation.take() {
-            if idx >= self.annotations.len() {
+            if idx >= self.layers.len() || self.layers[idx].locked {
                 return false;
             }
-            let removed = self.annotations.remove(idx);
-            let affects_px = removed.affects_pixels();
+            let removed = self.layers.remove(idx);
+            let affects_px = removed.annotation.affects_pixels();
             self.undo_stack.push(Command::Remove {
                 index: idx,
-                annotation: removed,
+                layer: removed,
             });
             self.redo_stack.clear();
             self.annotations_rev += 1;
@@ -848,7 +1503,6 @@ impl SelectionSession {
             }
             return true;
         }
-        // When no annotation is selected and multiple regions exist, Delete removes the active region.
         if !self.extra_crops.is_empty() && self.crop.is_some() {
             self.crop = self.extra_crops.pop();
             self.last_crop_from_snap = false;
@@ -865,29 +1519,59 @@ impl SelectionSession {
             return false;
         };
         let touched_px = match &cmd {
-            Command::Push(ann) => {
-                self.annotations.pop();
-                ann.affects_pixels()
+            Command::Push(layer) => {
+                self.layers.pop();
+                layer.annotation.affects_pixels()
             }
-            Command::Remove { index, annotation } => {
-                let idx = (*index).min(self.annotations.len());
-                self.annotations.insert(idx, annotation.clone());
-                annotation.affects_pixels()
+            Command::Remove { index, layer } => {
+                let idx = (*index).min(self.layers.len());
+                self.layers.insert(idx, layer.clone());
+                layer.annotation.affects_pixels()
             }
             Command::RemoveBatch(items) => {
                 let mut px = false;
-                for (index, annotation) in items {
-                    let idx = (*index).min(self.annotations.len());
-                    self.annotations.insert(idx, annotation.clone());
-                    px |= annotation.affects_pixels();
+                for (index, layer) in items {
+                    let idx = (*index).min(self.layers.len());
+                    self.layers.insert(idx, layer.clone());
+                    px |= layer.annotation.affects_pixels();
                 }
                 px
             }
             Command::Replace { index, old, new } => {
-                if let Some(slot) = self.annotations.get_mut(*index) {
+                if let Some(slot) = self.layers.get_mut(*index) {
                     *slot = old.clone();
                 }
-                old.affects_pixels() || new.affects_pixels()
+                old.annotation.affects_pixels() || new.annotation.affects_pixels()
+            }
+            Command::Reorder { from, to } => {
+                let mut px = false;
+                if *to < self.layers.len() && *from < self.layers.len() {
+                    let item = self.layers.remove(*to);
+                    px = item.annotation.affects_pixels();
+                    self.layers.insert(*from, item);
+                }
+                px
+            }
+            Command::Transform {
+                op,
+                old_crop,
+                new_crop,
+                old_source_crop,
+                ..
+            } => {
+                for layer in &mut self.layers {
+                    transform_annotation_in_rect(
+                        &mut layer.annotation,
+                        op.inverse(),
+                        *new_crop,
+                        *old_crop,
+                    );
+                }
+                self.transform = self.transform.compose(op.inverse());
+                self.crop = Some(*old_crop);
+                self.source_crop_phys = *old_source_crop;
+                self.transform_rev += 1;
+                true
             }
         };
         self.selected_annotation = None;
@@ -904,31 +1588,56 @@ impl SelectionSession {
             return false;
         };
         let touched_px = match &cmd {
-            Command::Push(annotation) => {
-                self.annotations.push(annotation.clone());
-                annotation.affects_pixels()
+            Command::Push(layer) => {
+                self.layers.push(layer.clone());
+                layer.annotation.affects_pixels()
             }
-            Command::Remove { index, annotation } => {
-                if *index < self.annotations.len() {
-                    self.annotations.remove(*index);
+            Command::Remove { index, layer } => {
+                if *index < self.layers.len() {
+                    self.layers.remove(*index);
                 }
-                annotation.affects_pixels()
+                layer.annotation.affects_pixels()
             }
             Command::RemoveBatch(items) => {
                 let mut px = false;
-                for (index, annotation) in items.iter().rev() {
-                    if *index < self.annotations.len() {
-                        self.annotations.remove(*index);
+                for (index, layer) in items.iter().rev() {
+                    if *index < self.layers.len() {
+                        self.layers.remove(*index);
                     }
-                    px |= annotation.affects_pixels();
+                    px |= layer.annotation.affects_pixels();
                 }
                 px
             }
             Command::Replace { index, old, new } => {
-                if let Some(slot) = self.annotations.get_mut(*index) {
+                if let Some(slot) = self.layers.get_mut(*index) {
                     *slot = new.clone();
                 }
-                old.affects_pixels() || new.affects_pixels()
+                old.annotation.affects_pixels() || new.annotation.affects_pixels()
+            }
+            Command::Reorder { from, to } => {
+                let mut px = false;
+                if *from < self.layers.len() && *to < self.layers.len() {
+                    let item = self.layers.remove(*from);
+                    px = item.annotation.affects_pixels();
+                    self.layers.insert(*to, item);
+                }
+                px
+            }
+            Command::Transform {
+                op,
+                old_crop,
+                new_crop,
+                new_source_crop,
+                ..
+            } => {
+                for layer in &mut self.layers {
+                    transform_annotation_in_rect(&mut layer.annotation, *op, *old_crop, *new_crop);
+                }
+                self.transform = self.transform.compose(*op);
+                self.crop = Some(*new_crop);
+                self.source_crop_phys = *new_source_crop;
+                self.transform_rev += 1;
+                true
             }
         };
         self.selected_annotation = None;
@@ -949,14 +1658,14 @@ impl SelectionSession {
         };
         let trimmed = content.trim();
         if let Some(idx) = self.editing_text_index.take() {
-            let Some(existing) = self.annotations.get(idx).cloned() else {
+            let Some(existing) = self.layers.get(idx).cloned() else {
                 return false;
             };
             if trimmed.is_empty() {
-                let removed = self.annotations.remove(idx);
+                let removed = self.layers.remove(idx);
                 self.undo_stack.push(Command::Remove {
                     index: idx,
-                    annotation: removed,
+                    layer: removed,
                 });
                 self.redo_stack.clear();
                 self.selected_annotation = None;
@@ -964,11 +1673,11 @@ impl SelectionSession {
                 return true;
             }
             let mut updated = existing.clone();
-            if let Annotation::Text { text, .. } = &mut updated {
+            if let Annotation::Text { text, .. } = &mut updated.annotation {
                 *text = trimmed.to_string();
             }
             if updated != existing {
-                self.annotations[idx] = updated.clone();
+                self.layers[idx] = updated.clone();
                 self.undo_stack.push(Command::Replace {
                     index: idx,
                     old: existing,
@@ -982,13 +1691,14 @@ impl SelectionSession {
         if trimmed.is_empty() {
             return false;
         }
-        let size = (self.stroke_width * 3.8 + 6.0).clamp(14.0, 40.0);
+        let size = self.text_size.clamp(11.0, 72.0);
         self.push_annotation(Annotation::Text {
             pos,
             text: trimmed.to_string(),
             color: self.active_color,
             size,
             bg: self.text_bg,
+            mono: self.text_mono,
         });
         true
     }
@@ -1019,6 +1729,9 @@ impl SelectionSession {
             RedactMode::Blur => RedactKind::Blur {
                 radius: self.blur_radius,
             },
+            RedactMode::Solid => RedactKind::Solid {
+                color: self.solid_redact_color,
+            },
         }
     }
 
@@ -1027,15 +1740,34 @@ impl SelectionSession {
         let pt = self.cursor.unwrap_or(pt);
 
         if let Some(crop) = self.crop {
-            // Canvas element eraser: click or swipe across annotations to delete them atomically.
+            // Eyedropper samples color under cursor, sets active color, and returns to previous tool.
+            if self.active_tool == Tool::Eyedropper {
+                if let Some((_, _, rgba)) = self.cursor_pixel() {
+                    let hex = rgba.to_hex();
+                    self.set_color(rgba);
+                    self.picked_color_feedback = Some((hex, rgba));
+                    let back = if self.prev_draw_tool == Tool::Eyedropper {
+                        Tool::Select
+                    } else {
+                        self.prev_draw_tool
+                    };
+                    self.active_tool = back;
+                }
+                return;
+            }
+            // Canvas element eraser: click or swipe across unlocked visible layers to delete atomically.
             if self.active_tool == Tool::Eraser {
                 let mut pending = Vec::new();
                 if let Some(idx) = self
-                    .annotations
+                    .layers
                     .iter()
                     .enumerate()
                     .rev()
-                    .find(|(_, ann)| hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE))
+                    .find(|(_, l)| {
+                        l.visible
+                            && !l.locked
+                            && hit_test_annotation(&l.annotation, pt, ANNOTATION_HIT_TOLERANCE)
+                    })
                     .map(|(i, _)| i)
                 {
                     pending.push(idx);
@@ -1055,7 +1787,8 @@ impl SelectionSession {
                 match self.active_tool {
                     Tool::Step => {
                         let num = self.next_step_number();
-                        let radius = (self.stroke_width * 2.2 + 8.0).clamp(12.0, 24.0);
+                        self.step_next_override = Some(num + 1);
+                        let radius = self.step_radius.clamp(10.0, 36.0);
                         self.push_annotation(Annotation::Step {
                             pos: pt,
                             number: num,
@@ -1075,6 +1808,8 @@ impl SelectionSession {
                             to: pt,
                             color: self.active_color,
                             width: self.stroke_width,
+                            double_headed: self.arrow_double,
+                            dashed: self.arrow_dashed,
                         });
                         return;
                     }
@@ -1084,7 +1819,10 @@ impl SelectionSession {
                             rect: RectF::new(pt.x, pt.y, 0.0, 0.0),
                             color: self.active_color,
                             width: self.stroke_width,
-                            filled: self.rect_filled,
+                            fill: self.rect_fill,
+                            corner_radius: self.rect_corner_radius,
+                            dashed: self.rect_dashed,
+                            shape: self.shape_kind,
                         });
                         return;
                     }
@@ -1094,6 +1832,7 @@ impl SelectionSession {
                             points: vec![pt],
                             color: self.active_color,
                             width: self.stroke_width,
+                            opacity: self.stroke_opacity,
                         });
                         return;
                     }
@@ -1103,6 +1842,7 @@ impl SelectionSession {
                             points: vec![pt],
                             color: self.active_color,
                             width: (self.stroke_width * 4.2).clamp(12.0, 40.0),
+                            opacity: self.highlighter_opacity,
                         });
                         return;
                     }
@@ -1118,6 +1858,7 @@ impl SelectionSession {
                         self.phase = SelectionPhase::Drawing { anchor: pt };
                         self.draft = Some(Annotation::Spotlight {
                             rect: RectF::new(pt.x, pt.y, 0.0, 0.0),
+                            dim_opacity: self.spotlight_dim,
                         });
                         return;
                     }
@@ -1128,17 +1869,20 @@ impl SelectionSession {
                         });
                         return;
                     }
-                    Tool::Select | Tool::Eraser => unreachable!(),
+                    Tool::Select | Tool::Eraser | Tool::Eyedropper => unreachable!(),
                 }
             }
 
             // Tool::Select priority:
-            // 1. Selected annotation's interactive resize / endpoint handles.
+            // 1. Selected layer's interactive resize / endpoint handles.
             if let Some(idx) = self.selected_annotation
-                && let Some(ann) = self.annotations.get(idx)
-                && let Some(handle) = hit_test_annotation_handle(ann, pt, HANDLE_HIT_RADIUS)
+                && let Some(layer) = self.layers.get(idx)
+                && layer.visible
+                && !layer.locked
+                && let Some(handle) =
+                    hit_test_annotation_handle(&layer.annotation, pt, HANDLE_HIT_RADIUS)
             {
-                let original = ann.clone();
+                let original = layer.clone();
                 self.phase = SelectionPhase::ResizingAnnotation {
                     index: idx,
                     handle,
@@ -1148,9 +1892,10 @@ impl SelectionSession {
                 return;
             }
 
-            // 2. Crop perimeter resize handles (takes precedence over annotations touching the crop border).
+            // 2. Crop perimeter resize handles (when not transformed).
             let crop_handle = hit_test_crop(crop, pt, HANDLE_HIT_RADIUS);
-            if let Some(handle) = crop_handle
+            if self.source_crop_phys.is_none()
+                && let Some(handle) = crop_handle
                 && handle != Handle::Move
             {
                 self.selected_annotation = None;
@@ -1162,16 +1907,20 @@ impl SelectionSession {
                 return;
             }
 
-            // 3. Existing annotation body (top-most first) -> select & move.
+            // 3. Existing visible unlocked layer body (top-most first) -> select & move.
             if let Some(idx) = self
-                .annotations
+                .layers
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, ann)| hit_test_annotation(ann, pt, ANNOTATION_HIT_TOLERANCE))
+                .find(|(_, l)| {
+                    l.visible
+                        && !l.locked
+                        && hit_test_annotation(&l.annotation, pt, ANNOTATION_HIT_TOLERANCE)
+                })
                 .map(|(i, _)| i)
             {
-                let original = self.annotations[idx].clone();
+                let original = self.layers[idx].clone();
                 self.selected_annotation = Some(idx);
                 self.phase = SelectionPhase::MovingAnnotation {
                     index: idx,
@@ -1183,9 +1932,9 @@ impl SelectionSession {
             self.selected_annotation = None;
 
             // 4. Crop interior -> move crop region.
-            if let Some(handle) = crop_handle {
+            if crop_handle.is_some() {
                 self.phase = SelectionPhase::Adjusting {
-                    handle,
+                    handle: Handle::Move,
                     origin: crop,
                     start: pt,
                 };
@@ -1193,7 +1942,9 @@ impl SelectionSession {
             }
 
             // Clicking an extra region swaps it into the active `crop` slot.
-            if let Some(extra_idx) = self.extra_crops.iter().rposition(|r| r.contains(pt)) {
+            if self.source_crop_phys.is_none()
+                && let Some(extra_idx) = self.extra_crops.iter().rposition(|r| r.contains(pt))
+            {
                 let clicked = self.extra_crops.remove(extra_idx);
                 if !crop.is_empty() {
                     self.extra_crops.push(crop);
@@ -1207,6 +1958,10 @@ impl SelectionSession {
                 return;
             }
 
+            if self.source_crop_phys.is_some() {
+                return;
+            }
+
             // Multi-region additive drag: Shift+drag outside OR `multi_region_mode` keeps the previous crop!
             if (self.shift_held || self.multi_region_mode) && !crop.is_empty() {
                 self.extra_crops.push(crop);
@@ -1215,10 +1970,6 @@ impl SelectionSession {
             }
         }
 
-        // Snapshot the exact hovered target while in `Idle` so a single click without dragging
-        // always selects what the user saw highlighted (including `Display <name>` or a
-        // maximized/fullscreen window). When clicking outside an existing crop, only snap to a
-        // non-fullscreen window under the cursor (empty desktop clicks clear/restore cleanly).
         let snap_candidate = if !self.window_snap_enabled {
             None
         } else if self.phase == SelectionPhase::Idle {
@@ -1232,7 +1983,6 @@ impl SelectionSession {
                 .filter(|r| !r.is_empty() && ((r.w - vw).abs() >= 4.0 || (r.h - vh).abs() >= 4.0))
         };
 
-        // Start a brand-new region drag (or window/box/display snap on click-release if no drag).
         self.selected_annotation = None;
         self.detected_qr = None;
         self.phase = SelectionPhase::DraggingNew {
@@ -1263,7 +2013,18 @@ impl SelectionSession {
             } => {
                 let dx = pt.x - start.x;
                 let dy = pt.y - start.y;
-                self.crop = Some(apply_handle_drag(*origin, *handle, dx, dy, vw, vh));
+                let next_crop = apply_handle_drag(*origin, *handle, dx, dy, vw, vh);
+                if *handle == Handle::Move && self.source_crop_phys.is_some()
+                    && let Some(prev_crop) = self.crop
+                {
+                    let inc_dx = next_crop.x - prev_crop.x;
+                    let inc_dy = next_crop.y - prev_crop.y;
+                    for layer in &mut self.layers {
+                        translate_annotation(&mut layer.annotation, inc_dx, inc_dy);
+                    }
+                    self.annotations_rev += 1;
+                }
+                self.crop = Some(next_crop);
             }
             SelectionPhase::Drawing { anchor } => {
                 let anchor = *anchor;
@@ -1296,7 +2057,7 @@ impl SelectionSession {
                             };
                         }
                         Annotation::Redact { rect, .. }
-                        | Annotation::Spotlight { rect }
+                        | Annotation::Spotlight { rect, .. }
                         | Annotation::SmartErase { rect } => {
                             *rect = RectF::from_points(anchor, clamped);
                         }
@@ -1311,7 +2072,7 @@ impl SelectionSession {
                                 points.push(clamped);
                             }
                         }
-                        Annotation::Text { .. } | Annotation::Step { .. } => {}
+                        Annotation::Text { .. } | Annotation::Step { .. } | Annotation::Image { .. } => {}
                     }
                 }
             }
@@ -1323,9 +2084,9 @@ impl SelectionSession {
                 let idx = *index;
                 let dx = pt.x - start.x;
                 let dy = pt.y - start.y;
-                if let Some(slot) = self.annotations.get_mut(idx) {
+                if let Some(slot) = self.layers.get_mut(idx) {
                     let mut moved = original.clone();
-                    translate_annotation(&mut moved, dx, dy);
+                    translate_annotation(&mut moved.annotation, dx, dy);
                     *slot = moved;
                     self.annotations_rev += 1;
                 }
@@ -1340,8 +2101,9 @@ impl SelectionSession {
                 let h = *handle;
                 let orig = original.clone();
                 let st = *start;
-                if let Some(slot) = self.annotations.get_mut(idx) {
-                    *slot = resize_annotation(&orig, h, st, pt, self.shift_held, vw, vh);
+                if let Some(slot) = self.layers.get_mut(idx) {
+                    slot.annotation =
+                        resize_annotation(&orig.annotation, h, st, pt, self.shift_held, vw, vh);
                     self.annotations_rev += 1;
                 }
             }
@@ -1357,11 +2119,15 @@ impl SelectionSession {
                     let u = s as f32 / steps as f32;
                     let sample = Pt::new(prev.x + (pt.x - prev.x) * u, prev.y + (pt.y - prev.y) * u);
                     if let Some(idx) = self
-                        .annotations
+                        .layers
                         .iter()
                         .enumerate()
                         .rev()
-                        .find(|(_, ann)| hit_test_annotation(ann, sample, ANNOTATION_HIT_TOLERANCE))
+                        .find(|(_, l)| {
+                            l.visible
+                                && !l.locked
+                                && hit_test_annotation(&l.annotation, sample, ANNOTATION_HIT_TOLERANCE)
+                        })
                         .map(|(i, _)| i)
                     {
                         hits.push(idx);
@@ -1393,6 +2159,16 @@ impl SelectionSession {
         if cancelled {
             match self.phase.clone() {
                 SelectionPhase::Adjusting { origin, .. } => {
+                    if self.source_crop_phys.is_some()
+                        && let Some(cur) = self.crop
+                    {
+                        let dx = origin.x - cur.x;
+                        let dy = origin.y - cur.y;
+                        for layer in &mut self.layers {
+                            translate_annotation(&mut layer.annotation, dx, dy);
+                        }
+                        self.annotations_rev += 1;
+                    }
                     self.crop = Some(origin);
                     self.phase = SelectionPhase::Selected;
                 }
@@ -1406,8 +2182,8 @@ impl SelectionSession {
                 | SelectionPhase::ResizingAnnotation {
                     index, original, ..
                 } => {
-                    if let Some(slot) = self.annotations.get_mut(index) {
-                        let affects_px = original.affects_pixels();
+                    if let Some(slot) = self.layers.get_mut(index) {
+                        let affects_px = original.annotation.affects_pixels();
                         *slot = original;
                         self.annotations_rev += 1;
                         if affects_px {
@@ -1435,8 +2211,6 @@ impl SelectionSession {
             SelectionPhase::DraggingNew { snap_candidate, .. } => {
                 if let Some(crop) = self.crop {
                     if crop.w < MIN_CROP_PT || crop.h < MIN_CROP_PT {
-                        // Single click without drag: select the exact target that was highlighted
-                        // at press time (window, visual panel, or full display).
                         if let Some(rect) = snap_candidate {
                             self.crop = Some(rect);
                             self.phase = SelectionPhase::Selected;
@@ -1476,8 +2250,9 @@ impl SelectionSession {
                         Annotation::Arrow { from, to, .. } => from.dist(*to) >= 4.0,
                         Annotation::Rect { rect, .. }
                         | Annotation::Redact { rect, .. }
-                        | Annotation::Spotlight { rect }
-                        | Annotation::SmartErase { rect } => rect.w >= 4.0 && rect.h >= 4.0,
+                        | Annotation::Spotlight { rect, .. }
+                        | Annotation::SmartErase { rect }
+                        | Annotation::Image { rect, .. } => rect.w >= 4.0 && rect.h >= 4.0,
                         Annotation::Freehand { points, .. }
                         | Annotation::Highlighter { points, .. } => !points.is_empty(),
                         Annotation::Text { text, .. } => !text.is_empty(),
@@ -1501,10 +2276,11 @@ impl SelectionSession {
             } => {
                 self.phase = SelectionPhase::Selected;
                 if pt.dist(start) >= 1.0
-                    && let Some(current) = self.annotations.get(index).cloned()
+                    && let Some(current) = self.layers.get(index).cloned()
                     && current != original
                 {
-                    let affects_px = current.affects_pixels() || original.affects_pixels();
+                    let affects_px =
+                        current.annotation.affects_pixels() || original.annotation.affects_pixels();
                     self.undo_stack.push(Command::Replace {
                         index,
                         old: original,
@@ -1522,20 +2298,20 @@ impl SelectionSession {
                 pending.sort_unstable();
                 pending.dedup();
                 if !pending.is_empty() {
-                    let mut removed: Vec<(usize, Annotation)> = Vec::with_capacity(pending.len());
+                    let mut removed: Vec<(usize, Layer)> = Vec::with_capacity(pending.len());
                     let mut touched_px = false;
                     for &idx in pending.iter().rev() {
-                        if idx < self.annotations.len() {
-                            let ann = self.annotations.remove(idx);
-                            touched_px |= ann.affects_pixels();
-                            removed.push((idx, ann));
+                        if idx < self.layers.len() {
+                            let layer = self.layers.remove(idx);
+                            touched_px |= layer.annotation.affects_pixels();
+                            removed.push((idx, layer));
                         }
                     }
                     removed.reverse();
                     if !removed.is_empty() {
                         if removed.len() == 1 {
-                            let (index, annotation) = removed.pop().unwrap();
-                            self.undo_stack.push(Command::Remove { index, annotation });
+                            let (index, layer) = removed.pop().unwrap();
+                            self.undo_stack.push(Command::Remove { index, layer });
                         } else {
                             self.undo_stack.push(Command::RemoveBatch(removed));
                         }
@@ -1556,21 +2332,24 @@ impl SelectionSession {
     pub fn select_fullscreen(&mut self) {
         let (vw, vh) = self.view_size();
         self.extra_crops.clear();
+        self.source_crop_phys = None;
+        self.transform = ImageTransform::IDENTITY;
         self.crop = Some(RectF::new(0.0, 0.0, vw, vh));
         self.last_crop_from_snap = false;
         self.phase = SelectionPhase::Selected;
     }
 
-    /// Nudge selected annotation (if one is selected) or crop region by `(dx, dy)` logical points
+    /// Nudge selected layer (if one is selected) or crop region by `(dx, dy)` logical points
     /// (arrows = 1, Shift+arrows = 10).
     pub fn nudge(&mut self, dx: f32, dy: f32) -> bool {
         if let Some(idx) = self.selected_annotation
-            && let Some(existing) = self.annotations.get(idx).cloned()
+            && let Some(existing) = self.layers.get(idx).cloned()
+            && !existing.locked
         {
             let mut updated = existing.clone();
-            translate_annotation(&mut updated, dx, dy);
-            let affects_px = updated.affects_pixels();
-            self.annotations[idx] = updated.clone();
+            translate_annotation(&mut updated.annotation, dx, dy);
+            let affects_px = updated.annotation.affects_pixels();
+            self.layers[idx] = updated.clone();
             if let Some(Command::Replace { index, new, .. }) = self.undo_stack.last_mut()
                 && *index == idx
             {
@@ -1593,9 +2372,52 @@ impl SelectionSession {
             return false;
         };
         let (vw, vh) = self.view_size();
-        self.crop = Some(crop.translated_clamped(dx, dy, vw, vh));
+        let next = crop.translated_clamped(dx, dy, vw, vh);
+        if self.source_crop_phys.is_some() {
+            let inc_dx = next.x - crop.x;
+            let inc_dy = next.y - crop.y;
+            for layer in &mut self.layers {
+                translate_annotation(&mut layer.annotation, inc_dx, inc_dy);
+            }
+            self.annotations_rev += 1;
+        }
+        self.crop = Some(next);
         self.last_crop_from_snap = false;
         true
+    }
+
+    fn export_layers_physical(&self, doc_crop: PhysicalRect) -> Vec<Layer> {
+        if let (Some(log_crop), Some(src_phys)) = (self.crop, self.source_crop_phys) {
+            let (tw, th) = self.transform.transformed_dims(src_phys.width, src_phys.height);
+            self.layers
+                .iter()
+                .map(|l| Layer {
+                    id: l.id,
+                    visible: l.visible,
+                    locked: l.locked,
+                    opacity: l.opacity,
+                    annotation: map_annotation_rect_to_physical(
+                        &l.annotation,
+                        log_crop,
+                        doc_crop.x,
+                        doc_crop.y,
+                        tw,
+                        th,
+                    ),
+                })
+                .collect()
+        } else {
+            self.layers
+                .iter()
+                .map(|l| Layer {
+                    id: l.id,
+                    visible: l.visible,
+                    locked: l.locked,
+                    opacity: l.opacity,
+                    annotation: scale_annotation_to_physical(&l.annotation, &self.monitor),
+                })
+                .collect()
+        }
     }
 
     /// Build a complete physical-coordinate `Document` ready for 1:1 CPU export.
@@ -1604,22 +2426,26 @@ impl SelectionSession {
             PhysicalRect::new(0, 0, self.frame.width, self.frame.height)
         });
         let mut doc = Document::new(self.frame.clone(), phys_crop);
-        doc.extra_crops = self
-            .extra_crops
-            .iter()
-            .map(|r| self.monitor.logical_to_physical(*r))
-            .filter(|r| !r.is_empty())
-            .collect();
+        if self.source_crop_phys.is_none() {
+            doc.extra_crops = self
+                .extra_crops
+                .iter()
+                .map(|r| self.monitor.logical_to_physical(*r))
+                .filter(|r| !r.is_empty())
+                .collect();
+        }
         doc.multi_layout = self.multi_layout;
+        doc.transform = self.transform;
+        doc.resize = self.resize;
         doc.clean_frame = self.clean_frame;
-        doc.clean_frame_padding = self.clean_frame_padding;
+        doc.clean_frame_padding = self.clean_frame_style.padding;
+        doc.clean_frame_style = self.clean_frame_style;
         doc.export_scale = self.export_scale;
         doc.source_scale = self.monitor.scale.max(1.0) as f32;
-        doc.annotations = self
-            .annotations
-            .iter()
-            .map(|ann| scale_annotation_to_physical(ann, &self.monitor))
-            .collect();
+        doc.export_format = Some(self.export_format);
+        doc.jpeg_quality = Some(self.jpeg_quality);
+        doc.layers = self.export_layers_physical(doc.crop);
+        doc.next_layer_id = self.next_layer_id;
         doc
     }
 
@@ -1640,12 +2466,9 @@ impl SelectionSession {
     pub fn confirm_pin(&self) -> SessionAction {
         let scale = self.monitor.scale.max(1.0) as f32;
         let all = self.all_crops();
-        if all.len() > 1 {
-            let scaled_anns: Vec<Annotation> = self
-                .annotations
-                .iter()
-                .map(|ann| scale_annotation_to_physical(ann, &self.monitor))
-                .collect();
+        if all.len() > 1 && self.source_crop_phys.is_none() {
+            let dummy = PhysicalRect::new(0, 0, self.frame.width, self.frame.height);
+            let scaled_layers = self.export_layers_physical(dummy);
             let targets = all
                 .into_iter()
                 .filter_map(|r| {
@@ -1655,10 +2478,12 @@ impl SelectionSession {
                     }
                     let mut doc = Document::new(self.frame.clone(), phys);
                     doc.clean_frame = self.clean_frame;
-                    doc.clean_frame_padding = self.clean_frame_padding;
+                    doc.clean_frame_padding = self.clean_frame_style.padding;
+                    doc.clean_frame_style = self.clean_frame_style;
                     doc.export_scale = self.export_scale;
+                    doc.resize = self.resize;
                     doc.source_scale = scale;
-                    doc.annotations = scaled_anns.clone();
+                    doc.layers = scaled_layers.clone();
                     Some(PinTarget {
                         doc,
                         monitor_display_id: self.monitor.display_id,
@@ -1768,19 +2593,48 @@ impl SelectionSession {
         }
         if self.crop.is_some() {
             self.crop = None;
+            self.source_crop_phys = None;
+            self.transform = ImageTransform::IDENTITY;
+            self.resize = ImageResize::Original;
             self.detected_qr = None;
             self.last_crop_from_snap = false;
             self.snap_level = 0;
             self.phase = SelectionPhase::Idle;
-            self.annotations.clear();
+            self.layers.clear();
             self.undo_stack.clear();
             self.redo_stack.clear();
+            self.transform_rev += 1;
             self.annotations_rev += 1;
             self.redact_revision += 1;
             return None;
         }
         Some(SessionAction::Cancel)
     }
+}
+
+fn map_transformed_pixel_to_source(
+    tx: u32,
+    ty: u32,
+    src_w: u32,
+    src_h: u32,
+    transform: ImageTransform,
+) -> (u32, u32) {
+    let w = src_w.max(1);
+    let h = src_h.max(1);
+    let (mut sx, sy) = match transform.quarter_turns % 4 {
+        0 => (tx, ty),
+        1 => (ty, h.saturating_sub(1).saturating_sub(tx)),
+        2 => (
+            w.saturating_sub(1).saturating_sub(tx),
+            h.saturating_sub(1).saturating_sub(ty),
+        ),
+        3 => (w.saturating_sub(1).saturating_sub(ty), tx),
+        _ => unreachable!(),
+    };
+    if transform.flip_h {
+        sx = w.saturating_sub(1).saturating_sub(sx);
+    }
+    (sx.min(w - 1), sy.min(h - 1))
 }
 
 #[cfg(test)]
@@ -1822,18 +2676,15 @@ mod tests {
         assert_eq!(s.phase, SelectionPhase::Selected);
         assert_eq!(s.physical_crop(), Some(PhysicalRect::new(200, 200, 400, 300)));
 
-        // Activate Arrow tool -> 1st Esc returns to Select
         s.select_tool(Tool::Arrow);
         assert!(s.on_escape().is_none());
         assert_eq!(s.active_tool, Tool::Select);
         assert!(s.crop.is_some());
 
-        // 2nd Esc clears crop
         assert!(s.on_escape().is_none());
         assert_eq!(s.phase, SelectionPhase::Idle);
         assert!(s.crop.is_none());
 
-        // 3rd Esc closes
         assert!(matches!(s.on_escape(), Some(SessionAction::Cancel)));
     }
 
@@ -1856,7 +2707,6 @@ mod tests {
         s.on_pointer_move(Pt::new(200.0, 200.0));
         assert_eq!(s.hovered_window().unwrap().class, "ghostty");
 
-        // Single click without dragging snaps to window bounds
         s.on_drag_down(Pt::new(200.0, 200.0));
         s.on_drag_up(Pt::new(200.0, 200.0), false);
         assert_eq!(s.phase, SelectionPhase::Selected);
@@ -1868,21 +2718,18 @@ mod tests {
         let mut s = test_session(false);
         s.select_fullscreen();
 
-        // Draw arrow
         s.select_tool(Tool::Arrow);
         s.on_drag_down(Pt::new(100.0, 100.0));
         s.on_drag_move(Pt::new(200.0, 150.0));
         s.on_drag_up(Pt::new(200.0, 150.0), false);
-        assert_eq!(s.annotations.len(), 1);
+        assert_eq!(s.layers.len(), 1);
 
-        // Place Step 1 and Step 2
         s.select_tool(Tool::Step);
         s.on_drag_down(Pt::new(300.0, 300.0));
         s.on_drag_down(Pt::new(400.0, 300.0));
-        assert_eq!(s.annotations.len(), 3);
+        assert_eq!(s.layers.len(), 3);
         assert_eq!(s.next_step_number(), 3);
 
-        // Select Step 1 with V, move it, recolor it, delete it, then undo
         s.select_tool(Tool::Select);
         s.on_drag_down(Pt::new(300.0, 300.0));
         s.on_drag_move(Pt::new(340.0, 320.0));
@@ -1890,9 +2737,9 @@ mod tests {
         assert_eq!(s.selected_annotation, Some(1));
         s.set_color(PALETTE_6[4]);
         assert!(s.delete_selected_annotation());
-        assert_eq!(s.annotations.len(), 2);
+        assert_eq!(s.layers.len(), 2);
         assert!(s.undo());
-        assert_eq!(s.annotations.len(), 3);
+        assert_eq!(s.layers.len(), 3);
     }
 
     #[test]
@@ -1917,39 +2764,32 @@ mod tests {
         use crate::pixel::{ScrollingStitcher, flip_horizontal, rotate_90_cw};
 
         let mut s = test_session(false);
-        // Region 1
         s.on_drag_down(Pt::new(50.0, 50.0));
         s.on_drag_move(Pt::new(250.0, 200.0));
         s.on_drag_up(Pt::new(250.0, 200.0), false);
         assert_eq!(s.region_count(), 1);
 
-        // Toggle multi-region and add Region 2
         s.toggle_multi_region();
         s.on_drag_down(Pt::new(400.0, 300.0));
         s.on_drag_move(Pt::new(600.0, 450.0));
         s.on_drag_up(Pt::new(600.0, 450.0), false);
         assert_eq!(s.region_count(), 2);
 
-        // Y-band veil decomposition leaves zero overlap and covers exterior cleanly.
         let all = s.all_crops();
         let quads = compute_veil_quads(&all, 1280.0, 720.0);
         let exterior_area: f32 = quads.iter().map(|q| q.w * q.h).sum();
         let region_area: f32 = all.iter().map(|r| r.w * r.h).sum();
         assert!((exterior_area + region_area - 1280.0 * 720.0).abs() < 1.0);
 
-        // Ctrl+P with 2 regions produces PinMultiple(2)
         assert!(matches!(s.confirm_pin(), SessionAction::PinMultiple(ref v) if v.len() == 2));
 
-        // Cycle multi layout (Spatial default -> StackHorizontal)
         assert_eq!(s.multi_layout, MultiLayout::Spatial);
         s.cycle_multi_layout();
         assert_eq!(s.multi_layout, MultiLayout::StackHorizontal);
 
-        // Aspect ratio preset lock
         s.cycle_aspect_preset();
         assert_eq!(s.aspect_preset, AspectPreset::Ratio16x9);
 
-        // Scrolling stitcher joins two vertically shifted frames cleanly
         let mut f1 = vec![0u8; 64 * 100 * 4];
         for y in 0..100u32 {
             for x in 0..64u32 {
@@ -1979,7 +2819,6 @@ mod tests {
         assert_eq!(stitcher.height(), 124);
         assert_eq!(stitcher.frame_count(), 2);
 
-        // Rotate + flip helpers
         let rot = rotate_90_cw(&c1);
         assert_eq!((rot.width, rot.height), (100, 64));
         let flp = flip_horizontal(&c1);
@@ -1988,7 +2827,6 @@ mod tests {
 
     #[test]
     fn single_click_selects_full_monitor_and_fullscreen_window_on_first_try() {
-        // 1. Empty desktop on DP-1: hovered_snap highlights "Display DP-1", 1st click selects it.
         let mut s = test_session(false);
         s.on_pointer_move(Pt::new(640.0, 360.0));
         let (rect, label) = s.hovered_snap().expect("Display DP-1 snap expected");
@@ -2000,7 +2838,6 @@ mod tests {
         assert_eq!(s.phase, SelectionPhase::Selected);
         assert_eq!(s.crop, Some(RectF::new(0.0, 0.0, 1280.0, 720.0)));
 
-        // 2. Fullscreen / gapless maximized window: 1st click selects it too.
         let mut s_max = test_session(false);
         s_max.set_windows(vec![WindowCandidate {
             address: "0xfull".into(),
@@ -2015,8 +2852,6 @@ mod tests {
         assert_eq!(s_max.phase, SelectionPhase::Selected);
         assert_eq!(s_max.crop, Some(RectF::new(0.0, 0.0, 1280.0, 720.0)));
 
-        // 3. Clicking outside an existing manual crop on empty desktop clears back to Idle
-        //    rather than unexpectedly snapping to fullscreen.
         let mut s_clear = test_session(false);
         s_clear.on_drag_down(Pt::new(100.0, 100.0));
         s_clear.on_drag_move(Pt::new(300.0, 260.0));
@@ -2027,5 +2862,64 @@ mod tests {
         s_clear.on_drag_up(Pt::new(900.0, 500.0), false);
         assert_eq!(s_clear.phase, SelectionPhase::Idle);
         assert_eq!(s_clear.crop, None);
+    }
+
+    #[test]
+    fn layers_paste_image_transforms_resize_and_eyedropper_work() {
+        let mut s = test_session(false);
+        // Select 400x200 logical region (800x400 physical at 2x).
+        s.on_drag_down(Pt::new(100.0, 100.0));
+        s.on_drag_move(Pt::new(500.0, 300.0));
+        s.on_drag_up(Pt::new(500.0, 300.0), false);
+
+        // Paste an image layer and draw an ellipse over it.
+        let img = Arc::new(CaptureFrame::new(200, 100, vec![200u8; 200 * 100 * 4]).unwrap());
+        assert!(s.paste_image_layer(img, None));
+        assert_eq!(s.layers.len(), 1);
+        assert!(matches!(s.layers[0].annotation, Annotation::Image { .. }));
+
+        s.select_tool(Tool::Rect);
+        s.set_shape_kind(ShapeKind::Ellipse);
+        s.set_rect_fill(FillStyle::Tinted);
+        s.on_drag_down(Pt::new(150.0, 140.0));
+        s.on_drag_move(Pt::new(250.0, 220.0));
+        s.on_drag_up(Pt::new(250.0, 220.0), false);
+        assert_eq!(s.layers.len(), 2);
+
+        // Select layer 1 (Ellipse) and send backward -> swaps with Image layer 0.
+        s.select_tool(Tool::Select);
+        s.selected_annotation = Some(1);
+        assert!(s.send_selected_backward());
+        assert_eq!(s.selected_annotation, Some(0));
+        assert!(matches!(s.layers[0].annotation, Annotation::Rect { .. }));
+        assert!(s.undo());
+        assert!(matches!(s.layers[1].annotation, Annotation::Rect { .. }));
+
+        // Lock layer 0 -> cannot hit-test or delete until unlocked.
+        assert!(s.toggle_layer_locked(0));
+        assert!(s.layers[0].locked);
+        s.selected_annotation = Some(0);
+        assert!(!s.delete_selected_annotation());
+        assert!(s.toggle_layer_locked(0));
+
+        // Rotate CW -> swaps 800x400 physical to 400x800, transforms layers, and undoes cleanly.
+        assert!(s.apply_transform(TransformOp::RotateCw));
+        assert_eq!(s.transformed_crop_dims(), (400, 800));
+        let doc = s.build_document();
+        assert_eq!(doc.transform.quarter_turns, 1);
+        assert!(s.undo());
+        assert_eq!(s.transformed_crop_dims(), (800, 400));
+
+        // Upscale 200% -> 1600x800 output.
+        s.set_resize_percent(200);
+        assert_eq!(s.output_pixel_dims(), (1600, 800));
+
+        // Eyedropper samples (100, 50) -> sets color to #9CC4FF and restores prev tool.
+        s.select_tool(Tool::Arrow);
+        s.select_tool(Tool::Eyedropper);
+        s.on_drag_down(Pt::new(100.0, 50.0));
+        assert_eq!(s.active_color, Rgba8::rgb(0x9C, 0xC4, 0xFF));
+        assert_eq!(s.active_tool, Tool::Arrow);
+        assert!(s.picked_color_feedback.is_some());
     }
 }

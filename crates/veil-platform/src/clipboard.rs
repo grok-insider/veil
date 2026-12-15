@@ -105,6 +105,33 @@ pub fn read_png() -> Result<Vec<u8>, PlatformError> {
     }
 }
 
+/// Read PNG image bytes from the clipboard, also normalizing JPEG/WebP images into PNG.
+pub fn read_image_png() -> Result<Vec<u8>, PlatformError> {
+    if let Ok(png) = read_png() {
+        return Ok(png);
+    }
+    #[cfg(not(target_os = "windows"))]
+    if std::env::var_os("VEIL_CLIPBOARD_MOCK")
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        for mime in ["image/webp", "image/jpeg"] {
+            if let Ok(raw) = wayland_clip::read_mime(mime)
+                && let Ok(img) = image::load_from_memory(&raw)
+            {
+                let mut png = Vec::new();
+                if img
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .is_ok()
+                {
+                    return Ok(png);
+                }
+            }
+        }
+    }
+    read_png()
+}
+
 #[cfg(not(target_os = "windows"))]
 mod wayland_clip {
     use std::io::Write;
@@ -139,11 +166,11 @@ mod wayland_clip {
         Ok(())
     }
 
-    pub fn read_png() -> Result<Vec<u8>, PlatformError> {
+    pub fn read_mime(mime: &str) -> Result<Vec<u8>, PlatformError> {
         let output = Command::new("wl-paste")
             .arg("--no-newline")
             .arg("--type")
-            .arg("image/png")
+            .arg(mime)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -151,14 +178,18 @@ mod wayland_clip {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(PlatformError::Clipboard(format!(
-                "clipboard has no PNG image ({})",
+                "clipboard has no {mime} payload ({})",
                 stderr.trim()
             )));
         }
         if output.stdout.is_empty() {
-            return Err(PlatformError::Clipboard("clipboard PNG is empty".into()));
+            return Err(PlatformError::Clipboard(format!("clipboard {mime} is empty")));
         }
         Ok(output.stdout)
+    }
+
+    pub fn read_png() -> Result<Vec<u8>, PlatformError> {
+        read_mime("image/png")
     }
 }
 

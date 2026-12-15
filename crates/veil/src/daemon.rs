@@ -21,6 +21,7 @@ use rune::tray::{Tray, TrayEvent, TrayItem, TraySpec};
 use rune::{
     Align, App, AppHandle, AppSpec, DisplayTarget, KeyPolicy, NativeDisplayId, OverlayHandle,
     OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge,
+    WindowHandle, WindowSpec,
 };
 use veil_core::{
     AudioMode, CaptureFrame, Config, Document, LogicalRect, MonitorGeometry, MonitorTransform,
@@ -29,7 +30,7 @@ use veil_core::{
 use veil_export::{encode_image, render_document_arc, save_atomic};
 use veil_ipc::{CaptureRequest, CaptureTarget, Request, Response};
 use veil_platform::last_region::{self, LastRegion};
-use veil_platform::ocr::{CommandOcr, OcrPort};
+use veil_platform::ocr::{OcrPort, is_ocr_available, ocr_from_config};
 use veil_platform::record::{ActiveRecording, RecordSpec};
 use veil_platform::upload::uploader_from_config;
 use veil_platform::{MonitorCapture, clipboard, ditox_bridge, syl};
@@ -42,6 +43,7 @@ use crate::record_hud::{
 use crate::settings::{self, SETTINGS_SIZE, SettingsState};
 use crate::theme;
 use crate::toast::{self, TOAST_NAMESPACE, TOAST_SIZE, ToastState};
+use crate::trim::{self, TRIM_NAMESPACE, TRIM_SIZE, TrimState};
 
 const MAX_OVERLAY_SLOTS: usize = 4;
 const MAX_PIN_SLOTS: usize = 8;
@@ -130,9 +132,12 @@ struct DaemonContext {
     hud: OverlayHandle<HudState>,
     frame: OverlayHandle<FrameState>,
     app: AppHandle<SettingsState>,
+    trim_app: AppHandle<TrimState>,
+    trim_window: WindowHandle,
     config: Arc<Mutex<Config>>,
     busy: Arc<AtomicBool>,
     recording: Arc<Mutex<Option<ActiveRecording>>>,
+    last_recording: Arc<Mutex<Option<PathBuf>>>,
     scrolling: Arc<Mutex<Option<Arc<ScrollingSession>>>>,
 }
 
@@ -165,6 +170,68 @@ impl DaemonContext {
             tx.wake_after(Duration::from_secs(4));
         });
         self.toast.show();
+    }
+
+    fn show_recording_toast(
+        &self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        trim_path: PathBuf,
+        is_error: bool,
+    ) {
+        let show = self.config.lock().unwrap().general.show_toast;
+        if !show && !is_error {
+            return;
+        }
+        let toast_hide = self.toast.clone();
+        let on_hide: toast::ToastHideCallback = Arc::new(move || {
+            toast_hide.hide();
+            toast_hide.update(|s, _| s.clear());
+        });
+        let ctx_trim = self.clone();
+        let on_trim: toast::ToastTrimCallback = Arc::new(move |p| {
+            ctx_trim.open_trim(Some(p));
+        });
+        let title = title.into();
+        let subtitle = subtitle.into();
+        self.toast.update(move |st, tx| {
+            tx.instant();
+            st.show_capture(title, subtitle, None, is_error, None, Some(on_hide));
+            st.set_trim(trim_path, on_trim);
+            tx.wake_after(Duration::from_secs(7));
+        });
+        self.toast.show();
+    }
+
+    fn open_trim(&self, path: Option<PathBuf>) {
+        let target = path.or_else(|| self.last_recording.lock().unwrap().clone());
+        let ctx_export = self.clone();
+        let on_exported: trim::TrimExportedCallback = Arc::new(move |out_path, kind| {
+            *ctx_export.last_recording.lock().unwrap() = Some(out_path.clone());
+            let name = out_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| out_path.display().to_string());
+            let label = match kind {
+                veil_core::TrimMediaKind::Gif => "GIF",
+                veil_core::TrimMediaKind::Video => "MP4",
+            };
+            ctx_export.show_recording_toast(format!("Trimmed {label}"), name, out_path, false);
+        });
+        let dark = match self.config.lock().unwrap().appearance.theme {
+            veil_core::ThemeMode::System => None,
+            veil_core::ThemeMode::Dark => Some(true),
+            veil_core::ThemeMode::Light => Some(false),
+        };
+        self.trim_app.update(move |st, tx| {
+            tx.instant();
+            st.dark = dark;
+            st.on_exported = Some(on_exported);
+            if let Some(p) = target {
+                st.open_file(p);
+            }
+        });
+        self.trim_window.open();
     }
 
     fn spawn_pin(&self, frame: Arc<CaptureFrame>) {
@@ -391,13 +458,19 @@ impl DaemonContext {
         let ctx = self.clone();
         std::thread::spawn(move || match rec.stop() {
             Ok(path) => {
+                *ctx.last_recording.lock().unwrap() = Some(path.clone());
                 let uri = format!("file://{}\n", path.display());
                 let _ = clipboard::copy_bytes("text/uri-list", uri.as_bytes());
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                ctx.show_toast(format!("Saved {}", kind.label()), name, None, false);
+                let auto_trim = ctx.config.lock().unwrap().record.open_trim_after_record;
+                if auto_trim {
+                    ctx.open_trim(Some(path));
+                } else {
+                    ctx.show_recording_toast(format!("Saved {}", kind.label()), name, path, false);
+                }
             }
             Err(err) => {
                 ctx.show_toast("Recording failed", err.to_string(), None, true);
@@ -567,35 +640,57 @@ impl DaemonContext {
         let cfg = self.config.lock().unwrap().clone();
         let mons = veil_platform::monitors();
         let focused = mons.iter().find(|m| m.focused).or_else(|| mons.first());
-        let mon = if let Some(m) = focused {
-            MonitorGeometry {
+
+        let (mon, canvas_frame, preselect_phys) = if let Some(m) = focused {
+            let cw = m.physical_width.max(frame.width).max(1);
+            let ch = m.physical_height.max(frame.height).max(1);
+            let mon = MonitorGeometry {
                 display_id: m.display_id,
                 name: m.name.clone(),
-                logical: m.logical,
-                physical_width: frame.width,
-                physical_height: frame.height,
+                logical: if m.physical_width >= frame.width && m.physical_height >= frame.height {
+                    m.logical
+                } else {
+                    LogicalRect {
+                        x: m.logical.x,
+                        y: m.logical.y,
+                        width: ((cw as f32 / m.scale.max(1.0) as f32).round() as u32).max(1),
+                        height: ((ch as f32 / m.scale.max(1.0) as f32).round() as u32).max(1),
+                    }
+                },
+                physical_width: cw,
+                physical_height: ch,
                 scale: m.scale,
                 transform: MonitorTransform::Normal,
                 focused: true,
-            }
+            };
+            let (canvas, rect) = center_frame_on_canvas(&frame, cw, ch);
+            (mon, canvas, rect)
         } else {
-            MonitorGeometry {
+            let cw = frame.width.max(800);
+            let ch = frame.height.max(600);
+            let mon = MonitorGeometry {
                 display_id: 0,
                 name: "edit".into(),
                 logical: LogicalRect {
                     x: 0,
                     y: 0,
-                    width: frame.width.max(1),
-                    height: frame.height.max(1),
+                    width: cw,
+                    height: ch,
                 },
-                physical_width: frame.width,
-                physical_height: frame.height,
+                physical_width: cw,
+                physical_height: ch,
                 scale: 1.0,
                 transform: MonitorTransform::Normal,
                 focused: true,
-            }
+            };
+            let (canvas, rect) = center_frame_on_canvas(&frame, cw, ch);
+            (mon, canvas, rect)
         };
-        let cap = MonitorCapture { monitor: mon, frame };
+
+        let cap = MonitorCapture {
+            monitor: mon,
+            frame: canvas_frame,
+        };
         present_captures(
             &self.overlays,
             vec![cap],
@@ -607,11 +702,12 @@ impl DaemonContext {
             None,
         );
         if let Some(h) = self.overlays.first() {
-            h.update(|st, tx| {
+            h.update(move |st, tx| {
                 tx.instant();
                 if let Some(sess) = &mut st.session {
-                    sess.select_fullscreen();
+                    sess.select_physical_region(preselect_phys);
                 }
+                st.sync_resize_edits();
             });
         }
         Ok(())
@@ -668,6 +764,40 @@ pub struct ActionReport {
     pub pins: Vec<RenderedPin>,
 }
 
+fn center_frame_on_canvas(
+    frame: &Arc<CaptureFrame>,
+    cw: u32,
+    ch: u32,
+) -> (Arc<CaptureFrame>, PhysicalRect) {
+    if frame.width == cw && frame.height == ch {
+        return (
+            Arc::clone(frame),
+            PhysicalRect::new(0, 0, frame.width, frame.height),
+        );
+    }
+    let mut rgba = vec![0u8; (cw as usize) * (ch as usize) * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        *px = [11, 13, 17, 255];
+    }
+    let ox = (cw.saturating_sub(frame.width)) / 2;
+    let oy = (ch.saturating_sub(frame.height)) / 2;
+    let copy_w = frame.width.min(cw - ox);
+    let copy_h = frame.height.min(ch - oy);
+    let row_bytes = (copy_w as usize) * 4;
+    let src_stride = (frame.width as usize) * 4;
+    let dst_stride = (cw as usize) * 4;
+    for row in 0..copy_h as usize {
+        let src_off = row * src_stride;
+        let dst_off = (oy as usize + row) * dst_stride + (ox as usize) * 4;
+        rgba[dst_off..dst_off + row_bytes].copy_from_slice(&frame.rgba[src_off..src_off + row_bytes]);
+    }
+    let canvas = CaptureFrame::new(cw, ch, rgba).expect("obsidian canvas dims valid");
+    (
+        Arc::new(canvas),
+        PhysicalRect::new(ox, oy, copy_w, copy_h),
+    )
+}
+
 fn collect_ditox_siblings(
     rendered: &CaptureFrame,
     png_bytes: &[u8],
@@ -695,13 +825,14 @@ fn spawn_ditox_siblings(rendered: Arc<CaptureFrame>, png_bytes: Vec<u8>, config:
     if !config.ditox.enabled || !ditox_bridge::is_available() {
         return;
     }
-    if !config.ditox.ingest_qr_sibling && !(config.ditox.ingest_ocr_sibling && config.ocr.enabled) {
+    let run_ocr = config.ditox.ingest_ocr_sibling && is_ocr_available(&config.ocr);
+    if !config.ditox.ingest_qr_sibling && !run_ocr {
         return;
     }
     let cfg = config.clone();
     std::thread::spawn(move || {
-        let ocr = CommandOcr::from_config(&cfg.ocr);
-        let siblings = collect_ditox_siblings(&rendered, &png_bytes, &cfg, Some(&ocr));
+        let ocr = if run_ocr { ocr_from_config(&cfg.ocr) } else { None };
+        let siblings = collect_ditox_siblings(&rendered, &png_bytes, &cfg, ocr.as_deref());
         for text in siblings {
             let _ = ditox_bridge::ingest_text(&text);
         }
@@ -847,8 +978,9 @@ pub fn execute_action(
             let rendered = render_document_arc(&doc).map_err(|e| e.to_string())?;
             let png_bytes = encode_image(&rendered, veil_core::ImageFormat::Png, 92)
                 .map_err(|e| e.to_string())?;
-            let ocr = CommandOcr::from_config(&config.ocr);
-            let text = ocr.extract_text(&png_bytes).map_err(|e| e.to_string())?;
+            let port = ocr_from_config(&config.ocr)
+                .ok_or_else(|| veil_platform::ocr::ocr_unavailable_hint(&config.ocr))?;
+            let text = port.extract_text(&png_bytes).map_err(|e| e.to_string())?;
             clipboard::copy_text(&text).map_err(|e| e.to_string())?;
             if config.ditox.enabled {
                 ditox_bridge::spawn_ingest_image(png_bytes);
@@ -1369,10 +1501,12 @@ fn present_captures(
                                 sess.last_crop_from_snap = false;
                                 sess.snap_level = 0;
                                 sess.phase = veil_core::SelectionPhase::Idle;
-                                sess.annotations.clear();
+                                sess.layers.clear();
                                 sess.undo_stack.clear();
                                 sess.redo_stack.clear();
+                                sess.annotations_rev += 1;
                                 sess.redact_revision += 1;
+                                st.sync_image_layers();
                                 st.sync_redacts();
                             }
                         });
@@ -1437,6 +1571,72 @@ fn present_captures(
             });
         });
 
+        let h_ocr = handle.clone();
+        let ocr_cfg_inline = cfg_overlay.ocr.clone();
+        let on_ocr_inline: overlay::OcrInlineCallback = Arc::new(move |doc| {
+            let h_bg = h_ocr.clone();
+            let ocr_cfg = ocr_cfg_inline.clone();
+            std::thread::spawn(move || {
+                let res = overlay::run_inline_ocr_sync(&doc, &ocr_cfg);
+                h_bg.update(move |st, tx| {
+                    tx.instant();
+                    st.receive_ocr_result(res);
+                });
+            });
+        });
+
+        let on_paste_image: overlay::PasteImageCallback = Arc::new(|| {
+            clipboard::read_image_png()
+                .ok()
+                .and_then(|bytes| overlay::decode_image_bytes(&bytes))
+        });
+
+        let on_copy_text_keep_open: overlay::CopyTextCallback = Arc::new(|text| {
+            let _ = clipboard::copy_text(&text);
+        });
+
+        let h_dlist = handle.clone();
+        let on_ditox_list: overlay::DitoxListCallback = Arc::new(move || {
+            let h_bg = h_dlist.clone();
+            std::thread::spawn(move || {
+                let res = overlay::load_ditox_thumbs_sync(20);
+                h_bg.update(move |st, tx| {
+                    tx.instant();
+                    st.receive_ditox_list(res);
+                });
+            });
+        });
+
+        let h_dpick = handle.clone();
+        let on_ditox_pick: overlay::DitoxPickCallback = Arc::new(move |id| {
+            let h_bg = h_dpick.clone();
+            std::thread::spawn(move || {
+                let res = overlay::fetch_ditox_image_sync(id);
+                h_bg.update(move |st, tx| {
+                    tx.instant();
+                    st.ditox_loading = false;
+                    match res {
+                        Ok(frame) => {
+                            st.ditox_error = None;
+                            let _ = st.insert_image_layer(frame);
+                        }
+                        Err(err) => {
+                            st.ditox_error = Some(err);
+                        }
+                    }
+                });
+            });
+        });
+
+        let on_open_url: overlay::OpenUrlCallback = Arc::new(|url| {
+            std::thread::spawn(move || {
+                let _ = veil_platform::open_url(&url);
+            });
+        });
+
+        let ditox_installed = ditox_bridge::is_installed();
+        let ditox_ready = cfg_overlay.ditox.enabled && ditox_bridge::is_available();
+
         handle.set_display(display);
         handle.set_placement(Some(OverlayPlacement::FullScreen));
         handle.update(move |st, tx| {
@@ -1447,6 +1647,14 @@ fn present_captures(
             st.on_selection_change = Some(on_selection_change);
             st.on_key_redirect = Some(on_key_redirect);
             st.on_qr_scan = Some(on_qr_scan);
+            st.on_ocr_inline = Some(on_ocr_inline);
+            st.on_paste_image = Some(on_paste_image);
+            st.on_copy_text_keep_open = Some(on_copy_text_keep_open);
+            st.ditox_installed = ditox_installed;
+            st.ditox_available = ditox_ready;
+            st.on_ditox_list = Some(on_ditox_list);
+            st.on_ditox_pick = Some(on_ditox_pick);
+            st.on_open_url = Some(on_open_url);
         });
         handle.show();
         if slot == focused_slot {
@@ -1512,6 +1720,21 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         .float_on_open()
         .release_gpu_when_closed();
 
+    let trim_spec = AppSpec {
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
+        on_key: Some(trim::on_key),
+        poll: Some(trim::poll),
+        setup: Some(trim::setup),
+        ..AppSpec::new("Veil Trimmer", TRIM_SIZE, TrimState::default, trim::view)
+    };
+    let trim_app_cfg = App::new(trim_spec)
+        .windowless()
+        .keep_running()
+        .float_on_open()
+        .release_gpu_when_closed();
+    let (trim_app, trim_window) = app.window(WindowSpec::from_app(TRIM_NAMESPACE, trim_app_cfg));
+
     let overlays = attach_overlay_slots(&mut app, MAX_OVERLAY_SLOTS);
     let pins = attach_pin_slots(&mut app, MAX_PIN_SLOTS);
     let toast = attach_toast_slot(&mut app);
@@ -1530,9 +1753,12 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
         hud,
         frame,
         app: app_handle.clone(),
+        trim_app,
+        trim_window,
         config: config_arc.clone(),
         busy,
         recording: Arc::new(Mutex::new(None)),
+        last_recording: Arc::new(Mutex::new(None)),
         scrolling: Arc::new(Mutex::new(None)),
     };
 
@@ -1562,6 +1788,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             TrayItem::action("close-pins", "Close All Pins"),
             TrayItem::Separator,
             TrayItem::action("stop-record", "Stop Recording"),
+            TrayItem::action("trim-last", "Trim Video / GIF…"),
             TrayItem::action("settings", "Settings…"),
             TrayItem::Separator,
             TrayItem::action("quit", "Quit Veil"),
@@ -1607,6 +1834,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             "restore-pins" => tray_ctx.restore_all_pins(),
             "close-pins" => tray_ctx.close_all_pins(),
             "stop-record" => tray_ctx.stop_recording(),
+            "trim-last" => tray_ctx.open_trim(None),
             "settings" => {
                 let cfg = tray_ctx.config.lock().unwrap().clone();
                 let save_cb = tray_save_cb.clone();
@@ -1695,6 +1923,10 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
                     }
                     Request::StopRecord => {
                         ctx.stop_recording();
+                        Response::Accepted
+                    }
+                    Request::Trim { path } => {
+                        ctx.open_trim(path);
                         Response::Accepted
                     }
                     Request::Record(rreq) => {
@@ -2105,6 +2337,36 @@ pub fn run_standalone_settings(config: Config) -> Result<(), String> {
         .try_run()
 }
 
+/// Run the standalone Video & GIF Trimmer window (`veil trim [path]`).
+pub fn run_standalone_trim(path: Option<PathBuf>) -> Result<(), String> {
+    let config = std::fs::read_to_string(veil_core::config::config_path())
+        .ok()
+        .and_then(|raw| Config::parse(&raw).ok())
+        .unwrap_or_default();
+    let dark = match config.appearance.theme {
+        veil_core::ThemeMode::System => None,
+        veil_core::ThemeMode::Dark => Some(true),
+        veil_core::ThemeMode::Light => Some(false),
+    };
+    let mut initial = TrimState::default();
+    initial.dark = dark;
+    if let Some(p) = path {
+        initial.open_file(p);
+    }
+    let spec = AppSpec {
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
+        on_key: Some(trim::on_key),
+        poll: Some(trim::poll),
+        setup: Some(trim::setup),
+        ..AppSpec::new("Veil Trimmer", TRIM_SIZE, TrimState::default, trim::view)
+    };
+    App::new(spec)
+        .init(move || initial)
+        .float_on_open()
+        .try_run()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2126,11 +2388,18 @@ mod tests {
         let frame = CaptureFrame::new(32, 32, vec![255u8; 32 * 32 * 4]).unwrap();
         let ocr = StaticOcr(Ok("Captured error code E-42".into()));
 
-        // Default config has ocr.enabled = false, so OCR sibling is skipped.
+        // Default config has ocr.enabled = true, so OCR sibling is collected by default.
         let mut cfg = Config::default();
+        assert_eq!(
+            collect_ditox_siblings(&frame, b"png", &cfg, Some(&ocr)),
+            vec!["Captured error code E-42"]
+        );
+
+        // Disabling OCR skips the OCR sibling.
+        cfg.ocr.enabled = false;
         assert!(collect_ditox_siblings(&frame, b"png", &cfg, Some(&ocr)).is_empty());
 
-        // Enabling OCR produces the searchable text sibling.
+        // Re-enabling OCR produces the searchable text sibling.
         cfg.ocr.enabled = true;
         assert_eq!(
             collect_ditox_siblings(&frame, b"png", &cfg, Some(&ocr)),
@@ -2172,6 +2441,7 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.ocr.enabled = true;
+        cfg.ocr.engine = veil_core::OcrEngine::Command;
         cfg.ocr.command = "echo hello-from-veil-ocr".into();
         cfg.ditox.enabled = true;
         cfg.ditox.ingest_qr_sibling = false;

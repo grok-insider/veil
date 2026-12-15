@@ -13,7 +13,7 @@
       lib = nixpkgs.lib;
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = lib.genAttrs systems;
-      runtimePath = pkgs: lib.makeBinPath [ pkgs.wl-clipboard pkgs.wf-recorder pkgs.ffmpeg ];
+      runtimePath = pkgs: lib.makeBinPath [ pkgs.wl-clipboard pkgs.wf-recorder pkgs.ffmpeg pkgs.tesseract ];
     in
     {
       packages = forAllSystems (system:
@@ -288,6 +288,8 @@
               pkgs.rustfmt
               pkgs.pkg-config
               pkgs.wl-clipboard
+              pkgs.ffmpeg
+              pkgs.tesseract
               pkgs.libxkbcommon
               pkgs.vulkan-loader
               pkgs.wayland

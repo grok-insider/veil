@@ -22,11 +22,15 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
+/// Public GitHub repository for Ditox clipboard history manager.
+pub const DITOX_GITHUB_URL: &str = "https://github.com/grok-insider/ditox";
 /// Short I/O timeout so Ditox bridge calls can never stall capture workflows.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Timeout for listing thumbnails or fetching image blobs from `ditoxd`.
+pub const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 const MAX_HEADER_BYTES: usize = 4096;
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Payload kind accepted by `ditoxd`'s `clipboard.ingest` RPC method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +56,22 @@ pub struct IngestOutcome {
     pub id: Option<i64>,
     #[serde(default)]
     pub reason: String,
+}
+
+/// Summary of an image entry stored in `ditoxd` clipboard history.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct DitoxImageEntry {
+    pub id: i64,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default, rename = "image_width")]
+    pub width: Option<u32>,
+    #[serde(default, rename = "image_height")]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub source_app: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 /// Outcome of a best-effort Ditox bridge call.
@@ -98,6 +118,11 @@ pub fn socket_path_from(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>
 /// Fast, non-blocking check for whether a `ditoxd` socket exists on disk.
 pub fn is_available() -> bool {
     socket_path().is_some_and(|p| is_available_at(&p))
+}
+
+/// Fast check for whether Ditox (`ditoxd` or `ditox`) is installed or currently running.
+pub fn is_installed() -> bool {
+    crate::ocr::find_in_path("ditoxd") || crate::ocr::find_in_path("ditox") || is_available()
 }
 
 /// Check whether `path` exists (socket present).
@@ -214,6 +239,109 @@ pub fn ingest_to_socket(
     };
 
     parse_ingest_response(&response)
+}
+
+fn rpc_call_at(
+    path: &Path,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let mut stream = UnixStream::connect(path)
+        .map_err(|e| format!("ditox daemon unavailable ({}): {e}", path.display()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))
+    .map_err(|e| format!("ditox serialize failed: {e}"))?;
+
+    write_frame(&mut stream, &body).map_err(|e| format!("ditox write failed: {e}"))?;
+    let raw = read_frame(&mut stream)
+        .map_err(|e| format!("ditox read failed: {e}"))?
+        .ok_or_else(|| "ditox closed connection before reply".to_string())?;
+    let resp: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("ditox invalid JSON: {e}"))?;
+    if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
+        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown rpc error");
+        return Err(format!("ditox rpc error ({code}): {msg}"));
+    }
+    resp.get("result")
+        .cloned()
+        .ok_or_else(|| "ditox returned empty rpc result".to_string())
+}
+
+/// List recent image entries from the running `ditoxd` clipboard history.
+pub fn list_recent_images(limit: u32) -> Result<Vec<DitoxImageEntry>, String> {
+    let path = socket_path().ok_or_else(|| "ditox daemon socket unavailable".to_string())?;
+    list_recent_images_at(&path, limit, IMAGE_FETCH_TIMEOUT)
+}
+
+pub fn list_recent_images_at(
+    path: &Path,
+    limit: u32,
+    timeout: Duration,
+) -> Result<Vec<DitoxImageEntry>, String> {
+    #[derive(Deserialize)]
+    struct ListResult {
+        #[serde(default)]
+        entries: Vec<DitoxImageEntry>,
+    }
+    let result = rpc_call_at(
+        path,
+        "entries.list",
+        json!({
+            "filter": "images",
+            "limit": limit.clamp(1, 64),
+            "compact": true,
+        }),
+        timeout,
+    )?;
+    serde_json::from_value::<ListResult>(result)
+        .map(|r| r.entries)
+        .map_err(|e| format!("ditox invalid entries list: {e}"))
+}
+
+fn decode_image_payload(result: serde_json::Value) -> Result<Vec<u8>, String> {
+    #[derive(Deserialize)]
+    struct ImageResult {
+        data: String,
+    }
+    let payload: ImageResult = serde_json::from_value(result)
+        .map_err(|e| format!("ditox invalid image payload: {e}"))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(payload.data)
+        .map_err(|e| format!("ditox base64 decode failed: {e}"))
+}
+
+/// Fetch PNG/JPEG thumbnail bytes for image `id` from `ditoxd`.
+pub fn get_image_thumb(id: i64) -> Result<Vec<u8>, String> {
+    let path = socket_path().ok_or_else(|| "ditox daemon socket unavailable".to_string())?;
+    get_image_thumb_at(&path, id, IMAGE_FETCH_TIMEOUT)
+}
+
+pub fn get_image_thumb_at(path: &Path, id: i64, timeout: Duration) -> Result<Vec<u8>, String> {
+    let result = rpc_call_at(path, "entries.get_thumb", json!({ "id": id }), timeout)?;
+    decode_image_payload(result)
+}
+
+/// Fetch full-resolution image bytes for image `id` from `ditoxd`.
+pub fn get_image_bytes(id: i64) -> Result<Vec<u8>, String> {
+    let path = socket_path().ok_or_else(|| "ditox daemon socket unavailable".to_string())?;
+    get_image_bytes_at(&path, id, IMAGE_FETCH_TIMEOUT)
+}
+
+pub fn get_image_bytes_at(path: &Path, id: i64, timeout: Duration) -> Result<Vec<u8>, String> {
+    let result = rpc_call_at(path, "entries.get_image", json!({ "id": id }), timeout)?;
+    decode_image_payload(result)
 }
 
 /// Push deduplicated QR and/or OCR text siblings to an explicit `ditoxd` socket path.
@@ -605,6 +733,81 @@ mod tests {
             server.join().unwrap(),
             vec!["https://qr.example/123", "Extracted OCR paragraph"]
         );
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_images_and_fetch_thumb_and_full_bytes_over_ditox_rpc() {
+        use std::os::unix::net::UnixListener;
+
+        let sock = temp_sock_path("img-rpc");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let thumb_b64 = base64::engine::general_purpose::STANDARD.encode(b"thumb-png");
+        let full_b64 = base64::engine::general_purpose::STANDARD.encode(b"full-png-payload");
+        let server = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req_bytes = read_frame(&mut stream).unwrap().unwrap();
+                let req: serde_json::Value = serde_json::from_slice(&req_bytes).unwrap();
+                let reply = match (step, req["method"].as_str()) {
+                    (0, Some("entries.list")) => {
+                        assert_eq!(req["params"]["filter"], "images");
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "entries": [{
+                                    "id": 42,
+                                    "mime": "image/png",
+                                    "image_width": 640,
+                                    "image_height": 360,
+                                    "source_app": "firefox",
+                                    "favorite": true
+                                }]
+                            }
+                        })
+                    }
+                    (1, Some("entries.get_thumb")) => {
+                        assert_eq!(req["params"]["id"], 42);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": { "mime": "image/png", "data": thumb_b64 }
+                        })
+                    }
+                    (2, Some("entries.get_image")) => {
+                        assert_eq!(req["params"]["id"], 42);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": { "mime": "image/png", "data": full_b64 }
+                        })
+                    }
+                    other => panic!("unexpected RPC call: {other:?}"),
+                };
+                let bytes = serde_json::to_vec(&reply).unwrap();
+                write_frame(&mut stream, &bytes).unwrap();
+            }
+        });
+
+        let entries = list_recent_images_at(&sock, 12, Duration::from_secs(2)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 42);
+        assert_eq!(entries[0].width, Some(640));
+        assert_eq!(entries[0].height, Some(360));
+        assert_eq!(entries[0].source_app.as_deref(), Some("firefox"));
+        assert!(entries[0].favorite);
+
+        let thumb = get_image_thumb_at(&sock, 42, Duration::from_secs(2)).unwrap();
+        assert_eq!(thumb, b"thumb-png");
+
+        let full = get_image_bytes_at(&sock, 42, Duration::from_secs(2)).unwrap();
+        assert_eq!(full, b"full-png-payload");
+
+        server.join().unwrap();
         let _ = std::fs::remove_file(&sock);
     }
 }

@@ -68,6 +68,10 @@ pub enum Request {
     Edit { path: Option<PathBuf> },
     Record(RecordRequest),
     StopRecord,
+    Trim {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
     ScrollCapture { output_path: Option<PathBuf> },
     Settings,
     Status,
@@ -390,11 +394,11 @@ mod tests {
         let listener = bind(&sock).unwrap();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let stream = listener.accept().unwrap();
                 handle_connection(stream, |req| match req {
                     Request::Ping => Response::Pong,
-                    Request::Capture(_) => Response::Accepted,
+                    Request::Capture(_) | Request::Trim { .. } => Response::Accepted,
                     _ => Response::Error {
                         message: "unexpected".into(),
                     },
@@ -411,6 +415,17 @@ mod tests {
             send(
                 &sock,
                 &Request::Capture(CaptureRequest::default()),
+                Duration::from_secs(2)
+            )
+            .unwrap(),
+            Response::Accepted
+        );
+        assert_eq!(
+            send(
+                &sock,
+                &Request::Trim {
+                    path: Some(PathBuf::from("/tmp/demo.mp4"))
+                },
                 Duration::from_secs(2)
             )
             .unwrap(),

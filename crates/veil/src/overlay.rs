@@ -10,26 +10,35 @@
 //! 4. 1 px Stormlight border, 8 resize handles, tabular mono `W x H` dimension badge,
 //!    pixel-perfect 11x11 magnifying loupe, and contextual two-row floating toolbar.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rune::tok::TextStyle;
+use rune::tok::{Family, TextStyle};
 use rune::{
     Area, Color, Cursor, Cx, El, FillRule, HelpLook, Icon, ImageFilter, Key, KeyEvent, LineCap,
     Path, Phase, Pixels, Shape, Side, SurfaceFit, TextEdit, Tx, WheelEvent, canvas, col, el, icon,
     memo, row, spacer, text, text_input,
 };
+use veil_core::document::{FillStyle, ImageResize, ShapeKind, TextBg, TransformOp};
 use veil_core::geometry::{
     AnnotationHandle, Handle, Pt, RectF, annotation_bounds, annotation_handles, arrow_geometry,
-    compute_veil_quads, freehand_outline, highlighter_outline, place_dimension_badge, place_loupe,
-    place_toolbar, scale_annotation_to_physical,
+    compute_veil_quads, dash_polyline, double_arrow_geometry, ellipse_polygon, freehand_outline,
+    highlighter_outline, place_dimension_badge, place_loupe, place_toolbar,
+    rounded_rect_polygon, scale_annotation_to_physical,
 };
-use veil_core::pixel::build_loupe_raw_11x11_into;
+use veil_core::pixel::{
+    apply_image_transform, build_hue_bar_rgba, build_loupe_raw_11x11_into, build_sv_square_rgba,
+    hsv_to_rgba8, rgba8_to_hsv,
+};
 use veil_core::{
-    Annotation, AspectPreset, CaptureFrame, Config, ExportScale, MonitorGeometry, MultiLayout,
-    PALETTE_6, PhysicalRect, PixelRuler, RecordKind, RedactMode, STROKE_PRESETS, SelectionPhase,
-    SelectionSession, SessionAction, Tool, WindowCandidate,
+    Annotation, AspectPreset, CaptureFrame, Config, Document, ExportScale, FramePreset,
+    MonitorGeometry, MultiLayout, PALETTE_6, PhysicalRect, PixelRuler, RecordKind, RedactKind,
+    Rgba8, STROKE_PRESETS, SelectionPhase, SelectionSession, SessionAction, Tool,
+    WindowCandidate,
 };
 
+pub use crate::overlay_panels::ToolbarDrawer;
+use crate::overlay_panels;
 use crate::theme::{self, Palette};
 
 pub const OVERLAY_NAMESPACE: &str = "veil-overlay";
@@ -49,16 +58,14 @@ pub struct RedactPatch {
     pub pixels: Pixels,
 }
 
-/// Two-row contextual annotation + action toolbar dimensions for edge-flip placement.
-const BAR_W: f32 = 676.0;
-const BAR_H: f32 = 76.0;
+/// Floating annotation + action toolbar dimensions for edge-flip placement.
+const BAR_W: f32 = 820.0;
+const BAR_H: f32 = 74.0;
+const BAR_DRAWER_EXTRA_H: f32 = 34.0;
 const BADGE_W: f32 = 112.0;
 const BADGE_H: f32 = 24.0;
 const HANDLE_SIZE: f32 = 7.0;
 
-/// Pre-triangulated GPU [`rune::Area`] cache for committed `Freehand` / `Highlighter` strokes.
-/// Eliminates per-frame `freehand_outline` + Bézier tessellation + `triangulate_compound` on
-/// already-committed strokes so drawing/moving stays O(1) even with dozens of strokes on canvas.
 #[derive(Default)]
 struct StrokeAreaCache {
     key: (u64, u32, u32),
@@ -79,38 +86,41 @@ impl StrokeAreaCache {
         }
         self.entries.clear();
         let local = |p: Pt| [p.x - crop.x, p.y - crop.y];
-        for (idx, ann) in session.annotations.iter().enumerate() {
-            match ann {
+        for (idx, layer) in session.layers.iter().enumerate() {
+            if !layer.visible || layer.opacity <= 0.001 {
+                continue;
+            }
+            let op = layer.opacity.clamp(0.0, 1.0);
+            match &layer.annotation {
                 Annotation::Freehand {
                     points,
                     color,
                     width,
+                    opacity,
                 } => {
                     let outline = freehand_outline(points, *width, true);
                     if outline.len() >= 3 {
                         let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
                         let path = Path::new().polygon(mapped);
                         let area = Area::new(&path, FillRule::NonZero);
-                        self.entries.push((idx, area, theme::rgba8_to_color(*color)));
+                        let mut c = theme::rgba8_to_color(*color);
+                        c.a *= (*opacity * op).clamp(0.0, 1.0);
+                        self.entries.push((idx, area, c));
                     }
                 }
                 Annotation::Highlighter {
                     points,
                     color,
                     width,
+                    opacity,
                 } => {
                     let outline = highlighter_outline(points, *width, true);
                     if outline.len() >= 3 {
                         let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
                         let path = Path::new().polygon(mapped);
                         let area = Area::new(&path, FillRule::NonZero);
-                        let base = theme::rgba8_to_color(*color);
-                        let c = Color {
-                            r: base.r,
-                            g: base.g,
-                            b: base.b,
-                            a: 0.34,
-                        };
+                        let mut c = theme::rgba8_to_color(*color);
+                        c.a *= (*opacity * op).clamp(0.0, 1.0);
                         self.entries.push((idx, area, c));
                     }
                 }
@@ -124,16 +134,43 @@ impl StrokeAreaCache {
 pub type ActionCallback = Arc<dyn Fn(SessionAction) + Send + Sync>;
 pub type FocusCallback = Arc<dyn Fn() + Send + Sync>;
 pub type SelectionChangeCallback = Arc<dyn Fn(bool) + Send + Sync>;
-/// Optional multi-monitor key router: returns `true` if another monitor owns focus/selection
-/// and handled the key event instead of this overlay.
 pub type KeyRedirectCallback = Arc<dyn Fn(&KeyEvent) -> bool + Send + Sync>;
-/// Optional background QR scanner hook so `Phase::Up` never stalls the UI thread.
 pub type QrScanCallback = Arc<dyn Fn(Arc<CaptureFrame>, PhysicalRect) + Send + Sync>;
+pub type OcrInlineCallback = Arc<dyn Fn(Document) + Send + Sync>;
+pub type PasteImageCallback = Arc<dyn Fn() -> Option<Arc<CaptureFrame>> + Send + Sync>;
+pub type CopyTextCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type DitoxListCallback = Arc<dyn Fn() + Send + Sync>;
+pub type DitoxPickCallback = Arc<dyn Fn(i64) + Send + Sync>;
+pub type OpenUrlCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct DitoxThumbRaw {
+    pub id: i64,
+    pub width: u32,
+    pub height: u32,
+    pub source_app: Option<String>,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_rgba: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct DitoxThumbItem {
+    pub id: i64,
+    pub width: u32,
+    pub height: u32,
+    pub source_app: Option<String>,
+    pub pixels: Pixels,
+}
 
 pub struct OverlayState {
     pub session: Option<SelectionSession>,
     pub screen_pixels: Pixels,
+    pub transformed_pixels: Pixels,
+    pub transformed_crop_frame: Option<Arc<CaptureFrame>>,
+    pub rendered_transform_rev: u64,
     pub redact_patches: Vec<RedactPatch>,
+    pub image_layer_pixels: Vec<(u64, Pixels)>,
     stroke_cache: Mutex<StrokeAreaCache>,
     pub loupe_pixels: Pixels,
     loupe_spare: Vec<u8>,
@@ -142,6 +179,32 @@ pub struct OverlayState {
     rendered_redact_exclude: Option<usize>,
     pub last_region_hint: Option<PhysicalRect>,
     pub text_edit: TextEdit,
+    pub resize_w_edit: TextEdit,
+    pub resize_h_edit: TextEdit,
+    pub layers_panel_open: bool,
+    pub active_drawer: ToolbarDrawer,
+    pub color_picker_open: bool,
+    pub picker_target_clean_frame: bool,
+    pub custom_color: Rgba8,
+    pub picker_hue: f32,
+    pub picker_sat: f32,
+    pub picker_val: f32,
+    pub picker_sv_pixels: Pixels,
+    pub picker_hue_pixels: Pixels,
+    pub picker_hex_edit: TextEdit,
+    pub ocr_drawer_visible: bool,
+    pub ocr_busy: bool,
+    pub ocr_text: String,
+    pub ocr_text_edit: TextEdit,
+    pub ocr_error: Option<String>,
+    pub ocr_copied_flash: bool,
+    pub ocr_config: veil_core::OcrConfig,
+    pub ditox_installed: bool,
+    pub ditox_available: bool,
+    pub ditox_picker_open: bool,
+    pub ditox_loading: bool,
+    pub ditox_error: Option<String>,
+    pub ditox_items: Vec<DitoxThumbItem>,
     pub veil_opacity: f32,
     pub loupe_enabled: bool,
     pub ocr_enabled: bool,
@@ -153,16 +216,27 @@ pub struct OverlayState {
     pub on_selection_change: Option<SelectionChangeCallback>,
     pub on_key_redirect: Option<KeyRedirectCallback>,
     pub on_qr_scan: Option<QrScanCallback>,
+    pub on_ocr_inline: Option<OcrInlineCallback>,
+    pub on_paste_image: Option<PasteImageCallback>,
+    pub on_copy_text_keep_open: Option<CopyTextCallback>,
+    pub on_ditox_list: Option<DitoxListCallback>,
+    pub on_ditox_pick: Option<DitoxPickCallback>,
+    pub on_open_url: Option<OpenUrlCallback>,
     /// Last action emitted (observed by headless `Runtime` tests).
     pub last_action: Option<SessionAction>,
 }
 
 impl Default for OverlayState {
     fn default() -> Self {
+        let default_custom = Rgba8::rgb(138, 99, 255);
         Self {
             session: None,
             screen_pixels: Pixels::new(),
+            transformed_pixels: Pixels::new(),
+            transformed_crop_frame: None,
+            rendered_transform_rev: 0,
             redact_patches: Vec::new(),
+            image_layer_pixels: Vec::new(),
             stroke_cache: Mutex::new(StrokeAreaCache::default()),
             loupe_pixels: Pixels::new(),
             loupe_spare: Vec::new(),
@@ -171,9 +245,35 @@ impl Default for OverlayState {
             rendered_redact_exclude: None,
             last_region_hint: None,
             text_edit: TextEdit::new(""),
+            resize_w_edit: TextEdit::new("0"),
+            resize_h_edit: TextEdit::new("0"),
+            layers_panel_open: false,
+            active_drawer: ToolbarDrawer::None,
+            color_picker_open: false,
+            picker_target_clean_frame: false,
+            custom_color: default_custom,
+            picker_hue: 255.0,
+            picker_sat: 0.61,
+            picker_val: 1.0,
+            picker_sv_pixels: Pixels::new(),
+            picker_hue_pixels: Pixels::new(),
+            picker_hex_edit: TextEdit::new("#8A63FF"),
+            ocr_drawer_visible: false,
+            ocr_busy: false,
+            ocr_text: String::new(),
+            ocr_text_edit: TextEdit::new(""),
+            ocr_error: None,
+            ocr_copied_flash: false,
+            ocr_config: veil_core::OcrConfig::default(),
+            ditox_installed: false,
+            ditox_available: false,
+            ditox_picker_open: false,
+            ditox_loading: false,
+            ditox_error: None,
+            ditox_items: Vec::new(),
             veil_opacity: 0.48,
             loupe_enabled: true,
-            ocr_enabled: false,
+            ocr_enabled: true,
             upload_enabled: false,
             syl_enabled: false,
             dark: None,
@@ -182,6 +282,12 @@ impl Default for OverlayState {
             on_selection_change: None,
             on_key_redirect: None,
             on_qr_scan: None,
+            on_ocr_inline: None,
+            on_paste_image: None,
+            on_copy_text_keep_open: None,
+            on_ditox_list: None,
+            on_ditox_pick: None,
+            on_open_url: None,
             last_action: None,
         }
     }
@@ -212,9 +318,13 @@ impl OverlayState {
         on_action: Option<ActionCallback>,
     ) {
         self.screen_pixels.set(frame.width, frame.height, gpu_rgba);
+        self.transformed_pixels = Pixels::new();
+        self.transformed_crop_frame = None;
+        self.rendered_transform_rev = 0;
         self.veil_opacity = config.appearance.veil_opacity;
         self.loupe_enabled = config.capture.loupe_enabled;
         self.ocr_enabled = config.ocr.enabled;
+        self.ocr_config = config.ocr.clone();
         self.upload_enabled = config.upload.enabled;
         self.syl_enabled = config.syl.enabled && veil_platform::syl::is_available();
         self.dark = match config.appearance.theme {
@@ -226,6 +336,7 @@ impl OverlayState {
         session.set_windows(windows);
         self.session = Some(session);
         self.redact_patches.clear();
+        self.image_layer_pixels.clear();
         if let Ok(mut cache) = self.stroke_cache.lock() {
             cache.clear();
         }
@@ -233,14 +344,32 @@ impl OverlayState {
         self.rendered_redact_rev = 0;
         self.rendered_redact_exclude = None;
         self.text_edit = TextEdit::new("");
+        self.layers_panel_open = false;
+        self.active_drawer = ToolbarDrawer::None;
+        self.color_picker_open = false;
+        self.ocr_drawer_visible = false;
+        self.ocr_busy = false;
+        self.ocr_text.clear();
+        self.ocr_text_edit = TextEdit::new("");
+        self.ocr_error = None;
+        self.ocr_copied_flash = false;
+        self.ditox_picker_open = false;
+        self.ditox_loading = false;
+        self.ditox_error = None;
+        self.ditox_items.clear();
         self.last_action = None;
         self.on_action = on_action;
+        self.sync_resize_edits();
     }
 
     pub fn clear(&mut self) {
         let had_session = self.session.take().is_some();
         self.redact_patches.clear();
         self.redact_patches.shrink_to_fit();
+        self.image_layer_pixels.clear();
+        self.transformed_pixels = Pixels::new();
+        self.transformed_crop_frame = None;
+        self.rendered_transform_rev = 0;
         if let Ok(mut cache) = self.stroke_cache.lock() {
             cache.clear();
         }
@@ -249,11 +378,29 @@ impl OverlayState {
         self.rendered_redact_exclude = None;
         self.last_region_hint = None;
         self.text_edit = TextEdit::new("");
+        self.layers_panel_open = false;
+        self.active_drawer = ToolbarDrawer::None;
+        self.color_picker_open = false;
+        self.ocr_drawer_visible = false;
+        self.ocr_busy = false;
+        self.ocr_error = None;
+        self.ditox_installed = false;
+        self.ditox_available = false;
+        self.ditox_picker_open = false;
+        self.ditox_loading = false;
+        self.ditox_error = None;
+        self.ditox_items.clear();
         self.on_action = None;
         self.on_focus = None;
         self.on_selection_change = None;
         self.on_key_redirect = None;
         self.on_qr_scan = None;
+        self.on_ocr_inline = None;
+        self.on_paste_image = None;
+        self.on_copy_text_keep_open = None;
+        self.on_ditox_list = None;
+        self.on_ditox_pick = None;
+        self.on_open_url = None;
         self.screen_pixels = Pixels::new();
         self.loupe_pixels = Pixels::new();
         self.loupe_spare.clear();
@@ -263,9 +410,314 @@ impl OverlayState {
         }
     }
 
+    pub fn sync_resize_edits(&mut self) {
+        if let Some(session) = &self.session {
+            let (w, h) = session.output_pixel_dims();
+            self.resize_w_edit = TextEdit::new(w.to_string());
+            self.resize_h_edit = TextEdit::new(h.to_string());
+        }
+    }
+
+    pub fn apply_custom_resize_edits(&mut self) {
+        let Ok(w) = self.resize_w_edit.text.trim().parse::<u32>() else {
+            return;
+        };
+        let Ok(h) = self.resize_h_edit.text.trim().parse::<u32>() else {
+            return;
+        };
+        if let Some(session) = &mut self.session {
+            session.set_resize_custom(w, h);
+        }
+        self.sync_resize_edits();
+    }
+
+    pub fn sync_transform_preview(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if session.transform.is_identity() {
+            if self.transformed_crop_frame.is_some() {
+                self.transformed_pixels = Pixels::new();
+                self.transformed_crop_frame = None;
+                self.rendered_transform_rev = session.transform_rev;
+            }
+            return;
+        }
+        if self.rendered_transform_rev == session.transform_rev
+            && self.transformed_crop_frame.is_some()
+        {
+            return;
+        }
+        let src_phys = session
+            .source_crop_phys
+            .unwrap_or_else(|| PhysicalRect::new(0, 0, session.frame.width, session.frame.height));
+        if let Ok(cropped) = veil_export::crop_frame(&session.frame, src_phys) {
+            let xformed = apply_image_transform(&cropped, session.transform);
+            self.transformed_pixels
+                .set(xformed.width, xformed.height, xformed.rgba.clone());
+            self.transformed_crop_frame = Some(Arc::new(xformed));
+        }
+        self.rendered_transform_rev = session.transform_rev;
+    }
+
+    pub fn sync_image_layers(&mut self) {
+        let Some(session) = &self.session else {
+            self.image_layer_pixels.clear();
+            return;
+        };
+        self.image_layer_pixels
+            .retain(|(id, _)| session.layers.iter().any(|l| l.id == *id));
+        for layer in &session.layers {
+            if let Annotation::Image { frame, .. } = &layer.annotation
+                && !self.image_layer_pixels.iter().any(|(id, _)| *id == layer.id)
+            {
+                let pix = Pixels::new();
+                pix.set(frame.width, frame.height, frame.rgba.clone());
+                self.image_layer_pixels.push((layer.id, pix));
+            }
+        }
+    }
+
+    pub fn open_color_picker(&mut self, clean_frame_target: bool) {
+        let initial = if clean_frame_target {
+            self.session
+                .as_ref()
+                .map(|s| s.clean_frame_style.custom_color)
+                .unwrap_or(self.custom_color)
+        } else {
+            self.session
+                .as_ref()
+                .map(|s| s.active_color)
+                .unwrap_or(self.custom_color)
+        };
+        let (h, s, v) = rgba8_to_hsv(initial);
+        self.picker_target_clean_frame = clean_frame_target;
+        self.picker_hue = h;
+        self.picker_sat = s;
+        self.picker_val = v;
+        self.picker_hex_edit = TextEdit::new(initial.to_hex());
+        let hue_rgba = build_hue_bar_rgba(18, 128);
+        self.picker_hue_pixels.set(18, 128, hue_rgba);
+        let sv_rgba = build_sv_square_rgba(h, 128);
+        self.picker_sv_pixels.set(128, 128, sv_rgba);
+        self.color_picker_open = true;
+    }
+
+    pub fn set_picker_sv(&mut self, sat: f32, val: f32) {
+        self.picker_sat = sat.clamp(0.0, 1.0);
+        self.picker_val = val.clamp(0.0, 1.0);
+        self.apply_picker_hsv();
+    }
+
+    pub fn set_picker_hue(&mut self, hue_deg: f32) {
+        self.picker_hue = hue_deg.clamp(0.0, 359.9);
+        let sv_rgba = build_sv_square_rgba(self.picker_hue, 128);
+        self.picker_sv_pixels.set(128, 128, sv_rgba);
+        self.apply_picker_hsv();
+    }
+
+    fn apply_picker_hsv(&mut self) {
+        let c = hsv_to_rgba8(self.picker_hue, self.picker_sat, self.picker_val);
+        self.picker_hex_edit = TextEdit::new(c.to_hex());
+        if self.picker_target_clean_frame {
+            if let Some(sess) = &mut self.session {
+                sess.clean_frame_style.custom_color = c;
+                sess.set_clean_frame_preset(FramePreset::Custom);
+            }
+        } else {
+            self.custom_color = c;
+            if let Some(sess) = &mut self.session {
+                sess.set_color(c);
+            }
+        }
+    }
+
+    pub fn apply_picker_hex(&mut self) {
+        if let Some(c) = Rgba8::from_hex(&self.picker_hex_edit.text) {
+            let (h, s, v) = rgba8_to_hsv(c);
+            self.picker_hue = h;
+            self.picker_sat = s;
+            self.picker_val = v;
+            let sv_rgba = build_sv_square_rgba(h, 128);
+            self.picker_sv_pixels.set(128, 128, sv_rgba);
+            self.apply_picker_hsv();
+        }
+    }
+
+    pub fn insert_image_layer(&mut self, frame: Arc<CaptureFrame>) -> bool {
+        if let Some(sess) = &mut self.session
+            && sess.paste_image_layer(frame, None)
+        {
+            self.sync_image_layers();
+            self.notify_selection_state();
+            self.layers_panel_open = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn paste_from_clipboard(&mut self) -> bool {
+        let frame_opt = if let Some(cb) = &self.on_paste_image {
+            cb()
+        } else {
+            veil_platform::clipboard::read_image_png()
+                .ok()
+                .and_then(|bytes| decode_image_bytes(&bytes))
+        };
+        let Some(frame) = frame_opt else {
+            return false;
+        };
+        self.insert_image_layer(frame)
+    }
+
+    pub fn open_external_url(&mut self, url: impl Into<String>) {
+        let url = url.into();
+        if let Some(cb) = self.on_open_url.clone() {
+            cb(url);
+        } else {
+            std::thread::spawn(move || {
+                let _ = veil_platform::open_url(&url);
+            });
+        }
+        self.emit(SessionAction::Cancel);
+    }
+
+    pub fn open_ditox_picker(&mut self) {
+        self.ditox_picker_open = true;
+        self.ditox_error = None;
+        if !self.ditox_installed && !self.ditox_available {
+            self.ditox_loading = false;
+            return;
+        }
+        if let Some(cb) = self.on_ditox_list.clone() {
+            self.ditox_loading = true;
+            cb();
+        } else {
+            self.ditox_loading = true;
+            let res = load_ditox_thumbs_sync(20);
+            self.receive_ditox_list(res);
+        }
+    }
+
+    pub fn receive_ditox_list(&mut self, res: Result<Vec<DitoxThumbRaw>, String>) {
+        self.ditox_loading = false;
+        match res {
+            Ok(raws) => {
+                self.ditox_error = None;
+                self.ditox_items = raws
+                    .into_iter()
+                    .map(|r| {
+                        let px = Pixels::new();
+                        if r.thumb_w > 0 && r.thumb_h > 0 && !r.thumb_rgba.is_empty() {
+                            px.set(r.thumb_w, r.thumb_h, r.thumb_rgba);
+                        }
+                        DitoxThumbItem {
+                            id: r.id,
+                            width: r.width,
+                            height: r.height,
+                            source_app: r.source_app,
+                            pixels: px,
+                        }
+                    })
+                    .collect();
+            }
+            Err(err) => {
+                self.ditox_error = Some(err);
+            }
+        }
+    }
+
+    pub fn pick_ditox_image(&mut self, id: i64) {
+        if let Some(cb) = self.on_ditox_pick.clone() {
+            self.ditox_loading = true;
+            self.ditox_error = None;
+            cb(id);
+        } else {
+            match fetch_ditox_image_sync(id) {
+                Ok(frame) => {
+                    self.ditox_error = None;
+                    let _ = self.insert_image_layer(frame);
+                }
+                Err(err) => {
+                    self.ditox_error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub fn handle_drop_files(&mut self, paths: &[PathBuf]) -> bool {
+        let mut added = false;
+        for (i, path) in paths.iter().enumerate() {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Some(frame) = decode_image_bytes(&bytes) else {
+                continue;
+            };
+            if let Some(sess) = &mut self.session {
+                let offset = sess.cursor.map(|p| Pt::new(p.x + (i as f32) * 16.0, p.y + (i as f32) * 16.0));
+                if sess.paste_image_layer(frame, offset) {
+                    added = true;
+                }
+            }
+        }
+        if added {
+            self.sync_image_layers();
+            self.notify_selection_state();
+        }
+        added
+    }
+
+    pub fn copy_text_keep_open(&mut self, txt: String) {
+        self.ocr_copied_flash = true;
+        if let Some(cb) = &self.on_copy_text_keep_open {
+            cb(txt);
+        } else {
+            let _ = veil_platform::clipboard::copy_text(&txt);
+        }
+    }
+
+    pub fn trigger_inline_ocr(&mut self) {
+        if self.ocr_busy {
+            return;
+        }
+        self.commit_inline_text();
+        let Some(sess) = &self.session else {
+            return;
+        };
+        if sess.crop.is_none() {
+            return;
+        }
+        self.ocr_drawer_visible = true;
+        self.ocr_error = None;
+        self.ocr_copied_flash = false;
+        let doc = sess.build_document();
+        if let Some(cb) = self.on_ocr_inline.clone() {
+            self.ocr_busy = true;
+            cb(doc);
+        } else {
+            let res = run_inline_ocr_sync(&doc, &self.ocr_config);
+            self.receive_ocr_result(res);
+        }
+    }
+
+    pub fn receive_ocr_result(&mut self, res: Result<String, String>) {
+        self.ocr_busy = false;
+        match res {
+            Ok(txt) => {
+                self.ocr_error = None;
+                self.ocr_text = txt.clone();
+                self.ocr_text_edit = TextEdit::new(&txt);
+                self.copy_text_keep_open(txt);
+            }
+            Err(err) => {
+                self.ocr_error = Some(err);
+                self.ocr_copied_flash = false;
+            }
+        }
+    }
+
     /// Scan the active crop for a QR code so a quick-copy `QR` pill appears when present.
-    /// Uses the background `on_qr_scan` worker when wired (daemon) so `Phase::Up` never stalls
-    /// the UI thread, falling back to synchronous scanning in headless tests.
     pub fn scan_qr_in_crop(&mut self) {
         let Some(session) = &mut self.session else {
             return;
@@ -289,11 +741,14 @@ impl OverlayState {
         let Some(session) = &self.session else {
             return;
         };
-        // Skip loupe updates completely when the loupe is not visible.
-        if !matches!(
-            session.phase,
-            SelectionPhase::Idle | SelectionPhase::DraggingNew { .. }
-        ) {
+        let picking = session.active_tool == Tool::Eyedropper
+            && session.phase == SelectionPhase::Selected;
+        if !picking
+            && !matches!(
+                session.phase,
+                SelectionPhase::Idle | SelectionPhase::DraggingNew { .. }
+            )
+        {
             return;
         }
         let Some((px, py, _)) = session.cursor_pixel() else {
@@ -303,17 +758,23 @@ impl OverlayState {
             return;
         }
         let mut buf = std::mem::take(&mut self.loupe_spare);
-        let (lw, lh) = build_loupe_raw_11x11_into(&session.frame, px as i32, py as i32, &mut buf);
+        let (lw, lh) = if let Some(xf) = &self.transformed_crop_frame
+            && let Some(crop) = session.crop
+            && let Some(cur) = session.cursor
+            && crop.contains(cur)
+        {
+            let ix = ((cur.x - crop.x) / crop.w.max(1.0) * xf.width as f32).floor() as i32;
+            let iy = ((cur.y - crop.y) / crop.h.max(1.0) * xf.height as f32).floor() as i32;
+            build_loupe_raw_11x11_into(xf, ix, iy, &mut buf)
+        } else {
+            build_loupe_raw_11x11_into(&session.frame, px as i32, py as i32, &mut buf)
+        };
         self.loupe_spare = self.loupe_pixels.replace(lw, lh, buf);
         self.last_loupe_px = Some((px, py));
     }
 
-    /// Synchronize local `redact_patches` for committed `Redact` and `SmartErase` annotations
-    /// grouped by connected overlapping components and composited through the exact same
-    /// [`veil_export::apply_pixel_annotations`] pipeline used by final CPU export (1:1 GPU/CPU
-    /// parity). The full-screen `screen_pixels` texture stays immutable on the GPU and is never
-    /// re-uploaded; `Spotlight` dimming is rendered directly as GPU quads in `add_spotlight_layer`.
     pub fn sync_redacts(&mut self) {
+        self.sync_transform_preview();
         let Some(session) = &self.session else {
             return;
         };
@@ -321,8 +782,13 @@ impl OverlayState {
             SelectionPhase::MovingAnnotation { index, .. }
             | SelectionPhase::ResizingAnnotation { index, .. }
                 if matches!(
-                    session.annotations.get(index),
-                    Some(Annotation::Redact { .. } | Annotation::SmartErase { .. })
+                    session.layers.get(index).map(|l| &l.annotation),
+                    Some(
+                        Annotation::Redact {
+                            kind: RedactKind::Pixelate { .. } | RedactKind::Blur { .. },
+                            ..
+                        } | Annotation::SmartErase { .. }
+                    )
                 ) =>
             {
                 Some(index)
@@ -336,11 +802,24 @@ impl OverlayState {
         }
         self.redact_patches.clear();
 
-        let frame = &session.frame;
+        let (frame, crop_offset, sx, sy): (&CaptureFrame, Pt, f32, f32) =
+            if let (Some(xf), Some(crop)) = (&self.transformed_crop_frame, session.crop)
+                && !session.transform.is_identity()
+            {
+                (
+                    xf,
+                    Pt::new(crop.x, crop.y),
+                    xf.width as f32 / crop.w.max(1.0),
+                    xf.height as f32 / crop.h.max(1.0),
+                )
+            } else {
+                let (mx, my) = session.monitor.scale_xy();
+                (&session.frame, Pt::new(0.0, 0.0), mx, my)
+            };
+
         let fw = frame.width;
         let fh = frame.height;
         let fwu = fw as usize;
-        let (sx, sy) = session.monitor.scale_xy();
 
         struct PixelItem {
             ann_idx: usize,
@@ -353,14 +832,39 @@ impl OverlayState {
         }
 
         let mut items: Vec<PixelItem> = Vec::new();
-        for (idx, ann) in session.annotations.iter().enumerate() {
-            if Some(idx) == exclude {
+        for (idx, layer) in session.layers.iter().enumerate() {
+            if !layer.visible || layer.opacity <= 0.001 || Some(idx) == exclude {
                 continue;
             }
-            if !matches!(ann, Annotation::Redact { .. } | Annotation::SmartErase { .. }) {
+            if !matches!(
+                &layer.annotation,
+                Annotation::Redact {
+                    kind: RedactKind::Pixelate { .. } | RedactKind::Blur { .. },
+                    ..
+                } | Annotation::SmartErase { .. }
+            ) {
                 continue;
             }
-            let scaled = scale_annotation_to_physical(ann, &session.monitor);
+            let scaled = match &layer.annotation {
+                Annotation::Redact { rect, kind } => Annotation::Redact {
+                    rect: RectF::new(
+                        (rect.x - crop_offset.x) * sx,
+                        (rect.y - crop_offset.y) * sy,
+                        rect.w * sx,
+                        rect.h * sy,
+                    ),
+                    kind: *kind,
+                },
+                Annotation::SmartErase { rect } => Annotation::SmartErase {
+                    rect: RectF::new(
+                        (rect.x - crop_offset.x) * sx,
+                        (rect.y - crop_offset.y) * sy,
+                        rect.w * sx,
+                        rect.h * sy,
+                    ),
+                },
+                _ => scale_annotation_to_physical(&layer.annotation, &session.monitor),
+            };
             let phys_rect = match &scaled {
                 Annotation::Redact { rect, .. } | Annotation::SmartErase { rect } => *rect,
                 _ => continue,
@@ -383,9 +887,6 @@ impl OverlayState {
             });
         }
 
-        // Partition into connected components (touching within 4 px, matching the 3 px boundary
-        // shell of `apply_smart_erase_union`) so overlapping Redact/SmartErase layers compose
-        // sequentially and never read stale original pixels underneath earlier erasures.
         let n = items.len();
         let mut visited = vec![false; n];
         let mut queue = Vec::with_capacity(n);
@@ -417,7 +918,6 @@ impl OverlayState {
                     }
                 }
             }
-            // Restore original z-order inside this connected component.
             members.sort_unstable();
 
             let mut ux0 = fw;
@@ -437,8 +937,6 @@ impl OverlayState {
                 continue;
             }
 
-            // Include 3 px exterior padding so `apply_smart_erase_union`'s median boundary filter
-            // sees the exact same exterior pixels as full-frame CPU export.
             const PAD: u32 = 3;
             let pad_x0 = ux0.saturating_sub(PAD);
             let pad_y0 = uy0.saturating_sub(PAD);
@@ -480,8 +978,8 @@ impl OverlayState {
             pixels.set(pw, ph, cropped);
             let patch_index = items[members[0]].ann_idx;
             let logical_rect = RectF::new(
-                ux0 as f32 / sx,
-                uy0 as f32 / sy,
+                crop_offset.x + ux0 as f32 / sx,
+                crop_offset.y + uy0 as f32 / sy,
                 pw as f32 / sx,
                 ph as f32 / sy,
             );
@@ -493,6 +991,21 @@ impl OverlayState {
         }
         self.rendered_redact_rev = session.redact_revision;
         self.rendered_redact_exclude = exclude;
+    }
+
+    pub fn sync_drawer_for_tool(&mut self, tool: Tool) {
+        if matches!(
+            self.active_drawer,
+            ToolbarDrawer::Transform | ToolbarDrawer::CleanFrame
+        ) {
+            return;
+        }
+        self.active_drawer = match tool {
+            Tool::Select | Tool::SmartErase | Tool::Eraser | Tool::Eyedropper => {
+                ToolbarDrawer::None
+            }
+            _ => ToolbarDrawer::ToolOptions,
+        };
     }
 
     pub fn commit_inline_text(&mut self) {
@@ -534,6 +1047,70 @@ impl OverlayState {
     }
 }
 
+pub fn decode_image_bytes(bytes: &[u8]) -> Option<Arc<CaptureFrame>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let frame = CaptureFrame::new(w, h, rgba.into_raw()).ok()?;
+    let max_dim = w.max(h);
+    if max_dim > 1600 {
+        let scale = 1600.0 / max_dim as f32;
+        let tw = ((w as f32 * scale).round() as u32).max(1);
+        let th = ((h as f32 * scale).round() as u32).max(1);
+        Some(Arc::new(veil_export::resize_frame_high_quality(&frame, tw, th)))
+    } else {
+        Some(Arc::new(frame))
+    }
+}
+
+pub fn run_inline_ocr_sync(doc: &Document, cfg: &veil_core::OcrConfig) -> Result<String, String> {
+    let Some(port) = veil_platform::ocr::ocr_from_config(cfg) else {
+        return Err(veil_platform::ocr::ocr_unavailable_hint(cfg));
+    };
+    let rendered = veil_export::render_document(doc).map_err(|e| e.to_string())?;
+    let png = veil_export::encode_image(&rendered, veil_core::ImageFormat::Png, 92)
+        .map_err(|e| e.to_string())?;
+    port.extract_text(&png).map_err(|e| e.to_string())
+}
+
+fn decode_thumb_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    (w > 0 && h > 0).then(|| (w, h, rgba.into_raw()))
+}
+
+pub fn load_ditox_thumbs_sync(limit: u32) -> Result<Vec<DitoxThumbRaw>, String> {
+    let entries = veil_platform::ditox_bridge::list_recent_images(limit)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let thumb_bytes = veil_platform::ditox_bridge::get_image_thumb(entry.id)
+            .or_else(|_| veil_platform::ditox_bridge::get_image_bytes(entry.id));
+        let (thumb_w, thumb_h, thumb_rgba) = thumb_bytes
+            .ok()
+            .and_then(|b| decode_thumb_rgba(&b))
+            .unwrap_or_else(|| (1, 1, vec![36, 40, 48, 255]));
+        out.push(DitoxThumbRaw {
+            id: entry.id,
+            width: entry.width.unwrap_or(thumb_w),
+            height: entry.height.unwrap_or(thumb_h),
+            source_app: entry.source_app,
+            thumb_w,
+            thumb_h,
+            thumb_rgba,
+        });
+    }
+    Ok(out)
+}
+
+pub fn fetch_ditox_image_sync(id: i64) -> Result<Arc<CaptureFrame>, String> {
+    let bytes = veil_platform::ditox_bridge::get_image_bytes(id)?;
+    decode_image_bytes(&bytes).ok_or_else(|| "failed decoding Ditox image".to_string())
+}
+
 fn cursor_for(state: &OverlayState) -> Cursor {
     let Some(session) = &state.session else {
         return Cursor::Crosshair;
@@ -549,6 +1126,8 @@ fn cursor_for(state: &OverlayState) -> Cursor {
         SelectionPhase::Selected => {
             if session.active_tool == Tool::Text {
                 Cursor::Text
+            } else if session.active_tool == Tool::Eyedropper {
+                Cursor::Crosshair
             } else if session.active_tool == Tool::Eraser {
                 if session.hovered_erasable().is_some() {
                     Cursor::Pointer
@@ -600,11 +1179,36 @@ fn handle_cursor(handle: Handle) -> Cursor {
     }
 }
 
-fn floating_shadow(mut elem: El, p: Palette) -> El {
+pub(crate) fn floating_shadow(mut elem: El, p: Palette) -> El {
     for s in p.floating() {
         elem = elem.box_shadow(s);
     }
     elem
+}
+
+fn scale_color_opacity(c: Rgba8, op: f32) -> Color {
+    let mut out = theme::rgba8_to_color(c);
+    out.a *= op.clamp(0.0, 1.0);
+    out
+}
+
+fn stroke_segments_shape(
+    mut shape: Shape,
+    segs: &[(Pt, Pt)],
+    crop: RectF,
+    width: f32,
+    color: Color,
+) -> Shape {
+    for &(a, b) in segs {
+        shape = shape.line(
+            [a.x - crop.x, a.y - crop.y],
+            [b.x - crop.x, b.y - crop.y],
+            width,
+            LineCap::Round,
+            color,
+        );
+    }
+    shape
 }
 
 fn build_vector_shape(
@@ -618,9 +1222,14 @@ fn build_vector_shape(
         cache.ensure(session, crop);
     }
     let mut cache_cursor = 0usize;
-    for (idx, ann) in session.annotations.iter().enumerate() {
-        if matches!(ann, Annotation::Freehand { .. } | Annotation::Highlighter { .. })
-            && let Some(cache) = guard.as_deref()
+    for (idx, layer) in session.layers.iter().enumerate() {
+        if !layer.visible || layer.opacity <= 0.001 {
+            continue;
+        }
+        if matches!(
+            layer.annotation,
+            Annotation::Freehand { .. } | Annotation::Highlighter { .. }
+        ) && let Some(cache) = guard.as_deref()
         {
             while cache_cursor < cache.entries.len() && cache.entries[cache_cursor].0 < idx {
                 cache_cursor += 1;
@@ -633,13 +1242,12 @@ fn build_vector_shape(
                 continue;
             }
         }
-        shape = push_annotation_shape(shape, ann, crop, true);
+        shape = push_annotation_shape(shape, &layer.annotation, crop, true, layer.opacity);
     }
     drop(guard);
     if let Some(draft) = &session.draft {
-        shape = push_annotation_shape(shape, draft, crop, false);
+        shape = push_annotation_shape(shape, draft, crop, false, 1.0);
     }
-    // Sleek Excalidraw-style swipe trail while dragging with the canvas Eraser tool.
     if let SelectionPhase::Erasing { trail, .. } = &session.phase
         && trail.len() >= 2
     {
@@ -667,7 +1275,9 @@ fn push_annotation_shape(
     ann: &Annotation,
     crop: RectF,
     is_complete: bool,
+    layer_opacity: f32,
 ) -> Shape {
+    let op = layer_opacity.clamp(0.0, 1.0);
     let local = |p: Pt| [p.x - crop.x, p.y - crop.y];
     match ann {
         Annotation::Arrow {
@@ -675,46 +1285,112 @@ fn push_annotation_shape(
             to,
             color,
             width,
+            double_headed,
+            dashed,
         } => {
-            let c = theme::rgba8_to_color(*color);
-            if let Some((shaft_end, head)) = arrow_geometry(*from, *to, *width) {
-                shape = shape.line(local(*from), local(shaft_end), *width, LineCap::Round, c);
-                shape = shape.fill(
-                    vec![local(head[0]), local(head[1]), local(head[2])],
-                    c,
-                );
+            let c = scale_color_opacity(*color, op);
+            if *double_headed {
+                if let Some((s0, s1, ha, hb)) = double_arrow_geometry(*from, *to, *width) {
+                    if *dashed {
+                        let segs = dash_polyline(
+                            &[s0, s1],
+                            false,
+                            (*width * 2.5).max(8.0),
+                            (*width * 1.8).max(6.0),
+                        );
+                        shape = stroke_segments_shape(shape, &segs, crop, *width, c);
+                    } else {
+                        shape = shape.line(local(s0), local(s1), *width, LineCap::Round, c);
+                    }
+                    shape = shape.fill(vec![local(ha[0]), local(ha[1]), local(ha[2])], c);
+                    shape = shape.fill(vec![local(hb[0]), local(hb[1]), local(hb[2])], c);
+                }
+            } else if let Some((shaft_end, head)) = arrow_geometry(*from, *to, *width) {
+                if *dashed {
+                    let segs = dash_polyline(
+                        &[*from, shaft_end],
+                        false,
+                        (*width * 2.5).max(8.0),
+                        (*width * 1.8).max(6.0),
+                    );
+                    shape = stroke_segments_shape(shape, &segs, crop, *width, c);
+                } else {
+                    shape = shape.line(local(*from), local(shaft_end), *width, LineCap::Round, c);
+                }
+                shape = shape.fill(vec![local(head[0]), local(head[1]), local(head[2])], c);
             }
         }
         Annotation::Rect {
             rect,
             color,
             width,
-            filled,
+            fill,
+            corner_radius,
+            dashed,
+            shape: shape_kind,
+        } => {
+            if rect.w >= 1.0 && rect.h >= 1.0 {
+                let poly = match shape_kind {
+                    ShapeKind::Rect => rounded_rect_polygon(*rect, *corner_radius),
+                    ShapeKind::Ellipse => ellipse_polygon(*rect, 48),
+                };
+                if poly.len() >= 3 {
+                    let mapped: Vec<[f32; 2]> = poly.iter().copied().map(local).collect();
+                    let c = scale_color_opacity(*color, op);
+                    match fill {
+                        FillStyle::Outline => {}
+                        FillStyle::Tinted => {
+                            let fill_c = Color {
+                                r: c.r,
+                                g: c.g,
+                                b: c.b,
+                                a: 0.19 * op,
+                            };
+                            shape = shape.fill(mapped.clone(), fill_c);
+                        }
+                        FillStyle::Solid => {
+                            shape = shape.fill(mapped, c);
+                            return shape;
+                        }
+                    }
+                    if *dashed {
+                        let segs = dash_polyline(
+                            &poly,
+                            true,
+                            (*width * 2.5).max(8.0),
+                            (*width * 1.8).max(6.0),
+                        );
+                        shape = stroke_segments_shape(shape, &segs, crop, *width, c);
+                    } else if *shape_kind == ShapeKind::Rect && *corner_radius <= 0.5 {
+                        let mut ring = mapped;
+                        ring.push(ring[0]);
+                        shape = shape.stroke(ring, *width, c);
+                    } else {
+                        shape = shape.stroke_with(mapped, true, *width, LineCap::Round, c);
+                    }
+                }
+            }
+        }
+        Annotation::Redact {
+            rect,
+            kind: RedactKind::Solid { color },
         } => {
             if rect.w >= 1.0 && rect.h >= 1.0 {
                 let p0 = [rect.x - crop.x, rect.y - crop.y];
                 let p1 = [rect.right() - crop.x, rect.y - crop.y];
                 let p2 = [rect.right() - crop.x, rect.bottom() - crop.y];
                 let p3 = [rect.x - crop.x, rect.bottom() - crop.y];
-                let c = theme::rgba8_to_color(*color);
-                if *filled {
-                    let fill_c = Color {
-                        r: c.r,
-                        g: c.g,
-                        b: c.b,
-                        a: 0.19,
-                    };
-                    shape = shape.fill(vec![p0, p1, p2, p3], fill_c);
-                }
-                shape = shape.stroke(vec![p0, p1, p2, p3, p0], *width, c);
+                let opaque = Rgba8::rgb(color.r, color.g, color.b);
+                shape = shape.fill(vec![p0, p1, p2, p3], theme::rgba8_to_color(opaque));
             }
         }
         Annotation::Freehand {
             points,
             color,
             width,
+            opacity: stroke_op,
         } => {
-            let c = theme::rgba8_to_color(*color);
+            let c = scale_color_opacity(*color, stroke_op * op);
             let outline = freehand_outline(points, *width, is_complete);
             if outline.len() >= 3 {
                 let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
@@ -726,14 +1402,9 @@ fn push_annotation_shape(
             points,
             color,
             width,
+            opacity: stroke_op,
         } => {
-            let base = theme::rgba8_to_color(*color);
-            let c = Color {
-                r: base.r,
-                g: base.g,
-                b: base.b,
-                a: 0.34,
-            };
+            let c = scale_color_opacity(*color, stroke_op * op);
             let outline = highlighter_outline(points, *width, is_complete);
             if outline.len() >= 3 {
                 let mapped: Vec<[f32; 2]> = outline.into_iter().map(local).collect();
@@ -747,8 +1418,7 @@ fn push_annotation_shape(
             radius,
             ..
         } => {
-            // Regular 24-gon approximating a crisp anti-aliased circle.
-            let c = theme::rgba8_to_color(*color);
+            let c = scale_color_opacity(*color, op);
             let center = local(*pos);
             let segments = 24;
             let mut pts = Vec::with_capacity(segments);
@@ -764,9 +1434,95 @@ fn push_annotation_shape(
         Annotation::Redact { .. }
         | Annotation::Text { .. }
         | Annotation::Spotlight { .. }
-        | Annotation::SmartErase { .. } => {}
+        | Annotation::SmartErase { .. }
+        | Annotation::Image { .. } => {}
     }
     shape
+}
+
+fn compute_toolbar_key(
+    state: &OverlayState,
+    session: &SelectionSession,
+    anchor: veil_core::geometry::ToolbarAnchor,
+    dark: bool,
+) -> (u32, u32, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dark.hash(&mut h);
+    (session.active_tool as u8).hash(&mut h);
+    session.active_color.r.hash(&mut h);
+    session.active_color.g.hash(&mut h);
+    session.active_color.b.hash(&mut h);
+    session.active_color.a.hash(&mut h);
+    session.stroke_width.to_bits().hash(&mut h);
+    session.multi_region_mode.hash(&mut h);
+    (session.multi_layout as u8).hash(&mut h);
+    session.region_count().hash(&mut h);
+    session.undo_stack.is_empty().hash(&mut h);
+    session.redo_stack.is_empty().hash(&mut h);
+    session.clean_frame.hash(&mut h);
+    (session.clean_frame_style.preset as u8).hash(&mut h);
+    session.clean_frame_style.padding.hash(&mut h);
+    session.clean_frame_style.corner_radius.hash(&mut h);
+    session.clean_frame_style.shadow.hash(&mut h);
+    session.clean_frame_style.custom_color.r.hash(&mut h);
+    session.clean_frame_style.custom_color.g.hash(&mut h);
+    session.clean_frame_style.custom_color.b.hash(&mut h);
+    session.detected_qr.is_some().hash(&mut h);
+    state.ocr_enabled.hash(&mut h);
+    state.upload_enabled.hash(&mut h);
+    state.syl_enabled.hash(&mut h);
+    (session.redact_mode as u8).hash(&mut h);
+    session.pixelate_block_px.hash(&mut h);
+    session.blur_radius.hash(&mut h);
+    session.arrow_double.hash(&mut h);
+    session.arrow_dashed.hash(&mut h);
+    (session.shape_kind as u8).hash(&mut h);
+    (session.rect_fill as u8).hash(&mut h);
+    session.rect_corner_radius.to_bits().hash(&mut h);
+    session.rect_dashed.hash(&mut h);
+    session.stroke_opacity.to_bits().hash(&mut h);
+    session.highlighter_opacity.to_bits().hash(&mut h);
+    (session.text_bg as u8).hash(&mut h);
+    session.text_mono.hash(&mut h);
+    session.text_size.to_bits().hash(&mut h);
+    session.step_radius.to_bits().hash(&mut h);
+    session.step_next_override.hash(&mut h);
+    session.spotlight_dim.to_bits().hash(&mut h);
+    (session.aspect_preset as u8).hash(&mut h);
+    session.transform.quarter_turns.hash(&mut h);
+    session.transform.flip_h.hash(&mut h);
+    match session.resize {
+        ImageResize::Original => 0u8.hash(&mut h),
+        ImageResize::ScalePercent(p) => {
+            1u8.hash(&mut h);
+            p.hash(&mut h);
+        }
+        ImageResize::Custom { width, height } => {
+            2u8.hash(&mut h);
+            width.hash(&mut h);
+            height.hash(&mut h);
+        }
+    }
+    session.layers.len().hash(&mut h);
+    session.selected_annotation.hash(&mut h);
+    session.annotations_rev.hash(&mut h);
+    state.layers_panel_open.hash(&mut h);
+    (state.active_drawer as u8).hash(&mut h);
+    state.color_picker_open.hash(&mut h);
+    state.custom_color.r.hash(&mut h);
+    state.custom_color.g.hash(&mut h);
+    state.custom_color.b.hash(&mut h);
+    state.ocr_drawer_visible.hash(&mut h);
+    state.ditox_installed.hash(&mut h);
+    state.ditox_available.hash(&mut h);
+    state.ditox_picker_open.hash(&mut h);
+    state.resize_w_edit.text.hash(&mut h);
+    state.resize_h_edit.text.hash(&mut h);
+    if let Some((hex, _)) = &session.picked_color_feedback {
+        hex.hash(&mut h);
+    }
+    (anchor.x.to_bits(), anchor.y.to_bits(), h.finish())
 }
 
 pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
@@ -800,14 +1556,15 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         .w_full()
         .h_full()
         .cursor(cursor_for(state))
+        .on_drop_files(|s: &mut OverlayState, paths, tx| {
+            tx.instant();
+            s.handle_drop_files(paths);
+        })
         .on_pointer_move_local(|s: &mut OverlayState, ev, tx| {
             s.notify_focus();
             let Some(session) = &mut s.session else {
                 return;
             };
-            // While a drag is active or button is pressed, `on_drag` handles the exact same
-            // motion event in this frame; return without setting `tx.live_only()` so we never
-            // suppress `on_drag`'s commit in the same action batch.
             if ev.pressing
                 || matches!(
                     session.phase,
@@ -823,6 +1580,17 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             }
             let pt = Pt::new(ev.x, ev.y);
             if session.phase == SelectionPhase::Selected {
+                if session.active_tool == Tool::Eyedropper {
+                    let prev_px = s.last_loupe_px;
+                    session.on_pointer_move(pt);
+                    s.refresh_loupe();
+                    if s.last_loupe_px != prev_px {
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                    return;
+                }
                 let prev_cursor = cursor_for(s);
                 let prev_hover = s.session.as_ref().map(|sess| {
                     (
@@ -850,7 +1618,6 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 }
                 return;
             }
-            // Idle: only commit when visual state (cursor pixel, snap target, or ruler) changes.
             let prev_px = s.last_loupe_px;
             let prev_win = session.hovered_window().map(|w| w.rect);
             let ruler_on = session.ruler_active || session.alt_held;
@@ -874,7 +1641,6 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             if d.phase == Phase::Down {
                 s.notify_focus();
             }
-            // If user starts clicking elsewhere while editing inline text, commit text first.
             if d.phase == Phase::Down
                 && s.session
                     .as_ref()
@@ -882,10 +1648,20 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             {
                 s.commit_inline_text();
             }
+            let mut copied_hex: Option<String> = None;
+            let mut picked_new_tool: Option<Tool> = None;
+            let mut need_resize_sync = false;
             if let Some(session) = &mut s.session {
+                let was_eyedropper = session.active_tool == Tool::Eyedropper;
                 match d.phase {
                     Phase::Down => {
                         session.on_drag_down(pt);
+                        if was_eyedropper
+                            && let Some((hex, _)) = &session.picked_color_feedback
+                        {
+                            copied_hex = Some(hex.clone());
+                            picked_new_tool = Some(session.active_tool);
+                        }
                         if session.editing_text_pos.is_some() {
                             s.text_edit = TextEdit::new("");
                             s.text_edit.focused = true;
@@ -900,9 +1676,19 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                         session.on_drag_up(pt, d.cancelled());
                         if was_selecting && !d.cancelled() {
                             s.scan_qr_in_crop();
+                            need_resize_sync = true;
                         }
                     }
                 }
+            }
+            if let Some(hex) = copied_hex {
+                s.copy_text_keep_open(hex);
+            }
+            if let Some(t) = picked_new_tool {
+                s.sync_drawer_for_tool(t);
+            }
+            if need_resize_sync {
+                s.sync_resize_edits();
             }
             if d.phase == Phase::Down || d.phase == Phase::Up {
                 s.notify_selection_state();
@@ -917,7 +1703,6 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             };
             tx.instant();
             if session.crop.is_none() {
-                // Idle hierarchy wheel: step between window -> visual boxes -> display.
                 let delta = if ev.dy < 0.0 { 1 } else { -1 };
                 session.step_snap_level(delta);
                 return true;
@@ -939,7 +1724,7 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 } else if session.crop.is_none()
                     || (session.last_crop_from_snap
                         && session.active_tool == Tool::Select
-                        && session.annotations.is_empty())
+                        && session.layers.is_empty())
                 {
                     session.select_fullscreen();
                     selected_full = true;
@@ -947,29 +1732,55 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
             }
             if selected_full {
                 s.scan_qr_in_crop();
+                s.sync_resize_edits();
             }
             s.notify_selection_state();
         })
         .on_secondary_press(|s: &mut OverlayState, _, tx| {
             tx.instant();
             s.notify_focus();
+            if s.color_picker_open {
+                s.color_picker_open = false;
+                return;
+            }
             let action = s.session.as_mut().and_then(SelectionSession::on_escape);
+            s.sync_transform_preview();
             s.notify_selection_state();
             s.sync_redacts();
             if let Some(act) = action {
                 s.emit(act);
             }
-        })
-        .child(
+        });
+
+    if session.transform.is_identity() {
+        root = root.child(
             el().key("frozen-screen")
                 .w_full()
                 .h_full()
                 .pixels_fit(&state.screen_pixels, SurfaceFit::Fill),
         );
+    } else {
+        root = root.child(
+            el().key("frozen-obsidian")
+                .w_full()
+                .h_full()
+                .fill(Color {
+                    r: 0.043,
+                    g: 0.051,
+                    b: 0.067,
+                    a: 1.0,
+                }),
+        );
+        if let Some(crop) = session.crop.filter(|c| !c.is_empty()) {
+            root = root.child(
+                el().key("transformed-screen")
+                    .pin(Some(crop.x), Some(crop.y), None, None)
+                    .size(crop.w.max(1.0), crop.h.max(1.0))
+                    .pixels_fit(&state.transformed_pixels, SurfaceFit::Fill),
+            );
+        }
+    }
 
-    // Local baked Redact / SmartErase component patches (`screen_pixels` stays immutable on GPU;
-    // any currently dragged pixel annotation is excluded inside `sync_redacts` so overlapping
-    // peers remain visible while dragging).
     for patch in &state.redact_patches {
         root = root.child(
             el().key(format!("redact-patch-{}", patch.index))
@@ -979,13 +1790,16 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         );
     }
 
-    // Veil layer: exact Y-band exterior quads around 1..N selected regions.
     let all_crops = session.all_crops();
     if let Some(crop) = session.crop.filter(|c| !c.is_empty()) {
         let union = session.union_crop().unwrap_or(crop);
         root = add_spotlight_layer(root, union, session);
-        root = add_veil_cutout_multi(root, &all_crops, vw, vh, veil);
-        root = add_annotation_layer(root, union, session, &state.stroke_cache, &state.text_edit, p);
+        if session.transform.is_identity() {
+            root = add_veil_cutout_multi(root, &all_crops, vw, vh, veil);
+        } else {
+            root = add_veil_cutout_multi(root, &[crop], vw, vh, veil);
+        }
+        root = add_annotation_layer(root, union, state, session, p);
         root = add_crop_chrome(root, crop, union, &all_crops, session, p);
         if matches!(
             session.phase,
@@ -995,47 +1809,42 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                 | SelectionPhase::ResizingAnnotation { .. }
                 | SelectionPhase::Erasing { .. }
         ) {
-            let extra_w = (if state.ocr_enabled { 66.0 } else { 0.0 })
-                + (if state.upload_enabled { 66.0 } else { 0.0 })
-                + (if state.syl_enabled { 66.0 } else { 0.0 })
-                + (if session.detected_qr.is_some() { 58.0 } else { 0.0 });
-            let anchor = place_toolbar(crop, BAR_W + extra_w, BAR_H, vw, vh);
-            let flags: u16 = u16::from(session.multi_region_mode)
-                | (u16::from(session.undo_stack.is_empty()) << 1)
-                | (u16::from(session.redo_stack.is_empty()) << 2)
-                | (u16::from(session.clean_frame) << 3)
-                | (u16::from(session.detected_qr.is_some()) << 4)
-                | (u16::from(state.ocr_enabled) << 5)
-                | (u16::from(state.upload_enabled) << 6)
-                | (u16::from(state.syl_enabled) << 7)
-                | (u16::from(dark) << 8)
-                | (u16::from(session.redact_mode == RedactMode::Blur) << 9);
-            let color_u32 = u32::from_le_bytes([
-                session.active_color.r,
-                session.active_color.g,
-                session.active_color.b,
-                session.active_color.a,
-            ]);
-            let toolbar_key = (
-                anchor.x.to_bits(),
-                anchor.y.to_bits(),
-                session.active_tool as u8,
-                color_u32,
-                session.stroke_width.to_bits(),
-                session.multi_layout as u8,
-                session.region_count(),
-                flags,
-            );
+            let extra_w = (if state.ocr_enabled { 58.0 } else { 0.0 })
+                + (if state.upload_enabled { 56.0 } else { 0.0 })
+                + (if state.syl_enabled { 56.0 } else { 0.0 })
+                + (if session.detected_qr.is_some() { 54.0 } else { 0.0 });
+            let effective_drawer =
+                if state.active_drawer == ToolbarDrawer::ToolOptions
+                    && overlay_panels::effective_options_tool(session).is_none()
+                {
+                    ToolbarDrawer::None
+                } else {
+                    state.active_drawer
+                };
+            let bar_w = (BAR_W + extra_w).min((vw - 16.0).max(400.0));
+            let bar_h = if effective_drawer != ToolbarDrawer::None {
+                BAR_H + BAR_DRAWER_EXTRA_H
+            } else {
+                BAR_H
+            };
+            let anchor = place_toolbar(crop, bar_w, bar_h, vw, vh);
+            let toolbar_key = compute_toolbar_key(state, session, anchor, dark);
             root = root.child(memo("action-bar", toolbar_key, || {
-                floating_toolbar(
-                    anchor,
-                    session,
-                    state.ocr_enabled,
-                    state.upload_enabled,
-                    state.syl_enabled,
-                    p,
-                )
+                floating_toolbar(anchor, state, session, p)
             }));
+        }
+
+        if state.layers_panel_open {
+            root = root.child(overlay_panels::layers_panel(state, session, vw, vh, p));
+        }
+        if state.ditox_picker_open {
+            root = root.child(overlay_panels::ditox_picker_panel(state, vw, vh, p));
+        }
+        if state.color_picker_open {
+            root = root.child(overlay_panels::color_picker_popover(state, vw, vh, p));
+        }
+        if state.ocr_drawer_visible {
+            root = root.child(overlay_panels::ocr_drawer(state, vw, vh, p));
         }
     } else {
         root = root.child(
@@ -1080,10 +1889,12 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     // Magnifying loupe during Idle or DraggingNew.
     let show_loupe = state.loupe_enabled
         && session.cursor.is_some()
-        && matches!(
-            session.phase,
-            SelectionPhase::Idle | SelectionPhase::DraggingNew { .. }
-        );
+        && ((session.active_tool == Tool::Eyedropper
+            && session.phase == SelectionPhase::Selected)
+            || matches!(
+                session.phase,
+                SelectionPhase::Idle | SelectionPhase::DraggingNew { .. }
+            ));
     if show_loupe
         && let (Some(cursor), Some((px, py, rgba))) = (session.cursor, session.cursor_pixel())
     {
@@ -1102,16 +1913,18 @@ pub fn view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     root
 }
 
-/// Pure-GPU Spotlight dimming inside `crop`: dims every pixel outside the spotlight rectangles
-/// with the exact same `108/255` dimming factor as `veil_export::apply_spotlights` without
-/// touching or re-uploading `screen_pixels`.
 fn add_spotlight_layer(mut root: El, crop: RectF, session: &SelectionSession) -> El {
     let mut spots: Vec<RectF> = Vec::new();
-    for ann in &session.annotations {
-        if let Annotation::Spotlight { rect } = ann
+    let mut max_dim = 0.0f32;
+    for layer in &session.layers {
+        if !layer.visible || layer.opacity <= 0.001 {
+            continue;
+        }
+        if let Annotation::Spotlight { rect, dim_opacity } = layer.annotation
             && !rect.is_empty()
         {
             spots.push(RectF::new(rect.x - crop.x, rect.y - crop.y, rect.w, rect.h));
+            max_dim = max_dim.max(dim_opacity * layer.opacity);
         }
     }
     if spots.is_empty() {
@@ -1121,7 +1934,7 @@ fn add_spotlight_layer(mut root: El, crop: RectF, session: &SelectionSession) ->
         r: 0.0,
         g: 0.0,
         b: 0.0,
-        a: 147.0 / 255.0,
+        a: max_dim.clamp(0.05, 0.95),
     };
     let quads = compute_veil_quads(&spots, crop.w, crop.h);
     for (i, q) in quads.into_iter().enumerate() {
@@ -1138,26 +1951,109 @@ fn add_spotlight_layer(mut root: El, crop: RectF, session: &SelectionSession) ->
 fn add_annotation_layer(
     mut root: El,
     crop: RectF,
+    state: &OverlayState,
     session: &SelectionSession,
-    stroke_cache: &Mutex<StrokeAreaCache>,
-    text_edit: &TextEdit,
     p: Palette,
 ) -> El {
-    let shape = build_vector_shape(session, crop, stroke_cache);
-    if !shape.is_empty() {
-        root = root.child(
-            canvas(shape)
-                .key("annotations-canvas")
-                .pin(Some(crop.x), Some(crop.y), None, None)
-                .size(crop.w.max(1.0), crop.h.max(1.0))
-                .clip_rounded(0.0),
-        );
+    let has_image_layers = session
+        .layers
+        .iter()
+        .any(|l| l.visible && matches!(l.annotation, Annotation::Image { .. }));
+
+    if !has_image_layers {
+        let shape = build_vector_shape(session, crop, &state.stroke_cache);
+        if !shape.is_empty() {
+            root = root.child(
+                canvas(shape)
+                    .key("annotations-canvas")
+                    .pin(Some(crop.x), Some(crop.y), None, None)
+                    .size(crop.w.max(1.0), crop.h.max(1.0))
+                    .clip_rounded(0.0),
+            );
+        }
+    } else {
+        // True Z-order chunking when pasted/dropped Image layers interleave with vectors/text.
+        let mut chunk_shape = Shape::new();
+        let mut chunk_id = 0usize;
+        let flush_shape = |r: El, sh: &mut Shape, cid: &mut usize| -> El {
+            let cur = std::mem::take(sh);
+            if cur.is_empty() {
+                return r;
+            }
+            let out = r.child(
+                canvas(cur)
+                    .key(format!("annotations-canvas-{cid}"))
+                    .pin(Some(crop.x), Some(crop.y), None, None)
+                    .size(crop.w.max(1.0), crop.h.max(1.0))
+                    .clip_rounded(0.0),
+            );
+            *cid += 1;
+            out
+        };
+        for layer in &session.layers {
+            if !layer.visible || layer.opacity <= 0.001 {
+                continue;
+            }
+            if let Annotation::Image {
+                rect, opacity, ..
+            } = &layer.annotation
+                && !rect.is_empty()
+            {
+                root = flush_shape(root, &mut chunk_shape, &mut chunk_id);
+                if let Some((_, pix)) = state
+                    .image_layer_pixels
+                    .iter()
+                    .find(|(id, _)| *id == layer.id)
+                {
+                    let eff_op = (*opacity * layer.opacity).clamp(0.0, 1.0);
+                    root = root.child(
+                        el().key(format!("layer-img-{}", layer.id))
+                            .pin(Some(rect.x), Some(rect.y), None, None)
+                            .size(rect.w.max(1.0), rect.h.max(1.0))
+                            .opacity(eff_op)
+                            .pixels_fit(pix, SurfaceFit::Fill),
+                    );
+                }
+            } else {
+                chunk_shape = push_annotation_shape(
+                    chunk_shape,
+                    &layer.annotation,
+                    crop,
+                    true,
+                    layer.opacity,
+                );
+            }
+        }
+        if let Some(draft) = &session.draft {
+            chunk_shape = push_annotation_shape(chunk_shape, draft, crop, false, 1.0);
+        }
+        if let SelectionPhase::Erasing { trail, .. } = &session.phase
+            && trail.len() >= 2
+        {
+            let outline = freehand_outline(trail, 5.0, false);
+            if outline.len() >= 3 {
+                let mapped: Vec<[f32; 2]> = outline
+                    .into_iter()
+                    .map(|pt| [pt.x - crop.x, pt.y - crop.y])
+                    .collect();
+                let path = Path::new().polygon(mapped);
+                chunk_shape = chunk_shape.fill_path(
+                    &path,
+                    Color {
+                        r: 0.90,
+                        g: 0.34,
+                        b: 0.36,
+                        a: 0.48,
+                    },
+                );
+            }
+        }
+        root = flush_shape(root, &mut chunk_shape, &mut chunk_id);
     }
 
-    // Live draft dashed box while dragging Redact, Spotlight, or SmartErase.
     if let Some(
         Annotation::Redact { rect, .. }
-        | Annotation::Spotlight { rect }
+        | Annotation::Spotlight { rect, .. }
         | Annotation::SmartErase { rect },
     ) = &session.draft
         && !rect.is_empty()
@@ -1177,16 +2073,19 @@ fn add_annotation_layer(
         );
     }
 
-    // Live lightweight dashed preview while moving or resizing a Redact / SmartErase annotation
-    // so dragging runs at full refresh rate and re-bakes its local patch once on release.
     let active_px_idx = match session.phase {
         SelectionPhase::MovingAnnotation { index, .. }
         | SelectionPhase::ResizingAnnotation { index, .. } => Some(index),
         _ => None,
     };
     if let Some(index) = active_px_idx
-        && let Some(Annotation::Redact { rect, .. } | Annotation::SmartErase { rect }) =
-            session.annotations.get(index)
+        && let Some(
+            Annotation::Redact {
+                rect,
+                kind: RedactKind::Pixelate { .. } | RedactKind::Blur { .. },
+            }
+            | Annotation::SmartErase { rect },
+        ) = session.layers.get(index).map(|l| &l.annotation)
         && !rect.is_empty()
     {
         root = root.child(
@@ -1204,19 +2103,18 @@ fn add_annotation_layer(
         );
     }
 
-    // Step numbers & Text annotations pinned inside a crop-clipped container so elements
-    // dragged past the crop edge clip visually 1:1 with the exported PNG.
     let mut overlay_texts = el()
         .key("annotations-text-layer")
         .pin(Some(crop.x), Some(crop.y), None, None)
         .size(crop.w.max(1.0), crop.h.max(1.0))
         .clip_rounded(0.0);
     let mut has_overlay_texts = false;
-    for (idx, ann) in session.annotations.iter().enumerate() {
-        if session.editing_text_index == Some(idx) {
+    for (idx, layer) in session.layers.iter().enumerate() {
+        if !layer.visible || layer.opacity <= 0.001 || session.editing_text_index == Some(idx) {
             continue;
         }
-        match ann {
+        let op = layer.opacity.clamp(0.0, 1.0);
+        match &layer.annotation {
             Annotation::Step {
                 pos,
                 number,
@@ -1226,6 +2124,8 @@ fn add_annotation_layer(
                 has_overlay_texts = true;
                 let d = *radius * 2.0;
                 let style = TextStyle::new((*radius * 1.05).clamp(11.0, 24.0), 600.0).lh(d);
+                let mut fg = theme::contrasting_ink(*color);
+                fg.a *= op;
                 let badge = row()
                     .key(format!("step-num-{idx}"))
                     .pin(
@@ -1236,11 +2136,7 @@ fn add_annotation_layer(
                     )
                     .size(d, d)
                     .center()
-                    .child(
-                        text(number.to_string())
-                            .font(style)
-                            .color(theme::contrasting_ink(*color)),
-                    );
+                    .child(text(number.to_string()).font(style).color(fg));
                 overlay_texts = overlay_texts.child(badge);
             }
             Annotation::Text {
@@ -1249,32 +2145,47 @@ fn add_annotation_layer(
                 color,
                 size,
                 bg,
+                mono,
             } => {
                 has_overlay_texts = true;
-                let style = TextStyle::new(*size, 600.0).lh((*size * 1.25).round());
+                let mut style = TextStyle::new(*size, 600.0).lh((*size * 1.25).round());
+                if *mono {
+                    style = style.family(Family::Mono);
+                }
+                let padded = *bg != TextBg::None;
+                let ink = match bg {
+                    TextBg::None | TextBg::DarkPill => scale_color_opacity(*color, op),
+                    TextBg::TintedPill => {
+                        let mut c = theme::contrasting_ink(*color);
+                        c.a *= op;
+                        c
+                    }
+                };
                 let mut label = el()
                     .key(format!("ann-text-{idx}"))
                     .pin(
-                        Some(pos.x - crop.x - if *bg { 8.0 } else { 0.0 }),
-                        Some(pos.y - crop.y - if *bg { 5.0 } else { 0.0 }),
+                        Some(pos.x - crop.x - if padded { 8.0 } else { 0.0 }),
+                        Some(pos.y - crop.y - if padded { 5.0 } else { 0.0 }),
                         None,
                         None,
                     )
-                    .px(if *bg { 8.0 } else { 0.0 })
-                    .py(if *bg { 5.0 } else { 0.0 })
+                    .px(if padded { 8.0 } else { 0.0 })
+                    .py(if padded { 5.0 } else { 0.0 })
                     .radius(theme::RADIUS_CONTROL)
-                    .child(
-                        text(content)
-                            .font(style)
-                            .color(theme::rgba8_to_color(*color)),
-                    );
-                if *bg {
-                    label = label.fill(Color {
-                        r: 0.055,
-                        g: 0.055,
-                        b: 0.063,
-                        a: 0.82,
-                    });
+                    .child(text(content).font(style).color(ink));
+                match bg {
+                    TextBg::None => {}
+                    TextBg::DarkPill => {
+                        label = label.fill(Color {
+                            r: 0.055,
+                            g: 0.055,
+                            b: 0.063,
+                            a: 0.82 * op,
+                        });
+                    }
+                    TextBg::TintedPill => {
+                        label = label.fill(scale_color_opacity(*color, op));
+                    }
                 }
                 overlay_texts = overlay_texts.child(label);
             }
@@ -1285,25 +2196,23 @@ fn add_annotation_layer(
         root = root.child(overlay_texts);
     }
 
-    // Unified Select-mode hover / selection / resize / drag preview outlines for all component types.
     root = add_component_outlines(root, session, p);
 
-    // Inline TextEdit directly on the canvas (new placement or double-click in-place edit).
     if let Some(pos) = session.editing_text_pos {
-        let (size, edit_color) = session
+        let (size, edit_color, mono) = session
             .editing_text_index
-            .and_then(|idx| session.annotations.get(idx))
-            .and_then(|ann| match ann {
-                Annotation::Text { size, color, .. } => Some((*size, *color)),
+            .and_then(|idx| session.layers.get(idx))
+            .and_then(|l| match l.annotation {
+                Annotation::Text {
+                    size, color, mono, ..
+                } => Some((size, color, mono)),
                 _ => None,
             })
-            .unwrap_or_else(|| {
-                (
-                    (session.stroke_width * 3.8 + 6.0).clamp(14.0, 40.0),
-                    session.active_color,
-                )
-            });
-        let style = TextStyle::new(size, 600.0).lh((size * 1.25).round());
+            .unwrap_or((session.text_size, session.active_color, session.text_mono));
+        let mut style = TextStyle::new(size, 600.0).lh((size * 1.25).round());
+        if mono {
+            style = style.family(Family::Mono);
+        }
         root = root.child(
             el().key("inline-text-box")
                 .pin(Some(pos.x - 8.0), Some(pos.y - 5.0), None, None)
@@ -1319,7 +2228,7 @@ fn add_annotation_layer(
                 })
                 .border(1.5, p.stormlight)
                 .child(
-                    text_input(text_edit, style)
+                    text_input(&state.text_edit, style)
                         .key("inline-text-input")
                         .label("Annotation text")
                         .color(theme::rgba8_to_color(edit_color))
@@ -1372,7 +2281,7 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
     // 1. Selected / actively moving / resizing component: solid Stormlight frame + interactive handles.
     if let Some(idx) = active_idx
         && session.editing_text_index != Some(idx)
-        && let Some(ann) = session.annotations.get(idx)
+        && let Some(ann) = session.layers.get(idx).map(|l| &l.annotation)
     {
         let is_arrow = matches!(ann, Annotation::Arrow { .. });
         let raw = annotation_bounds(ann);
@@ -1459,7 +2368,7 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
     // 2. Hovered (unselected) component in Select mode: dashed Stormlight preview + kind pill.
     if let Some(idx) = hover_idx
         && Some(idx) != active_idx
-        && let Some(ann) = session.annotations.get(idx)
+        && let Some(ann) = session.layers.get(idx).map(|l| &l.annotation)
     {
         let raw = annotation_bounds(ann);
         let pad = 4.0;
@@ -1502,7 +2411,7 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
     let garnet = theme::rgba8_to_color(PALETTE_6[0]);
     if let SelectionPhase::Erasing { pending, .. } = &session.phase {
         for (pos, &idx) in pending.iter().enumerate() {
-            let Some(ann) = session.annotations.get(idx) else {
+            let Some(ann) = session.layers.get(idx).map(|l| &l.annotation) else {
                 continue;
             };
             let raw = annotation_bounds(ann);
@@ -1546,7 +2455,7 @@ fn add_component_outlines(mut root: El, session: &SelectionSession, p: Palette) 
     } else if session.active_tool == Tool::Eraser
         && session.phase == SelectionPhase::Selected
         && let Some(idx) = session.hovered_erasable()
-        && let Some(ann) = session.annotations.get(idx)
+        && let Some(ann) = session.layers.get(idx).map(|l| &l.annotation)
     {
         let raw = annotation_bounds(ann);
         let pad = 4.0;
@@ -1707,16 +2616,61 @@ fn add_crop_chrome(
     }
 
     // Optional Clean Frame outer halo preview indicator when toggled (`K`).
+    let (vw, vh) = session.view_size();
     if session.clean_frame {
-        let pad = (session.clean_frame_padding as f32).min(24.0);
-        root = root.child(
-            el().key("clean-frame-preview")
-                .pin(Some((crop.x - pad).max(0.0)), Some((crop.y - pad).max(0.0)), None, None)
-                .size(crop.w + pad * 2.0, crop.h + pad * 2.0)
-                .radius(8.0)
-                .border(1.0, p.stormlight)
-                .border_dash(4.0, 4.0),
-        );
+        let style = session.clean_frame_style;
+        let pad = (style.padding as f32).min(24.0);
+        let x0 = (crop.x - pad).max(0.0);
+        let y0 = (crop.y - pad).max(0.0);
+        let x1 = (crop.right() + pad).min(vw);
+        let y1 = (crop.bottom() + pad).min(vh);
+        if style.preset == FramePreset::None {
+            root = root.child(
+                el().key("clean-frame-preview")
+                    .pin(Some(x0), Some(y0), None, None)
+                    .size((x1 - x0).max(1.0), (y1 - y0).max(1.0))
+                    .radius((style.corner_radius as f32).max(2.0))
+                    .border(1.0, p.stormlight)
+                    .border_dash(4.0, 4.0),
+            );
+        } else {
+            let (tl, br) = match style.preset {
+                FramePreset::Custom => {
+                    let c = style.custom_color;
+                    (
+                        [c.r, c.g, c.b],
+                        [
+                            c.r.saturating_sub(14),
+                            c.g.saturating_sub(14),
+                            c.b.saturating_sub(14),
+                        ],
+                    )
+                }
+                other => other.swatch_rgb(),
+            };
+            let c0 = theme::rgba8_to_color(Rgba8::rgb(tl[0], tl[1], tl[2]));
+            let c1 = theme::rgba8_to_color(Rgba8::rgb(br[0], br[1], br[2]));
+            let strips = compute_veil_quads(
+                &[RectF::new(crop.x - x0, crop.y - y0, crop.w, crop.h)],
+                (x1 - x0).max(1.0),
+                (y1 - y0).max(1.0),
+            );
+            for (i, q) in strips.into_iter().enumerate() {
+                root = root.child(
+                    el().key(format!("clean-frame-strip-{i}"))
+                        .pin(Some(x0 + q.x), Some(y0 + q.y), None, None)
+                        .size(q.w, q.h)
+                        .linear_gradient(135.0, [(0.0, c0), (1.0, c1)]),
+                );
+            }
+            root = root.child(
+                el().key("clean-frame-preview")
+                    .pin(Some(x0), Some(y0), None, None)
+                    .size((x1 - x0).max(1.0), (y1 - y0).max(1.0))
+                    .radius((style.corner_radius as f32).min(12.0))
+                    .border(1.0, p.stormlight.alpha(0.65)),
+            );
+        }
     }
 
     // Determine whether Select mode is currently targeting the crop region (vs a component).
@@ -1781,15 +2735,14 @@ fn add_crop_chrome(
     }
 
     // Tabular mono physical `W x H` dimension badge (+ multi/aspect/scale/clean-frame/region hints).
-    let display_rect = if multi && session.multi_layout == MultiLayout::Spatial {
-        union
+    let (out_w, out_h) = if multi && session.multi_layout == MultiLayout::Spatial {
+        let phys = session.monitor.logical_to_physical(union);
+        (phys.width.max(1), phys.height.max(1))
     } else {
-        crop
+        session.output_pixel_dims()
     };
-    let phys = session.monitor.logical_to_physical(display_rect);
-    let (vw, vh) = session.view_size();
-    let badge_pos = place_dimension_badge(crop, BADGE_W + 64.0, BADGE_H, vw, vh);
-    let mut label = format!("{} × {}", phys.width.max(1), phys.height.max(1));
+    let badge_pos = place_dimension_badge(crop, BADGE_W + 96.0, BADGE_H, vw, vh);
+    let mut label = format!("{out_w} × {out_h}");
     if multi {
         label.push_str(&format!(
             " · {} regions ({})",
@@ -1800,11 +2753,18 @@ fn add_crop_chrome(
     if session.aspect_preset != AspectPreset::Free {
         label.push_str(&format!(" · {}", session.aspect_preset.label()));
     }
-    if session.export_scale != ExportScale::Native {
+    if session.resize != ImageResize::Original {
+        label.push_str(&format!(" · {}", session.resize.label()));
+    } else if session.export_scale != ExportScale::Native {
         label.push_str(&format!(" · {}", session.export_scale.label()));
     }
     if session.clean_frame {
         label.push_str(" · FRAME");
+    }
+    if let Some((hex, _)) = &session.picked_color_feedback
+        && session.active_tool == Tool::Eyedropper
+    {
+        label.push_str(&format!(" · Picked {hex}"));
     }
     if let Some(h) = active_region_handle {
         if h == Handle::Move {
@@ -1853,6 +2813,7 @@ fn tool_icon(tool: Tool) -> &'static Icon {
         Tool::Step => &theme::ICON_STEP,
         Tool::Spotlight => &theme::ICON_SPOTLIGHT,
         Tool::SmartErase => &theme::ICON_HEAL,
+        Tool::Eyedropper => &theme::ICON_EYEDROPPER,
         Tool::Eraser => &theme::ICON_ERASE,
     }
 }
@@ -1868,8 +2829,8 @@ fn tool_button(tool: Tool, active: bool, p: Palette) -> El {
         .help(tool.tooltip())
         .help_keys([tool.key_hint()])
         .h(28.0)
-        .px(6.0)
-        .gap(4.0)
+        .px(5.0)
+        .gap(3.0)
         .center()
         .radius(theme::RADIUS_CONTROL)
         .fill(fill)
@@ -1882,6 +2843,7 @@ fn tool_button(tool: Tool, active: bool, p: Palette) -> El {
             if let Some(session) = &mut s.session {
                 session.select_tool(tool);
             }
+            s.sync_drawer_for_tool(tool);
         })
         .child(icon(tool_icon(tool), 14.0).color(fg))
         .child(text(tool.key_hint()).font(theme::KEYCAP).color(p.ink_muted))
@@ -1988,22 +2950,18 @@ fn action_button(
     btn
 }
 
-#[allow(clippy::too_many_arguments)]
 fn floating_toolbar(
     anchor: veil_core::geometry::ToolbarAnchor,
+    state: &OverlayState,
     session: &SelectionSession,
-    ocr_enabled: bool,
-    upload_enabled: bool,
-    syl_enabled: bool,
     p: Palette,
 ) -> El {
-    // Row 1: Select + 9 tools + Redact/Multi pills + Undo/Redo + Multi + Clean Frame + Scroll + Record
     let mut tools_row = row()
         .key("toolbar-tools")
         .w_full()
         .h(32.0)
         .px(6.0)
-        .gap(3.0)
+        .gap(2.0)
         .center_y()
         .child(tool_button(
             Tool::Select,
@@ -2012,37 +2970,6 @@ fn floating_toolbar(
         ));
     for tool in Tool::ALL_DRAW {
         tools_row = tools_row.child(tool_button(tool, session.active_tool == tool, p));
-    }
-
-    if session.active_tool == Tool::Redact {
-        let mode_label = match session.redact_mode {
-            RedactMode::Pixelate => "Pix",
-            RedactMode::Blur => "Blur",
-        };
-        tools_row = tools_row.child(
-            row()
-                .key("btn-redact-mode")
-                .role("button")
-                .label("Redact mode")
-                .help("Toggle Pixelate / Gaussian Blur redaction")
-                .help_keys(["Tab"])
-                .h(22.0)
-                .px(6.0)
-                .gap(4.0)
-                .center()
-                .radius(theme::RADIUS_CONTROL)
-                .fill(p.well)
-                .border(1.0, p.stormlight)
-                .cursor(Cursor::Pointer)
-                .on_press_tx(|s: &mut OverlayState, tx| {
-                    tx.instant();
-                    if let Some(sess) = &mut s.session {
-                        sess.toggle_redact_mode();
-                    }
-                })
-                .child(text(mode_label).font(theme::MONO_READOUT).color(p.stormlight))
-                .child(keycap("Tab", p)),
-        );
     }
 
     tools_row = tools_row
@@ -2074,7 +3001,7 @@ fn floating_toolbar(
                 .help("Cycle Spatial / Row / Column layout")
                 .help_keys(["Tab"])
                 .h(22.0)
-                .px(6.0)
+                .px(5.0)
                 .gap(4.0)
                 .center()
                 .radius(theme::RADIUS_CONTROL)
@@ -2092,6 +3019,7 @@ fn floating_toolbar(
         );
     }
 
+    let layer_count = session.layers.len();
     tools_row = tools_row
         .child(small_icon_btn(
             "btn-undo",
@@ -2107,7 +3035,10 @@ fn floating_toolbar(
                 if let Some(sess) = &mut s.session {
                     sess.undo();
                 }
+                s.sync_transform_preview();
+                s.sync_image_layers();
                 s.sync_redacts();
+                s.sync_resize_edits();
             },
         ))
         .child(small_icon_btn(
@@ -2124,25 +3055,58 @@ fn floating_toolbar(
                 if let Some(sess) = &mut s.session {
                     sess.redo();
                 }
+                s.sync_transform_preview();
+                s.sync_image_layers();
                 s.sync_redacts();
+                s.sync_resize_edits();
             },
         ))
-        .child(small_icon_btn(
-            "btn-clean-frame",
-            "Clean Frame",
-            "Wrap screenshot in padded card with shadow",
-            &["K"],
-            &theme::ICON_FRAME,
-            session.clean_frame,
-            false,
-            p,
-            |s, tx| {
-                tx.instant();
-                if let Some(sess) = &mut s.session {
-                    sess.toggle_clean_frame();
-                }
-            },
-        ))
+        .child(
+            row()
+                .key("btn-layers")
+                .role("button")
+                .label("Layers")
+                .help("Toggle ordered Layers panel")
+                .help_keys(["Alt", "L"])
+                .h(28.0)
+                .px(6.0)
+                .gap(4.0)
+                .center()
+                .radius(theme::RADIUS_CONTROL)
+                .fill(if state.layers_panel_open {
+                    p.active
+                } else {
+                    p.surface
+                })
+                .hover(p.raised)
+                .border(
+                    1.0,
+                    if state.layers_panel_open {
+                        p.stormlight
+                    } else {
+                        p.surface
+                    },
+                )
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|s: &mut OverlayState, tx| {
+                    tx.instant();
+                    s.layers_panel_open = !s.layers_panel_open;
+                })
+                .child(icon(&theme::ICON_LAYERS, 14.0).color(if state.layers_panel_open {
+                    p.stormlight
+                } else {
+                    p.ink
+                }))
+                .child(
+                    text(format!("{layer_count}"))
+                        .font(theme::KEYCAP)
+                        .color(if state.layers_panel_open {
+                            p.stormlight
+                        } else {
+                            p.ink_muted
+                        }),
+                ),
+        )
         .child(small_icon_btn(
             "btn-scroll",
             "Scrolling Capture",
@@ -2187,7 +3151,7 @@ fn floating_toolbar(
                 .help("Record selected region as animated GIF")
                 .help_keys(["Ctrl", "G"])
                 .h(22.0)
-                .px(6.0)
+                .px(5.0)
                 .center()
                 .radius(theme::RADIUS_CONTROL)
                 .fill(p.well)
@@ -2207,13 +3171,12 @@ fn floating_toolbar(
                 .child(text("GIF").font(theme::KEYCAP).color(p.ink)),
         );
 
-    // Row 2: 6-color palette + S/M/L stroke presets + QR/Syl/OCR/Upload + Copy/Save/Pin/Cancel
     let mut style_row = row()
         .key("toolbar-actions")
         .w_full()
         .h(34.0)
         .px(6.0)
-        .gap(5.0)
+        .gap(4.0)
         .center_y();
 
     const COLOR_NAMES: [&str; 6] = [
@@ -2248,6 +3211,50 @@ fn floating_toolbar(
                 }),
         );
     }
+
+    let custom_active = !PALETTE_6.contains(&session.active_color);
+    let custom_swatch = if custom_active {
+        session.active_color
+    } else {
+        state.custom_color
+    };
+    style_row = style_row.child(
+        row()
+            .key("color-custom")
+            .role("button")
+            .label("Custom Color")
+            .help("Open custom HSV & Hex color picker")
+            .size(18.0, 16.0)
+            .center()
+            .radius(3.0)
+            .fill(theme::rgba8_to_color(custom_swatch))
+            .border(
+                if custom_active || state.color_picker_open {
+                    2.0
+                } else {
+                    1.0
+                },
+                if custom_active || state.color_picker_open {
+                    p.stormlight
+                } else {
+                    p.border
+                },
+            )
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|s: &mut OverlayState, tx| {
+                tx.instant();
+                if s.color_picker_open && !s.picker_target_clean_frame {
+                    s.color_picker_open = false;
+                } else {
+                    s.open_color_picker(false);
+                }
+            })
+            .child(
+                text("+")
+                    .font(theme::KEYCAP)
+                    .color(theme::contrasting_ink(custom_swatch)),
+            ),
+    );
 
     style_row = style_row.child(el().w(1.0).h(16.0).fill(p.separator));
     const STROKE_TIPS: [&str; 3] = [
@@ -2284,7 +3291,57 @@ fn floating_toolbar(
         );
     }
 
-    style_row = style_row.child(spacer());
+    let xform_active = state.active_drawer == ToolbarDrawer::Transform
+        || !session.transform.is_identity()
+        || session.resize != ImageResize::Original;
+    let frame_active =
+        state.active_drawer == ToolbarDrawer::CleanFrame || session.clean_frame;
+
+    style_row = style_row
+        .child(el().w(1.0).h(16.0).fill(p.separator))
+        .child(small_icon_btn(
+            "btn-transform",
+            "Photo Transform & Resize",
+            "Rotate ([ / ]), flip, lock aspect, or resize output",
+            &["]", "["],
+            &theme::ICON_RESIZE,
+            xform_active,
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                s.sync_resize_edits();
+                s.active_drawer = if s.active_drawer == ToolbarDrawer::Transform {
+                    ToolbarDrawer::None
+                } else {
+                    ToolbarDrawer::Transform
+                };
+            },
+        ))
+        .child(small_icon_btn(
+            "btn-clean-frame",
+            "Clean Frame",
+            "Wrap screenshot in gradient/custom card with shadow",
+            &["K"],
+            &theme::ICON_FRAME,
+            frame_active,
+            false,
+            p,
+            |s, tx| {
+                tx.instant();
+                if s.active_drawer == ToolbarDrawer::CleanFrame {
+                    s.active_drawer = ToolbarDrawer::None;
+                } else {
+                    s.active_drawer = ToolbarDrawer::CleanFrame;
+                    if let Some(sess) = &mut s.session
+                        && !sess.clean_frame
+                    {
+                        sess.toggle_clean_frame();
+                    }
+                }
+            },
+        ))
+        .child(spacer());
 
     if session.detected_qr.is_some() {
         style_row = style_row.child(action_button(
@@ -2358,7 +3415,7 @@ fn floating_toolbar(
             },
         ));
 
-    if syl_enabled {
+    if state.syl_enabled {
         style_row = style_row.child(action_button(
             "btn-syl",
             &theme::ICON_SYL,
@@ -2378,27 +3435,24 @@ fn floating_toolbar(
         ));
     }
 
-    if ocr_enabled {
+    if state.ocr_enabled {
         style_row = style_row.child(action_button(
             "btn-ocr",
             &theme::ICON_OCR,
             "OCR",
             "^O",
-            "Extract text from screenshot via OCR",
+            "Extract text offline & open OCR drawer",
             &["Ctrl", "O"],
-            false,
+            state.ocr_drawer_visible,
             p,
             |s, tx| {
                 tx.instant();
-                s.commit_inline_text();
-                if let Some(action) = s.session.as_ref().map(SelectionSession::confirm_ocr) {
-                    s.emit(action);
-                }
+                s.trigger_inline_ocr();
             },
         ));
     }
 
-    if upload_enabled {
+    if state.upload_enabled {
         style_row = style_row.child(action_button(
             "btn-upload",
             &theme::ICON_UPLOAD,
@@ -2438,20 +3492,25 @@ fn floating_toolbar(
             .child(icon(&theme::ICON_CLOSE, 13.0).color(p.ink_muted)),
     );
 
-    floating_shadow(
-        col()
-            .key("action-bar")
-            .pin(Some(anchor.x), Some(anchor.y), None, None)
-            .py(3.0)
-            .gap(2.0)
-            .radius(theme::RADIUS_BAR)
-            .fill(p.surface)
-            .border(1.0, p.border)
-            .child(tools_row)
+    let mut card = col()
+        .key("action-bar")
+        .pin(Some(anchor.x), Some(anchor.y), None, None)
+        .py(3.0)
+        .gap(2.0)
+        .radius(theme::RADIUS_BAR)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(tools_row)
+        .child(el().w_full().h(1.0).fill(p.separator))
+        .child(style_row);
+
+    if let Some(drawer_row) = overlay_panels::contextual_drawer_row(state, session, p) {
+        card = card
             .child(el().w_full().h(1.0).fill(p.separator))
-            .child(style_row),
-        p,
-    )
+            .child(drawer_row);
+    }
+
+    floating_shadow(card, p)
 }
 
 fn loupe_card(
@@ -2536,6 +3595,19 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
     session.alt_held = ev.mods.alt;
     tx.instant();
 
+    if state.color_picker_open && ev.key == Key::Escape {
+        state.color_picker_open = false;
+        return true;
+    }
+    if state.ditox_picker_open && ev.key == Key::Escape {
+        state.ditox_picker_open = false;
+        return true;
+    }
+    if state.ocr_drawer_visible && ev.key == Key::Escape {
+        state.ocr_drawer_visible = false;
+        return true;
+    }
+
     // While inline text input is active: Esc cancels cleanly, Enter commits, and export commands
     // (`Ctrl+C/S/P/O/U/I`) commit the typed text before executing so nothing is ever lost.
     if session.editing_text_pos.is_some() {
@@ -2556,236 +3628,479 @@ pub fn on_key_direct(state: &mut OverlayState, ev: &KeyEvent, tx: &mut Tx) -> bo
             _ => return false,
         }
     }
-    let Some(session) = &mut state.session else {
-        return false;
-    };
-
     let step = if ev.mods.shift { 10.0 } else { 1.0 };
     match &ev.key {
         Key::Escape => {
-            let action = session.on_escape();
+            let action = {
+                let Some(sess) = &mut state.session else {
+                    return false;
+                };
+                let act = sess.on_escape();
+                let t = sess.active_tool;
+                state.sync_drawer_for_tool(t);
+                act
+            };
+            state.sync_transform_preview();
+            state.sync_image_layers();
             state.notify_selection_state();
             state.sync_redacts();
+            state.sync_resize_edits();
             if let Some(act) = action {
                 state.emit(act);
             }
             true
         }
         Key::Enter => {
-            let action = session.confirm_copy();
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_copy();
+                state.emit(action);
+            }
             true
+        }
+        Key::Command('c') if ev.mods.shift => {
+            if state.ocr_enabled {
+                state.trigger_inline_ocr();
+                true
+            } else {
+                false
+            }
         }
         Key::Command('c') => {
-            let action = session.confirm_copy();
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_copy();
+                state.emit(action);
+            }
             true
         }
+        Key::Command('v' | 'V') if ev.mods.shift => {
+            if state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.crop.is_some())
+            {
+                if state.ditox_picker_open {
+                    state.ditox_picker_open = false;
+                } else {
+                    state.open_ditox_picker();
+                }
+                true
+            } else {
+                false
+            }
+        }
+        Key::Command('v' | 'V') => state.paste_from_clipboard(),
         Key::Command('s') => {
-            let action = session.confirm_save();
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_save();
+                state.emit(action);
+            }
             true
         }
         Key::Command('p') => {
-            let action = session.confirm_pin();
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_pin();
+                state.emit(action);
+            }
             true
         }
         Key::Command('o') if state.ocr_enabled => {
-            let action = session.confirm_ocr();
-            state.emit(action);
+            state.trigger_inline_ocr();
             true
         }
         Key::Command('u') if state.upload_enabled => {
-            let action = session.confirm_upload();
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_upload();
+                state.emit(action);
+            }
             true
         }
         Key::Command('i') if state.syl_enabled => {
-            let action = session.confirm_ask_syl();
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_ask_syl();
+                state.emit(action);
+            }
             true
         }
         Key::Command('z') if ev.mods.shift => {
-            let changed = session.redo();
+            let changed = state.session.as_mut().is_some_and(SelectionSession::redo);
+            state.sync_transform_preview();
+            state.sync_image_layers();
             state.sync_redacts();
+            state.sync_resize_edits();
             changed
         }
         Key::Command('z') => {
-            let changed = session.undo();
+            let changed = state.session.as_mut().is_some_and(SelectionSession::undo);
+            state.sync_transform_preview();
+            state.sync_image_layers();
             state.sync_redacts();
+            state.sync_resize_edits();
             changed
         }
         Key::Command('y') => {
-            let changed = session.redo();
+            let changed = state.session.as_mut().is_some_and(SelectionSession::redo);
+            state.sync_transform_preview();
+            state.sync_image_layers();
             state.sync_redacts();
+            state.sync_resize_edits();
             changed
         }
         Key::Command('d') => {
-            let duplicated = session.duplicate_selected_annotation();
+            let duplicated = state
+                .session
+                .as_mut()
+                .is_some_and(SelectionSession::duplicate_selected_annotation);
             if duplicated {
+                state.sync_image_layers();
                 state.sync_redacts();
             }
             duplicated
         }
         Key::Command('r') => {
-            let action = session.confirm_record(RecordKind::Video);
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_record(RecordKind::Video);
+                state.emit(action);
+            }
             true
         }
         Key::Command('g') => {
-            let action = session.confirm_record(RecordKind::Gif);
-            state.emit(action);
+            if let Some(sess) = &state.session {
+                let action = sess.confirm_record(RecordKind::Gif);
+                state.emit(action);
+            }
             true
         }
         Key::Tab => {
-            if session.toggle_selected_style() {
+            let Some(sess) = &mut state.session else {
+                return false;
+            };
+            if sess.toggle_selected_style() {
                 state.sync_redacts();
                 true
-            } else if session.active_tool == Tool::Redact {
-                session.toggle_redact_mode();
+            } else if sess.active_tool == Tool::Redact {
+                sess.toggle_redact_mode();
                 true
-            } else if session.active_tool == Tool::Rect {
-                session.toggle_rect_filled();
+            } else if sess.active_tool == Tool::Rect {
+                sess.toggle_rect_filled();
                 true
-            } else if session.active_tool == Tool::Text {
-                session.toggle_text_bg();
+            } else if sess.active_tool == Tool::Text {
+                sess.toggle_text_bg();
                 true
-            } else if session.region_count() > 1 {
-                session.cycle_multi_layout();
+            } else if sess.region_count() > 1 {
+                sess.cycle_multi_layout();
                 true
             } else {
                 false
             }
         }
         Key::Delete | Key::Backspace => {
-            let removed = session.delete_selected_annotation();
+            let removed = state
+                .session
+                .as_mut()
+                .is_some_and(SelectionSession::delete_selected_annotation);
+            state.sync_image_layers();
             state.sync_redacts();
             removed
         }
         Key::Left => {
-            let moved = session.nudge(-step, 0.0);
+            let moved = state
+                .session
+                .as_mut()
+                .is_some_and(|sess| sess.nudge(-step, 0.0));
             state.sync_redacts();
             moved
         }
         Key::Right => {
-            let moved = session.nudge(step, 0.0);
+            let moved = state
+                .session
+                .as_mut()
+                .is_some_and(|sess| sess.nudge(step, 0.0));
             state.sync_redacts();
             moved
         }
         Key::Up => {
-            let moved = session.nudge(0.0, -step);
+            let moved = state
+                .session
+                .as_mut()
+                .is_some_and(|sess| sess.nudge(0.0, -step));
             state.sync_redacts();
             moved
         }
         Key::Down => {
-            let moved = session.nudge(0.0, step);
+            let moved = state
+                .session
+                .as_mut()
+                .is_some_and(|sess| sess.nudge(0.0, step));
             state.sync_redacts();
             moved
         }
-        Key::Text(ch) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match ch.as_str() {
-            " " => {
-                session.toggle_window_snap();
-                true
+        Key::Text(ch) if (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt => match ch.as_str() {
+            "]" => {
+                let changed = state
+                    .session
+                    .as_mut()
+                    .is_some_and(SelectionSession::bring_selected_forward);
+                state.sync_redacts();
+                changed
             }
-            "f" | "F" => {
-                session.select_fullscreen();
-                state.scan_qr_in_crop();
-                state.notify_selection_state();
-                true
-            }
-            "m" | "M" => {
-                session.toggle_multi_region();
-                true
-            }
-            "g" | "G" => {
-                session.cycle_aspect_preset();
-                true
-            }
-            "x" | "X" => {
-                session.cycle_export_scale();
-                true
-            }
-            "u" | "U" => {
-                session.toggle_ruler();
-                true
-            }
-            "l" | "L" => {
-                if let Some(rect) = state.last_region_hint {
-                    session.select_physical_region(rect);
-                    state.scan_qr_in_crop();
-                    state.notify_selection_state();
-                    true
-                } else {
-                    false
-                }
-            }
-            "q" | "Q" => {
-                if let Some(action) = session.confirm_qr() {
-                    state.emit(action);
-                    true
-                } else {
-                    false
-                }
-            }
-            "c" | "C" => {
-                if let Some(action) = session.pick_hex_under_cursor() {
-                    state.emit(action);
-                    true
-                } else {
-                    false
-                }
-            }
-            "v" | "V" => {
-                session.select_tool(Tool::Select);
-                true
-            }
-            "1" | "a" | "A" => {
-                session.select_tool(Tool::Arrow);
-                true
-            }
-            "2" | "r" | "R" => {
-                session.select_tool(Tool::Rect);
-                true
-            }
-            "3" | "d" | "D" => {
-                session.select_tool(Tool::Freehand);
-                true
-            }
-            "4" | "h" | "H" => {
-                session.select_tool(Tool::Highlighter);
-                true
-            }
-            "5" | "b" | "B" => {
-                session.select_tool(Tool::Redact);
-                true
-            }
-            "6" | "t" | "T" => {
-                session.select_tool(Tool::Text);
-                true
-            }
-            "7" | "n" | "N" => {
-                session.select_tool(Tool::Step);
-                true
-            }
-            "8" | "s" | "S" => {
-                session.select_tool(Tool::Spotlight);
-                true
-            }
-            "9" | "w" | "W" => {
-                session.select_tool(Tool::SmartErase);
-                true
-            }
-            "0" | "e" | "E" => {
-                session.select_tool(Tool::Eraser);
-                true
-            }
-            "k" | "K" => {
-                session.toggle_clean_frame();
-                true
+            "[" => {
+                let changed = state
+                    .session
+                    .as_mut()
+                    .is_some_and(SelectionSession::send_selected_backward);
+                state.sync_redacts();
+                changed
             }
             _ => false,
         },
+        Key::Text(ch) if ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl => match ch.as_str() {
+            "l" | "L" => {
+                state.layers_panel_open = !state.layers_panel_open;
+                true
+            }
+            "d" | "D" if state.session.as_ref().is_some_and(|s| s.crop.is_some()) => {
+                if state.ditox_picker_open {
+                    state.ditox_picker_open = false;
+                } else {
+                    state.open_ditox_picker();
+                }
+                true
+            }
+            "0" => {
+                let changed = if let Some(sess) = &mut state.session {
+                    let c = sess.reset_transforms();
+                    sess.set_resize_percent(100);
+                    c
+                } else {
+                    false
+                };
+                state.sync_transform_preview();
+                state.sync_redacts();
+                state.sync_resize_edits();
+                changed
+            }
+            _ => false,
+        },
+        Key::Text(ch)
+            if ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ch.as_str(), "h" | "H" | "v" | "V")
+                && state
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.crop.is_some()) =>
+        {
+            let op = if ch.eq_ignore_ascii_case("h") {
+                TransformOp::FlipH
+            } else {
+                TransformOp::FlipV
+            };
+            let ok = state
+                .session
+                .as_mut()
+                .is_some_and(|s| s.apply_transform(op));
+            if ok {
+                state.sync_transform_preview();
+                state.sync_redacts();
+            }
+            ok
+        }
+        Key::Text(ch) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
+            match ch.as_str() {
+                " " => {
+                    if let Some(sess) = &mut state.session {
+                        sess.toggle_window_snap();
+                    }
+                    true
+                }
+                "]" => {
+                    let ok = state
+                        .session
+                        .as_mut()
+                        .is_some_and(|s| s.apply_transform(TransformOp::RotateCw));
+                    if ok {
+                        state.sync_transform_preview();
+                        state.sync_redacts();
+                        state.sync_resize_edits();
+                    }
+                    ok
+                }
+                "[" => {
+                    let ok = state
+                        .session
+                        .as_mut()
+                        .is_some_and(|s| s.apply_transform(TransformOp::RotateCcw));
+                    if ok {
+                        state.sync_transform_preview();
+                        state.sync_redacts();
+                        state.sync_resize_edits();
+                    }
+                    ok
+                }
+                "f" | "F" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_fullscreen();
+                    }
+                    state.scan_qr_in_crop();
+                    state.sync_resize_edits();
+                    state.notify_selection_state();
+                    true
+                }
+                "m" | "M" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.toggle_multi_region();
+                    }
+                    true
+                }
+                "g" | "G" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.cycle_aspect_preset();
+                    }
+                    state.sync_resize_edits();
+                    true
+                }
+                "x" | "X" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.cycle_export_scale();
+                    }
+                    state.sync_resize_edits();
+                    true
+                }
+                "u" | "U" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.toggle_ruler();
+                    }
+                    true
+                }
+                "l" | "L" => {
+                    if let Some(rect) = state.last_region_hint {
+                        if let Some(sess) = &mut state.session {
+                            sess.select_physical_region(rect);
+                        }
+                        state.scan_qr_in_crop();
+                        state.sync_resize_edits();
+                        state.notify_selection_state();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "q" | "Q" => {
+                    if let Some(action) = state.session.as_ref().and_then(SelectionSession::confirm_qr) {
+                        state.emit(action);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "c" | "C" => {
+                    if let Some(action) = state
+                        .session
+                        .as_ref()
+                        .and_then(SelectionSession::pick_hex_under_cursor)
+                    {
+                        state.emit(action);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "v" | "V" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Select);
+                    }
+                    state.sync_drawer_for_tool(Tool::Select);
+                    true
+                }
+                "1" | "a" | "A" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Arrow);
+                    }
+                    state.sync_drawer_for_tool(Tool::Arrow);
+                    true
+                }
+                "2" | "r" | "R" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Rect);
+                    }
+                    state.sync_drawer_for_tool(Tool::Rect);
+                    true
+                }
+                "3" | "d" | "D" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Freehand);
+                    }
+                    state.sync_drawer_for_tool(Tool::Freehand);
+                    true
+                }
+                "4" | "h" | "H" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Highlighter);
+                    }
+                    state.sync_drawer_for_tool(Tool::Highlighter);
+                    true
+                }
+                "5" | "b" | "B" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Redact);
+                    }
+                    state.sync_drawer_for_tool(Tool::Redact);
+                    true
+                }
+                "6" | "t" | "T" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Text);
+                    }
+                    state.sync_drawer_for_tool(Tool::Text);
+                    true
+                }
+                "7" | "n" | "N" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Step);
+                    }
+                    state.sync_drawer_for_tool(Tool::Step);
+                    true
+                }
+                "8" | "s" | "S" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Spotlight);
+                    }
+                    state.sync_drawer_for_tool(Tool::Spotlight);
+                    true
+                }
+                "9" | "w" | "W" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::SmartErase);
+                    }
+                    state.sync_drawer_for_tool(Tool::SmartErase);
+                    true
+                }
+                "i" | "I" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Eyedropper);
+                    }
+                    state.sync_drawer_for_tool(Tool::Eyedropper);
+                    state.refresh_loupe();
+                    true
+                }
+                "0" | "e" | "E" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.select_tool(Tool::Eraser);
+                    }
+                    state.sync_drawer_for_tool(Tool::Eraser);
+                    true
+                }
+                "k" | "K" => {
+                    if let Some(sess) = &mut state.session {
+                        sess.toggle_clean_frame();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -2857,7 +4172,7 @@ mod tests {
         rt.pointer_move(380.0, 260.0);
         rt.pointer_up(380.0, 260.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 1);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 1);
 
         // Key `5` -> Redact drag + Tab toggles Blur
         rt.key(KeyEvent {
@@ -2869,7 +4184,7 @@ mod tests {
         rt.pointer_move(400.0, 360.0);
         rt.pointer_up(400.0, 360.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 2);
         assert!(rt.state.rendered_redact_rev >= 1);
 
         // Key `7` -> Step 1
@@ -2881,7 +4196,7 @@ mod tests {
         rt.pointer_down(480.0, 220.0);
         rt.pointer_up(480.0, 220.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 3);
 
         // Ctrl+Z undoes Step, Ctrl+Shift+Z redoes it
         rt.key(KeyEvent {
@@ -2893,7 +4208,7 @@ mod tests {
             },
         });
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 2);
         rt.key(KeyEvent {
             key: Key::Command('z'),
             mods: Mods {
@@ -2904,7 +4219,7 @@ mod tests {
             },
         });
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 3);
 
         // Toggle Clean Frame (`K`) & confirm Copy (`Enter`)
         rt.key(KeyEvent {
@@ -2921,7 +4236,7 @@ mod tests {
             panic!("expected CopyPng document");
         };
         assert_eq!(doc.crop, PhysicalRect::new(120, 100, 600, 400));
-        assert_eq!(doc.annotations.len(), 3);
+        assert_eq!(doc.layers.len(), 3);
         assert!(doc.clean_frame);
     }
 
@@ -3163,7 +4478,7 @@ mod tests {
         rt.pointer_move(620.0, 340.0);
         rt.pointer_up(620.0, 340.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 4);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 4);
 
         // 3. Switch to Canvas Eraser (`E`), hover Arrow -> red hover outline appears.
         rt.key(KeyEvent {
@@ -3180,15 +4495,15 @@ mod tests {
         rt.pointer_down(540.0, 180.0);
         rt.pointer_move(540.0, 260.0);
         rt.frame(0.0);
-        // Live preview shows both pending deletions before release, annotations still intact.
+        // Live preview shows both pending deletions before release, layers still intact.
         assert!(rt.find("ann-erase-pending-2").is_some());
         assert!(rt.find("ann-erase-pending-3").is_some());
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 4);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 4);
 
         // Release -> both erased atomically.
         rt.pointer_up(540.0, 260.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 2);
 
         // Single Ctrl+Z restores BOTH erased components at once!
         rt.key(KeyEvent {
@@ -3196,7 +4511,7 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 4);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 4);
         assert!(rt.live_only_warnings().is_empty());
     }
 
@@ -3236,22 +4551,25 @@ mod tests {
         rt.pointer_move(420.0, 300.0);
         rt.pointer_up(420.0, 300.0);
         rt.frame(0.0);
-        match &rt.state.session.as_ref().unwrap().annotations[0] {
+        match &rt.state.session.as_ref().unwrap().layers[0].annotation {
             Annotation::Rect { rect, .. } => {
                 assert!((rect.w - 220.0).abs() < 1.5 && (rect.h - 140.0).abs() < 1.5, "{rect:?}");
             }
             other => panic!("expected resized Rect, got {other:?}"),
         }
 
-        // Tab toggles filled on the selected Rect.
+        // Tab toggles filled style on the selected Rect (`Outline` -> `Tinted`).
         rt.key(KeyEvent {
             key: Key::Tab,
             mods: Mods::default(),
         });
         rt.frame(0.0);
         assert!(matches!(
-            rt.state.session.as_ref().unwrap().annotations[0],
-            Annotation::Rect { filled: true, .. }
+            rt.state.session.as_ref().unwrap().layers[0].annotation,
+            Annotation::Rect {
+                fill: FillStyle::Tinted,
+                ..
+            }
         ));
 
         // Arrow key nudges the selected Rect (not the crop!).
@@ -3265,7 +4583,7 @@ mod tests {
         });
         rt.frame(0.0);
         assert_eq!(rt.state.session.as_ref().unwrap().crop, crop_before);
-        match &rt.state.session.as_ref().unwrap().annotations[0] {
+        match &rt.state.session.as_ref().unwrap().layers[0].annotation {
             Annotation::Rect { rect, .. } => assert!((rect.x - 210.0).abs() < 1.0),
             _ => unreachable!(),
         }
@@ -3276,7 +4594,7 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 2);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 2);
 
         // 3. Place Text ("Before"), commit by switching tool (must NOT lose text!), then re-edit in-place.
         rt.key(KeyEvent {
@@ -3292,7 +4610,7 @@ mod tests {
         rt.state.commit_inline_text();
         rt.state.session.as_mut().unwrap().select_tool(Tool::Select);
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 3);
 
         // Re-edit existing Text via `try_begin_edit_text_at` (invoked by double-click).
         let existing = rt
@@ -3306,9 +4624,9 @@ mod tests {
         rt.state.text_edit = TextEdit::new("After");
         rt.state.commit_inline_text();
         rt.frame(0.0);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 3);
         assert!(matches!(
-            &rt.state.session.as_ref().unwrap().annotations[2],
+            &rt.state.session.as_ref().unwrap().layers[2].annotation,
             Annotation::Text { text, .. } if text == "After"
         ));
 
@@ -3327,7 +4645,7 @@ mod tests {
         });
         rt.frame(0.0);
         assert_eq!(rt.state.session.as_ref().unwrap().phase, SelectionPhase::Selected);
-        assert_eq!(rt.state.session.as_ref().unwrap().annotations.len(), 3);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 3);
         assert!(rt.live_only_warnings().is_empty());
     }
 
@@ -3354,12 +4672,14 @@ mod tests {
                     points: pts,
                     color: PALETTE_6[s % PALETTE_6.len()],
                     width: 3.5,
+                    opacity: 1.0,
                 });
             } else {
                 session.push_annotation(Annotation::Highlighter {
                     points: pts,
                     color: PALETTE_6[2],
                     width: 16.0,
+                    opacity: 0.34,
                 });
             }
         }
@@ -3372,8 +4692,8 @@ mod tests {
         let t_uncached = std::time::Instant::now();
         for _ in 0..FRAMES {
             let mut sh = Shape::new();
-            for ann in &session.annotations {
-                sh = push_annotation_shape(sh, ann, crop, true);
+            for layer in &session.layers {
+                sh = push_annotation_shape(sh, &layer.annotation, crop, true, layer.opacity);
             }
             std::hint::black_box(sh);
         }
@@ -3467,5 +4787,228 @@ mod tests {
             Some(RectF::new(0.0, 0.0, 1280.0, 720.0)),
             "double-click over a snapped window must select the full monitor"
         );
+    }
+
+    #[test]
+    fn layers_tool_options_transform_eyedropper_custom_picker_and_ocr_drawer() {
+        let mut rt = make_runtime();
+        let pasted = Arc::new(CaptureFrame::new(40, 30, vec![200u8; 40 * 30 * 4]).unwrap());
+        let pasted_clone = pasted.clone();
+        let copied_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let copied_ref = copied_texts.clone();
+
+        rt.state.ocr_enabled = true;
+        rt.state.on_paste_image = Some(Arc::new(move || Some(pasted_clone.clone())));
+        rt.state.on_copy_text_keep_open = Some(Arc::new(move |txt| {
+            copied_ref.lock().unwrap().push(txt);
+        }));
+        rt.state.on_ocr_inline = Some(Arc::new(|_doc| {}));
+
+        // Select a region (100, 100) -> (700, 500).
+        rt.pointer_down(100.0, 100.0);
+        rt.pointer_move(700.0, 500.0);
+        rt.pointer_up(700.0, 500.0);
+        rt.frame(0.0);
+
+        // Open Tool Options by switching to Shape (`2`), then open Layers (`Alt+L`), paste image (`Ctrl+V`).
+        rt.key(KeyEvent {
+            key: Key::Text("2".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("drawer-tool-options").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("l".into()),
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.find("layers-panel").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Command('v'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 1);
+        assert!(rt.find("layer-row-0").is_some());
+        assert!(rt.find("layer-img-1").is_some());
+
+        // Rotate clockwise (`]`) -> transformed preview renders & layers stay intact.
+        rt.key(KeyEvent {
+            key: Key::Text("]".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("transformed-screen").is_some());
+        assert_eq!(
+            rt.state.session.as_ref().unwrap().transformed_crop_dims(),
+            (400, 600)
+        );
+
+        // Eyedropper (`I`) picks color, copies hex WITHOUT closing, and restores prev draw tool.
+        rt.key(KeyEvent {
+            key: Key::Text("i".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.pointer_down(640.0, 360.0);
+        rt.pointer_up(640.0, 360.0);
+        rt.frame(0.0);
+        assert!(rt.state.last_action.is_none());
+        assert!(!copied_texts.lock().unwrap().is_empty());
+
+        // Custom color picker opens & closes cleanly via the `+` swatch and close button.
+        let (cx, cy) = rt.find("color-custom").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.find("color-picker-popover").is_some());
+        let (px, py) = rt.find("picker-close").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(!rt.state.color_picker_open);
+
+        // Inline OCR (`Ctrl+Shift+C`) opens drawer and displays delivered text cleanly.
+        rt.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.find("ocr-drawer").is_some());
+        assert!(rt.state.ocr_busy);
+        rt.state.receive_ocr_result(Ok("Line 1\nLine 2".into()));
+        rt.frame(0.0);
+        assert!(!rt.state.ocr_busy);
+        assert_eq!(rt.state.ocr_text_edit.text, "Line 1\nLine 2");
+        rt.state.ocr_text_edit = TextEdit::new("Edited draft");
+        rt.state.trigger_inline_ocr();
+        assert!(rt.state.ocr_busy);
+        rt.state.receive_ocr_result(Err("Synthetic OCR failure".into()));
+        rt.frame(0.0);
+        assert_eq!(rt.state.ocr_text_edit.text, "Edited draft");
+        assert!(rt.find("ocr-text-input").is_some());
+        assert!(rt.live_only_warnings().is_empty());
+    }
+
+    #[test]
+    fn ditox_picker_lists_thumbs_and_inserts_picked_image_as_layer() {
+        let mut rt = make_runtime();
+        let list_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let list_flag = list_called.clone();
+        let picked_id = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let picked_ref = picked_id.clone();
+
+        rt.state.ditox_installed = true;
+        rt.state.ditox_available = true;
+        rt.state.on_ditox_list = Some(Arc::new(move || {
+            list_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        rt.state.on_ditox_pick = Some(Arc::new(move |id| {
+            picked_ref.store(id, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        // Select a crop first.
+        rt.pointer_down(100.0, 100.0);
+        rt.pointer_move(700.0, 500.0);
+        rt.pointer_up(700.0, 500.0);
+        rt.frame(0.0);
+
+        // Open Ditox history picker via Ctrl+Shift+V.
+        rt.key(KeyEvent {
+            key: Key::Command('v'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(list_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(rt.state.ditox_picker_open);
+        assert!(rt.find("ditox-picker").is_some());
+
+        // Deliver synthetic thumbnail and click it.
+        rt.state.receive_ditox_list(Ok(vec![DitoxThumbRaw {
+            id: 77,
+            width: 320,
+            height: 200,
+            source_app: Some("firefox".into()),
+            thumb_w: 16,
+            thumb_h: 10,
+            thumb_rgba: vec![180u8; 16 * 10 * 4],
+        }]));
+        rt.key(KeyEvent {
+            key: Key::Text("v".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        let (ix, iy) = rt.find("ditox-item-77").unwrap();
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(0.0);
+        assert_eq!(picked_id.load(std::sync::atomic::Ordering::SeqCst), 77);
+
+        let full = Arc::new(CaptureFrame::new(64, 40, vec![220u8; 64 * 40 * 4]).unwrap());
+        assert!(rt.state.insert_image_layer(full));
+        rt.key(KeyEvent {
+            key: Key::Text("v".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.session.as_ref().unwrap().layers.len(), 1);
+        assert!(rt.find("layer-img-1").is_some());
+        assert!(rt.live_only_warnings().is_empty());
+    }
+
+    #[test]
+    fn missing_ditox_opens_github_url_and_cancels_overlay() {
+        let mut rt = make_runtime();
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        let opened_ref = opened.clone();
+        rt.state.ditox_installed = false;
+        rt.state.ditox_available = false;
+        rt.state.on_open_url = Some(Arc::new(move |url| {
+            opened_ref.lock().unwrap().push(url);
+        }));
+
+        // Select a crop and open Layers (`Alt+L`).
+        rt.pointer_down(100.0, 100.0);
+        rt.pointer_move(700.0, 500.0);
+        rt.pointer_up(700.0, 500.0);
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("l".into()),
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+
+        let (bx, by) = rt.find("layers-ditox-btn").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![veil_platform::ditox_bridge::DITOX_GITHUB_URL.to_string()]
+        );
+        assert!(matches!(rt.state.last_action, Some(SessionAction::Cancel)));
     }
 }

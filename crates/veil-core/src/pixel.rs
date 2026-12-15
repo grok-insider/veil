@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::document::ImageTransform;
 use crate::geometry::{MonitorTransform, RectF};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1025,6 +1026,149 @@ pub fn flip_vertical(frame: &CaptureFrame) -> CaptureFrame {
         height: frame.height,
         rgba: out,
     }
+}
+
+/// Rotate an RGBA8 frame 90 degrees counter-clockwise.
+pub fn rotate_90_ccw(frame: &CaptureFrame) -> CaptureFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let dst_x = y;
+            let dst_y = w - 1 - x;
+            let dst = (dst_y * h + dst_x) * 4;
+            out[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+        }
+    }
+    CaptureFrame {
+        width: frame.height,
+        height: frame.width,
+        rgba: out,
+    }
+}
+
+/// Rotate an RGBA8 frame 180 degrees.
+pub fn rotate_180(frame: &CaptureFrame) -> CaptureFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let total = w * h;
+    let mut out = vec![0u8; total * 4];
+    for i in 0..total {
+        let src = i * 4;
+        let dst = (total - 1 - i) * 4;
+        out[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+    }
+    CaptureFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+    }
+}
+
+/// Apply canonical D4 `ImageTransform` (`flip_h` first, then `quarter_turns * 90°` CW).
+pub fn apply_image_transform(frame: &CaptureFrame, transform: ImageTransform) -> CaptureFrame {
+    if transform.is_identity() {
+        return frame.clone();
+    }
+    let flipped;
+    let src = if transform.flip_h {
+        flipped = flip_horizontal(frame);
+        &flipped
+    } else {
+        frame
+    };
+    match transform.quarter_turns % 4 {
+        0 => src.clone(),
+        1 => rotate_90_cw(src),
+        2 => rotate_180(src),
+        3 => rotate_90_ccw(src),
+        _ => unreachable!(),
+    }
+}
+
+/// Convert HSV (`h_deg` in `0..360`, `s` and `v` in `0..=1`) to opaque `Rgba8`.
+pub fn hsv_to_rgba8(h_deg: f32, s: f32, v: f32) -> Rgba8 {
+    let h = h_deg.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = if hp < 1.0 {
+        (c, x, 0.0)
+    } else if hp < 2.0 {
+        (x, c, 0.0)
+    } else if hp < 3.0 {
+        (0.0, c, x)
+    } else if hp < 4.0 {
+        (0.0, x, c)
+    } else if hp < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = v - c;
+    Rgba8::rgb(
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Convert `Rgba8` to `(h_deg, s, v)`.
+pub fn rgba8_to_hsv(c: Rgba8) -> (f32, f32, f32) {
+    let r = f32::from(c.r) / 255.0;
+    let g = f32::from(c.g) / 255.0;
+    let b = f32::from(c.b) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta < 1e-5 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    let s = if max <= 1e-5 { 0.0 } else { delta / max };
+    (h, s, max)
+}
+
+/// Build an `size x size` RGBA8 Saturation-Value square for `hue_deg` (X = saturation, Y = value).
+pub fn build_sv_square_rgba(hue_deg: f32, size: u32) -> Vec<u8> {
+    let n = size.max(1);
+    let mut out = vec![0u8; (n as usize) * (n as usize) * 4];
+    let denom = (n - 1).max(1) as f32;
+    for y in 0..n {
+        let v = 1.0 - (y as f32 / denom);
+        for x in 0..n {
+            let s = x as f32 / denom;
+            let c = hsv_to_rgba8(hue_deg, s, v);
+            let off = ((y * n + x) * 4) as usize;
+            out[off..off + 4].copy_from_slice(&[c.r, c.g, c.b, 255]);
+        }
+    }
+    out
+}
+
+/// Build a horizontal `w x h` RGBA8 hue spectrum bar (`0..360°`).
+pub fn build_hue_bar_rgba(w: u32, h: u32) -> Vec<u8> {
+    let w = w.max(1);
+    let h = h.max(1);
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let denom = (w - 1).max(1) as f32;
+    for x in 0..w {
+        let c = hsv_to_rgba8((x as f32 / denom) * 360.0, 1.0, 1.0);
+        for y in 0..h {
+            let off = ((y * w + x) * 4) as usize;
+            out[off..off + 4].copy_from_slice(&[c.r, c.g, c.b, 255]);
+        }
+    }
+    out
 }
 
 /// Pure-Rust vertical scrolling screenshot stitcher.
@@ -2976,5 +3120,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn d4_pixel_transforms_and_hsv_roundtrip() {
+        use crate::document::TransformOp;
+
+        // Asymmetric 3x2 frame: top-left=red, top-right=green, bottom-left=blue, bottom-right=white
+        let rgba = vec![
+            255, 0, 0, 255, 10, 20, 30, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 40, 50, 60, 255, 255, 255, 255, 255,
+        ];
+        let src = CaptureFrame::new(3, 2, rgba).unwrap();
+
+        // RotateCw 4x == identity
+        let r1 = rotate_90_cw(&src);
+        assert_eq!((r1.width, r1.height), (2, 3));
+        assert_eq!(r1.sample(1, 0), src.sample(0, 0));
+        let r4 = apply_image_transform(
+            &src,
+            ImageTransform::IDENTITY
+                .compose(TransformOp::RotateCw)
+                .compose(TransformOp::RotateCw)
+                .compose(TransformOp::RotateCw)
+                .compose(TransformOp::RotateCw),
+        );
+        assert_eq!(r4, src);
+
+        // RotateCw then RotateCcw == identity
+        let ccw = rotate_90_ccw(&r1);
+        assert_eq!(ccw, src);
+
+        // FlipV == FlipH + Rotate180 via D4 transform
+        let fv = flip_vertical(&src);
+        let d4_fv = apply_image_transform(&src, ImageTransform::IDENTITY.compose(TransformOp::FlipV));
+        assert_eq!(d4_fv, fv);
+
+        // HSV roundtrip for saturated color
+        let c = Rgba8::rgb(229, 72, 77);
+        let (h, s, v) = rgba8_to_hsv(c);
+        let back = hsv_to_rgba8(h, s, v);
+        assert!(back.r.abs_diff(c.r) <= 1 && back.g.abs_diff(c.g) <= 1 && back.b.abs_diff(c.b) <= 1);
     }
 }
