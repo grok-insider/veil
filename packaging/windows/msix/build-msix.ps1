@@ -1,20 +1,18 @@
 <#
 .SYNOPSIS
-    Packages a compiled Windows `veil.exe` into a Windows 10/11 MSIX package.
+    Packs veil.exe as an MSIX for Windows 10 and 11.
 
 .DESCRIPTION
-    By default this produces an unsigned, Microsoft Store-ready `.msix` bundle
-    (Microsoft signs Store submissions automatically for free).
-    For local sideloading/testing without a commercial certificate, pass
-    `-SelfSignDev` (and optionally `-InstallDevCert` in an elevated shell) to
-    sign with a local self-signed development certificate.
+    The package is not signed. The Microsoft Store signs what is sent to it, and until then Windows
+    does not install it. With -SelfSignDev it is signed with a certificate made for this PC, and the
+    script says how to install it.
 
 .EXAMPLE
-    # Build Store-ready unsigned MSIX from target\release\veil.exe
+    # For the Store, from target\release\veil.exe
     .\packaging\windows\msix\build-msix.ps1
 
 .EXAMPLE
-    # Build and self-sign for local Windows 11 sideloading/QA
+    # To try it on this PC
     .\packaging\windows\msix\build-msix.ps1 -SelfSignDev
 #>
 [CmdletBinding()]
@@ -55,13 +53,11 @@ $OutDir = (Resolve-Path $OutDir).Path
 
 if (-not $Version) {
     $cargoToml = Get-Content (Join-Path $repoRoot 'Cargo.toml') -Raw
-    if ($cargoToml -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)') {
-        $Version = $Matches[1]
-    } else {
-        $Version = '0.1.0'
+    if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+        throw 'Cargo.toml has no version like 1.2.3.'
     }
+    $Version = $Matches[1]
 }
-$msixVersion = if ($Version -match '^\d+\.\d+\.\d+\.\d+$') { $Version } else { "$Version.0" }
 
 function Find-WinSdkTool([string]$ToolName, [string]$ToolArch) {
     $cmd = Get-Command $ToolName -ErrorAction SilentlyContinue
@@ -87,11 +83,10 @@ function Find-WinSdkTool([string]$ToolName, [string]$ToolArch) {
 }
 
 $makeAppx = Find-WinSdkTool 'makeappx.exe' $Arch
-Write-Host "Using MakeAppx: $makeAppx"
+$makePri = Find-WinSdkTool 'makepri.exe' $Arch
 
-# Stage MSIX payload cleanly
-$stageDir = Join-Path $OutDir "stage-$Arch"
-if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+$workDir = Join-Path ([System.IO.Path]::GetTempPath()) "veil-msix-$PID"
+$stageDir = Join-Path $workDir 'package'
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'Assets') | Out-Null
 
 Copy-Item -Path $BinaryPath -Destination (Join-Path $stageDir 'veil.exe') -Force
@@ -102,26 +97,26 @@ $manifestXml = $manifestTemplate `
     -replace '@PACKAGE_NAME@', $PackageName `
     -replace '@PUBLISHER@', $Publisher `
     -replace '@PUBLISHER_DISPLAY@', $PublisherDisplay `
-    -replace '@VERSION@', $msixVersion `
+    -replace '@VERSION@', "$Version.0" `
     -replace '@ARCH@', $Arch
 
-[System.IO.File]::WriteAllText(
-    (Join-Path $stageDir 'AppxManifest.xml'),
-    $manifestXml,
-    (New-Object System.Text.UTF8Encoding($false))
-)
+$manifestPath = Join-Path $stageDir 'AppxManifest.xml'
+[System.IO.File]::WriteAllText($manifestPath, $manifestXml, (New-Object System.Text.UTF8Encoding($false)))
 
-$msixPath = Join-Path $OutDir "Veil-$Version-$Arch.msix"
-if (Test-Path $msixPath) { Remove-Item -Force $msixPath }
+# Windows finds the icons for each size, and those without a plate behind them, in this index.
+$priConfig = Join-Path $workDir 'priconfig.xml'
+& $makePri createconfig /cf $priConfig /dq lang-en-US /pv 10.0.0 /o
+if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed with exit code $LASTEXITCODE" }
+& $makePri new /pr $stageDir /cf $priConfig /mn $manifestPath /of (Join-Path $stageDir 'resources.pri') /o
+if ($LASTEXITCODE -ne 0) { throw "MakePri new failed with exit code $LASTEXITCODE" }
 
+$msixPath = Join-Path $OutDir "Veil-v$Version-windows-$Arch.msix"
 & $makeAppx pack /o /d $stageDir /p $msixPath
-if ($LASTEXITCODE -ne 0) {
-    throw "MakeAppx pack failed with exit code $LASTEXITCODE"
-}
+if ($LASTEXITCODE -ne 0) { throw "MakeAppx failed with exit code $LASTEXITCODE" }
+Remove-Item -Recurse -Force $workDir
 
 if ($SelfSignDev -or $PfxPath) {
     $signTool = Find-WinSdkTool 'signtool.exe' $Arch
-    Write-Host "Using SignTool: $signTool"
 
     if ($SelfSignDev -and -not $PfxPath) {
         $certDir = Join-Path $OutDir 'dev-cert'
@@ -156,9 +151,10 @@ if ($SelfSignDev -or $PfxPath) {
     }
 }
 
-$hash = (Get-FileHash -Algorithm SHA256 -Path $msixPath).Hash.ToLowerInvariant()
-"$hash  $(Split-Path -Leaf $msixPath)" | Set-Content -Path "$msixPath.sha256" -Encoding Ascii
-
-$sizeMB = [math]::Round((Get-Item $msixPath).Length / 1MB, 2)
-Write-Host "MSIX ready: $msixPath ($sizeMB MB)"
-Write-Host "SHA256:     $hash"
+Write-Host "MSIX ready: $msixPath"
+if ($cerPath) {
+    Write-Host 'To install it, once in a PowerShell as administrator:'
+    Write-Host "  Import-Certificate -FilePath '$cerPath' -CertStoreLocation Cert:\LocalMachine\TrustedPeople"
+    Write-Host 'and then:'
+    Write-Host "  Add-AppxPackage '$msixPath'"
+}

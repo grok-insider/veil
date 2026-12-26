@@ -34,4 +34,4 @@ for sz in 16 24 32 48 256; do
      "$MSIX_ASSETS/Square44x44Logo.targetsize-${sz}_altform-unplated.png"
 done
 
-echo "Generated $WIN_RES/veil.ico and $(ls -1 "$MSIX_ASSETS" | wc -l) MSIX PNG assets in $MSIX_ASSETS"
+echo "Generated $WIN_RES/veil.ico and the MSIX assets in $MSIX_ASSETS"

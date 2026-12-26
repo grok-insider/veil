@@ -3,8 +3,11 @@
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap5 rescap">
+  IgnorableNamespaces="uap uap5 uap10 desktop desktop4 rescap">
 
   <Identity
     Name="@PACKAGE_NAME@"
@@ -50,15 +53,25 @@
           Category="windows.appExecutionAlias"
           Executable="veil.exe"
           EntryPoint="Windows.FullTrustApplication">
-          <uap5:AppExecutionAlias>
+          <uap5:AppExecutionAlias desktop4:Subsystem="windows">
             <uap5:ExecutionAlias Alias="veil.exe" />
           </uap5:AppExecutionAlias>
         </uap5:Extension>
+        <!-- Off until it is turned on in Settings > Apps > Startup. -->
+        <desktop:Extension
+          Category="windows.startupTask"
+          Executable="veil.exe"
+          EntryPoint="Windows.FullTrustApplication"
+          uap10:Parameters="daemon">
+          <desktop:StartupTask TaskId="VeilDaemon" Enabled="false" DisplayName="Veil" />
+        </desktop:Extension>
       </Extensions>
     </Application>
   </Applications>
 
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <!-- Gives Veil its own switch in Settings > Privacy & security > Microphone. -->
+    <DeviceCapability Name="microphone" />
   </Capabilities>
 </Package>

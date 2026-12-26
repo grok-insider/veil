@@ -1,0 +1,42 @@
+# Maintainer: Fabrials <admin@grokinsider.net>
+# package.sh fills in the version and the checksum.
+pkgname=veil-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Screenshots that freeze the screen first, with annotation, recording and trimming (Wayland)'
+arch=('x86_64')
+url='https://github.com/grok-insider/veil'
+license=('MIT')
+provides=("veil=$pkgver")
+conflicts=('veil')
+# It is stripped already.
+options=('!strip' '!debug')
+depends=(
+  'fontconfig'
+  'glibc'
+  'hicolor-icon-theme'
+  'libgcc'
+  'libxkbcommon'
+  'vulkan-driver'
+  'vulkan-icd-loader'
+  'wayland'
+  'wl-clipboard'
+)
+optdepends=(
+  'curl: uploading captures'
+  'ffmpeg: recording and trimming'
+  'gpu-screen-recorder: recording on KDE Plasma and COSMIC'
+  'spectacle: captures on KDE Plasma when KWin refuses them'
+  'tesseract: reading text in a capture'
+  'wf-recorder: recording on Hyprland, Sway, niri, River and Wayfire'
+  'wl-screenrec: recording on the GPU on the same'
+  'xdg-desktop-portal-gtk: asking where to save and what to open, outside of KDE Plasma and COSMIC'
+  'xdg-utils: opening links and folders'
+)
+source=("$url/releases/download/v$pkgver/veil-v$pkgver-linux-x86_64.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+  cp -r "veil-v$pkgver-linux-x86_64/usr" "$pkgdir/"
+  mv "$pkgdir/usr/share/licenses/veil" "$pkgdir/usr/share/licenses/$pkgname"
+}

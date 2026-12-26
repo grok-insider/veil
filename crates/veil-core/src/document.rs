@@ -1,12 +1,14 @@
-//! Immutable capture source + editable crop, image transform/resize,
-//! ordered annotation & pasted image layers (`Layer`) with unlimited undo/redo,
-//! 6-color palette, and Clean Frame metadata.
+//! What a finished capture is made of: the picture, the regions of it, how it is turned and
+//! resized, the layers on top, and the frame around it.
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{ExportScale, FramePreset, ImageFormat};
+use crate::frame::CaptureFrame;
 use crate::geometry::{PhysicalRect, Pt, RectF};
-use crate::pixel::{CaptureFrame, Rgba8};
+use crate::pixel::Rgba8;
 
 /// How multiple selected regions are composited into one output image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,6 +33,28 @@ impl MultiLayout {
             Self::Spatial => Self::StackHorizontal,
             Self::StackHorizontal => Self::StackVertical,
             Self::StackVertical => Self::Spatial,
+        }
+    }
+
+    /// How large `regions` are when they are put together, with `gap` between two of them in a row
+    /// or a column.
+    pub fn size_of(self, regions: &[PhysicalRect], gap: u32) -> (u32, u32) {
+        let gaps = gap * (regions.len() as u32).saturating_sub(1);
+        let wide = regions.iter().map(|region| region.width);
+        let high = regions.iter().map(|region| region.height);
+        match self {
+            Self::Spatial => {
+                let left = regions.iter().map(|region| region.x).min();
+                let top = regions.iter().map(|region| region.y).min();
+                let right = regions.iter().map(|region| region.x + region.width).max();
+                let bottom = regions.iter().map(|region| region.y + region.height).max();
+                let span = |from: Option<u32>, to: Option<u32>| {
+                    to.unwrap_or_default() - from.unwrap_or_default()
+                };
+                (span(left, right), span(top, bottom))
+            }
+            Self::StackHorizontal => (wide.sum::<u32>() + gaps, high.max().unwrap_or(0)),
+            Self::StackVertical => (wide.max().unwrap_or(0), high.sum::<u32>() + gaps),
         }
     }
 }
@@ -120,17 +144,17 @@ pub enum TransformOp {
 }
 
 impl TransformOp {
-    pub const fn inverse(self) -> Self {
-        match self {
-            Self::RotateCw => Self::RotateCcw,
-            Self::RotateCcw => Self::RotateCw,
-            Self::FlipH => Self::FlipH,
-            Self::FlipV => Self::FlipV,
+    pub(crate) const fn transform(self) -> ImageTransform {
+        let (quarter_turns, flip_h) = match self {
+            Self::RotateCw => (1, false),
+            Self::RotateCcw => (3, false),
+            Self::FlipH => (0, true),
+            Self::FlipV => (2, true),
+        };
+        ImageTransform {
+            quarter_turns,
+            flip_h,
         }
-    }
-
-    pub const fn swaps_axes(self) -> bool {
-        matches!(self, Self::RotateCw | Self::RotateCcw)
     }
 }
 
@@ -157,27 +181,33 @@ impl ImageTransform {
         (self.quarter_turns % 2) == 1
     }
 
-    /// Compose `op` AFTER `self` (`op ∘ self`) in exact D4 group algebra.
+    /// This one and then `op`.
     pub const fn compose(self, op: TransformOp) -> Self {
-        let k = self.quarter_turns % 4;
-        let f = self.flip_h;
-        match op {
-            TransformOp::RotateCw => Self {
-                quarter_turns: (k + 1) % 4,
-                flip_h: f,
-            },
-            TransformOp::RotateCcw => Self {
-                quarter_turns: (k + 3) % 4,
-                flip_h: f,
-            },
-            TransformOp::FlipH => Self {
-                quarter_turns: (4 - k) % 4,
-                flip_h: !f,
-            },
-            TransformOp::FlipV => Self {
-                quarter_turns: (6 - k) % 4,
-                flip_h: !f,
-            },
+        self.then(op.transform())
+    }
+
+    /// This one and then `next`.
+    pub const fn then(self, next: Self) -> Self {
+        // To turn and then mirror is to mirror and then turn the other way.
+        let turns = if next.flip_h {
+            4 - self.quarter_turns % 4
+        } else {
+            self.quarter_turns
+        };
+        Self {
+            quarter_turns: (turns + next.quarter_turns) % 4,
+            flip_h: self.flip_h != next.flip_h,
+        }
+    }
+
+    /// What undoes this one.
+    pub const fn inverse(self) -> Self {
+        if self.flip_h {
+            return self;
+        }
+        Self {
+            quarter_turns: (4 - self.quarter_turns % 4) % 4,
+            flip_h: false,
         }
     }
 
@@ -199,21 +229,24 @@ pub enum ImageResize {
 }
 
 impl ImageResize {
-    pub fn clamped(self) -> Self {
+    /// A size of the shape of `w` by `h`, and `factor` times as large.
+    pub fn in_shape(w: u32, h: u32, factor: f64) -> Self {
+        let (width, height) = enlarged(w, h, factor);
+        Self::Custom { width, height }
+    }
+
+    /// The same, but not more than a picture of `w` by `h` can be resized.
+    pub fn limited(self, w: u32, h: u32) -> Self {
         match self {
-            Self::Original => Self::Original,
-            Self::ScalePercent(pct) => {
-                let p = pct.clamp(25, 400);
-                if p == 100 {
-                    Self::Original
-                } else {
-                    Self::ScalePercent(p)
+            Self::Original | Self::ScalePercent(100) => Self::Original,
+            Self::ScalePercent(percent) => Self::ScalePercent(percent.clamp(25, 400)),
+            Self::Custom { width, height } => {
+                let most = MAX_SIDE.max(w).max(h);
+                Self::Custom {
+                    width: width.clamp(1, most),
+                    height: height.clamp(1, most),
                 }
             }
-            Self::Custom { width, height } => Self::Custom {
-                width: width.clamp(16, 8192),
-                height: height.clamp(16, 8192),
-            },
         }
     }
 
@@ -225,7 +258,8 @@ impl ImageResize {
         }
     }
 
-    /// Resolve the final pixel dimensions after applying `ImageResize` and `ExportScale`.
+    /// The size of the file for a picture of `src_w` by `src_h`. `export_scale` is only for a
+    /// picture that nobody resized.
     pub fn resolve_dimensions(
         self,
         src_w: u32,
@@ -233,32 +267,29 @@ impl ImageResize {
         export_scale: ExportScale,
         source_scale: f32,
     ) -> (u32, u32) {
-        let w0 = src_w.max(1);
-        let h0 = src_h.max(1);
-        let (rw, rh) = match self.clamped() {
-            Self::Original => (w0, h0),
-            Self::ScalePercent(pct) => (
-                ((w0 as f64 * f64::from(pct)) / 100.0).round().clamp(16.0, 8192.0) as u32,
-                ((h0 as f64 * f64::from(pct)) / 100.0).round().clamp(16.0, 8192.0) as u32,
-            ),
-            Self::Custom { width, height } => (width, height),
+        let (w, h) = (src_w.max(1), src_h.max(1));
+        let factor = match self.limited(w, h) {
+            Self::Custom { width, height } => return (width, height),
+            Self::ScalePercent(percent) => f64::from(percent) / 100.0,
+            Self::Original => match export_scale {
+                ExportScale::Native => return (w, h),
+                ExportScale::Logical1x => 1.0 / f64::from(source_scale.max(1.0)),
+                ExportScale::Half => 0.5,
+            },
         };
-        if !matches!(self.clamped(), Self::Original) {
-            return (rw, rh);
-        }
-        let scale_div = match export_scale {
-            ExportScale::Native => 1.0f32,
-            ExportScale::Logical1x => source_scale.max(1.0),
-            ExportScale::Half => 2.0,
-        };
-        if scale_div > 1.05 {
-            let tw = ((rw as f32) / scale_div).round().max(1.0) as u32;
-            let th = ((rh as f32) / scale_div).round().max(1.0) as u32;
-            (tw.min(rw), th.min(rh))
-        } else {
-            (rw, rh)
-        }
+        enlarged(w, h, factor)
     }
+}
+
+/// How large resizing can make a side of the picture.
+const MAX_SIDE: u32 = 8192;
+
+/// `factor` times as large. Both sides by the same factor, or the picture is stretched: the limit
+/// stops it on its way, and does not change a picture that was beyond it already.
+fn enlarged(w: u32, h: u32, factor: f64) -> (u32, u32) {
+    let most = (f64::from(MAX_SIDE) / f64::from(w.max(h))).max(1.0);
+    let side = |side: u32| ((f64::from(side) * factor.min(most)).round() as u32).max(1);
+    (side(w), side(h))
 }
 
 /// Full styling configuration for Clean Frame presentation wrapper.
@@ -266,9 +297,56 @@ impl ImageResize {
 pub struct CleanFrameStyle {
     pub preset: FramePreset,
     pub custom_color: Rgba8,
+    /// The colour that the custom one runs into. Without it, a little darker than it started.
+    pub custom_color_to: Option<Rgba8>,
     pub padding: u32,
     pub corner_radius: u32,
     pub shadow: bool,
+}
+
+impl CleanFrameStyle {
+    /// How many pixels a point of the style is around a picture that had the size `own` and is made
+    /// as large as `size`. The frame gets as much larger, but around a few pixels that fill a
+    /// screen it would then be larger than any screen, so it stops growing at some point.
+    pub fn unit(px_per_pt: f32, own: (u32, u32), size: (u32, u32)) -> f32 {
+        const MOST: f32 = 8.0;
+        let factor = (size.0 + size.1) as f32 / (own.0 + own.1) as f32;
+        (px_per_pt * factor).min(MOST)
+    }
+
+    /// How far the card goes beyond the picture on each side, in pixels, when a point of the style
+    /// is `unit` of them.
+    pub fn margin(&self, unit: f32) -> f32 {
+        (self.padding.clamp(8, 128) as f32 * unit).round()
+    }
+
+    /// What the custom colour runs into.
+    pub fn custom_end(&self) -> Rgba8 {
+        let from = self.custom_color;
+        let darker = |channel: u8| channel.saturating_sub(14);
+        let darker = Rgba8::rgb(darker(from.r), darker(from.g), darker(from.b));
+        self.custom_color_to.unwrap_or(darker)
+    }
+
+    /// Whether it has the custom colour, or could have one that somebody has chosen.
+    pub fn has_own_ground(&self) -> bool {
+        let usual = Self::default();
+        self.preset == FramePreset::Custom
+            || (self.custom_color, self.custom_color_to)
+                != (usual.custom_color, usual.custom_color_to)
+    }
+
+    /// The colours of the ground in the top left and in the bottom right corner, if it has one.
+    pub fn ground(&self) -> Option<[Rgba8; 2]> {
+        match self.preset {
+            FramePreset::None => None,
+            FramePreset::Custom => Some([self.custom_color, self.custom_end()]),
+            preset => {
+                let (from, to) = preset.swatch_rgb();
+                Some([from, to].map(|[r, g, b]| Rgba8::rgb(r, g, b)))
+            }
+        }
+    }
 }
 
 impl Default for CleanFrameStyle {
@@ -276,6 +354,7 @@ impl Default for CleanFrameStyle {
         Self {
             preset: FramePreset::Carbon,
             custom_color: Rgba8::rgb(24, 27, 34),
+            custom_color_to: None,
             padding: 32,
             corner_radius: 8,
             shadow: true,
@@ -297,7 +376,8 @@ pub const PALETTE_6: [Rgba8; 6] = [
 pub const STROKE_PRESETS: [f32; 3] = [2.0, 3.5, 6.5];
 
 /// Shape kind for `Tool::Rect` (rectangle or ellipse/circle).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShapeKind {
     #[default]
     Rect,
@@ -305,13 +385,6 @@ pub enum ShapeKind {
 }
 
 impl ShapeKind {
-    pub const fn toggled(self) -> Self {
-        match self {
-            Self::Rect => Self::Ellipse,
-            Self::Ellipse => Self::Rect,
-        }
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Rect => "Rect",
@@ -321,7 +394,8 @@ impl ShapeKind {
 }
 
 /// Fill treatment for shape annotations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FillStyle {
     #[default]
     Outline,
@@ -348,7 +422,8 @@ impl FillStyle {
 }
 
 /// Background badge mode for text annotations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TextBg {
     None,
     #[default]
@@ -375,7 +450,8 @@ impl TextBg {
 }
 
 /// The 11 annotation/edit tools + `Select` mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tool {
     #[default]
     Select,
@@ -423,40 +499,6 @@ impl Tool {
             Self::Eyedropper => "Pick",
         }
     }
-
-    pub const fn key_hint(self) -> &'static str {
-        match self {
-            Self::Select => "V",
-            Self::Arrow => "1",
-            Self::Rect => "2",
-            Self::Freehand => "3",
-            Self::Highlighter => "4",
-            Self::Redact => "5",
-            Self::Text => "6",
-            Self::Step => "7",
-            Self::Spotlight => "8",
-            Self::SmartErase => "9",
-            Self::Eraser => "E",
-            Self::Eyedropper => "I",
-        }
-    }
-
-    pub const fn tooltip(self) -> &'static str {
-        match self {
-            Self::Select => "Select & move region or layers",
-            Self::Arrow => "Arrow (Shift: 45° · options: double / dashed)",
-            Self::Rect => "Shape (Shift: square/circle · Tab: fill style)",
-            Self::Freehand => "Freehand pen (Shift: straight line)",
-            Self::Highlighter => "Highlighter marker (Shift: straight line)",
-            Self::Redact => "Redact area (Tab: Pixelate / Blur / Black)",
-            Self::Text => "Inline text (Tab: background pill)",
-            Self::Step => "Numbered step badge",
-            Self::Spotlight => "Spotlight highlight (dims outside)",
-            Self::SmartErase => "Smart heal background (seamless pixel fill)",
-            Self::Eraser => "Erase canvas layers (click or drag across)",
-            Self::Eyedropper => "Color picker — sample pixel color & copy hex",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +542,8 @@ pub enum Annotation {
     Redact {
         rect: RectF,
         kind: RedactKind,
+        /// Hide everything but `rect`. With several of these, whatever is in one of them stays.
+        inverse: bool,
     },
     Text {
         pos: Pt,
@@ -508,6 +552,11 @@ pub enum Annotation {
         size: f32,
         bg: TextBg,
         mono: bool,
+        /// How wide its lines may get before they go on below. Without it they are as long as they
+        /// were typed.
+        wrap: Option<f32>,
+        /// Its width and height as drawn, once somebody with the fonts has measured it.
+        extent: Option<(f32, f32)>,
     },
     Step {
         pos: Pt,
@@ -516,14 +565,9 @@ pub enum Annotation {
         radius: f32,
     },
     /// Highlights `rect` by dimming everything outside all Spotlight rects in the crop.
-    Spotlight {
-        rect: RectF,
-        dim_opacity: f32,
-    },
+    Spotlight { rect: RectF, dim_opacity: f32 },
     /// Content-aware border-diffusion fill that seamlessly erases UI text/clutter.
-    SmartErase {
-        rect: RectF,
-    },
+    SmartErase { rect: RectF },
     /// Movable, resizable pasted/dropped image layer.
     Image {
         rect: RectF,
@@ -574,16 +618,9 @@ impl Annotation {
         }
     }
 
-    /// Whether this annotation modifies the underlying frozen pixels directly in CPU preview.
-    pub const fn affects_pixels(&self) -> bool {
-        matches!(
-            self,
-            Self::Redact {
-                kind: RedactKind::Pixelate { .. } | RedactKind::Blur { .. },
-                ..
-            } | Self::Spotlight { .. }
-                | Self::SmartErase { .. }
-        )
+    /// Whether what is below can be seen through it. What is there to hide something is never like that.
+    pub const fn can_fade(&self) -> bool {
+        !matches!(self, Self::Redact { .. } | Self::SmartErase { .. })
     }
 
     /// Concise English label for Select-mode hover/selection preview badges.
@@ -622,7 +659,11 @@ impl Annotation {
             }
             Self::Step { number, .. } => format!("Step #{number}"),
             Self::Image { rect, .. } => {
-                format!("Image · {}×{}", rect.w.round() as u32, rect.h.round() as u32)
+                format!(
+                    "Image · {}×{}",
+                    rect.w.round() as u32,
+                    rect.h.round() as u32
+                )
             }
             Self::Arrow { double_headed, .. } => {
                 if *double_headed {
@@ -658,35 +699,8 @@ impl Layer {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Command {
-    Push(Layer),
-    Remove {
-        index: usize,
-        layer: Layer,
-    },
-    /// Atomic batch deletion (entries sorted ascending by original `index`).
-    RemoveBatch(Vec<(usize, Layer)>),
-    Replace {
-        index: usize,
-        old: Layer,
-        new: Layer,
-    },
-    Reorder {
-        from: usize,
-        to: usize,
-    },
-    Transform {
-        op: TransformOp,
-        old_crop: RectF,
-        new_crop: RectF,
-        old_source_crop: Option<PhysicalRect>,
-        new_source_crop: Option<PhysicalRect>,
-    },
-}
-
 /// Canonical capture document shared by live overlay preview and 1:1 CPU export.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     /// Original full-monitor RGBA pixels (never mutated).
     pub source: Arc<CaptureFrame>,
@@ -696,31 +710,42 @@ pub struct Document {
     pub extra_crops: Vec<PhysicalRect>,
     /// Compositing layout used when `extra_crops` is non-empty.
     pub multi_layout: MultiLayout,
-    /// Pixel gap between stacked multi-region snippets.
+    /// The room between two regions in a row or a column, in points of the tools.
     pub multi_gap: u32,
     /// Ordered layer stack (bottom → top Z-order) in physical coordinates of cropped output.
     pub layers: Vec<Layer>,
-    pub next_layer_id: u64,
-    pub undo_stack: Vec<Command>,
-    pub redo_stack: Vec<Command>,
     /// Whole-image rotation & flip applied before drawing layers.
     pub transform: ImageTransform,
     /// Optional high-quality resize (enlarge/shrink) applied on export.
     pub resize: ImageResize,
     /// Optional Clean Frame wrapper (padding + gradient backdrop + soft shadow).
     pub clean_frame: bool,
-    pub clean_frame_padding: u32,
     pub clean_frame_style: CleanFrameStyle,
     /// Optional output scale reduction (`Native`, `@1x` for HiDPI, or `50%`).
     pub export_scale: ExportScale,
-    /// Capture monitor scale factor (`>= 1.0`), used by `ExportScale::Logical1x`.
+    /// How much larger the picture is than what it shows (`>= 1.0`), for `ExportScale::Logical1x`.
     pub source_scale: f32,
+    /// How many pixels a point of the tools is. Whatever is drawn with a fixed size, such as the
+    /// head of a thin arrow or the room around a text, is that many times as large.
+    pub px_per_pt: f32,
     /// Optional per-document output format override.
     pub export_format: Option<ImageFormat>,
     pub jpeg_quality: Option<u8>,
 }
 
 impl Document {
+    const GAP: u32 = 12;
+
+    /// The room between two regions of a document that nobody has set up otherwise, in pixels.
+    pub fn usual_gap(px_per_pt: f32) -> u32 {
+        (Self::GAP as f32 * px_per_pt).round() as u32
+    }
+
+    /// The room between two regions in a row or a column, in pixels.
+    pub fn gap(&self) -> u32 {
+        (self.multi_gap.min(64) as f32 * self.px_per_pt).round() as u32
+    }
+
     pub fn new(source: Arc<CaptureFrame>, crop: PhysicalRect) -> Self {
         let clamped = crop.clamped_to(source.width, source.height);
         Self {
@@ -728,21 +753,23 @@ impl Document {
             crop: clamped,
             extra_crops: Vec::new(),
             multi_layout: MultiLayout::Spatial,
-            multi_gap: 12,
+            multi_gap: Self::GAP,
             layers: Vec::new(),
-            next_layer_id: 1,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
             transform: ImageTransform::IDENTITY,
             resize: ImageResize::Original,
             clean_frame: false,
-            clean_frame_padding: 32,
             clean_frame_style: CleanFrameStyle::default(),
             export_scale: ExportScale::Native,
             source_scale: 1.0,
+            px_per_pt: 1.0,
             export_format: None,
             jpeg_quality: None,
         }
+    }
+
+    pub fn native_pixels(&self) -> u64 {
+        let (width, height) = self.multi_layout.size_of(&self.all_crops(), self.gap());
+        u64::from(width) * u64::from(height)
     }
 
     /// Return all non-empty regions in selection order (`extra_crops` followed by primary `crop`,
@@ -762,190 +789,16 @@ impl Document {
         out
     }
 
-    pub fn effective_clean_frame_style(&self) -> CleanFrameStyle {
-        let mut s = self.clean_frame_style;
-        if s.padding == 32 && self.clean_frame_padding != 32 {
-            s.padding = self.clean_frame_padding;
-        }
-        s
-    }
-
     pub fn push(&mut self, annotation: Annotation) {
-        let id = self.next_layer_id;
-        self.next_layer_id += 1;
-        let layer = Layer::new(id, annotation);
-        self.layers.push(layer.clone());
-        self.undo_stack.push(Command::Push(layer));
-        self.redo_stack.clear();
-    }
-
-    pub fn remove(&mut self, index: usize) -> Option<Layer> {
-        if index >= self.layers.len() {
-            return None;
-        }
-        let layer = self.layers.remove(index);
-        self.undo_stack.push(Command::Remove {
-            index,
-            layer: layer.clone(),
-        });
-        self.redo_stack.clear();
-        Some(layer)
-    }
-
-    pub fn replace(&mut self, index: usize, new_ann: Annotation) -> bool {
-        let Some(slot) = self.layers.get_mut(index) else {
-            return false;
-        };
-        let old = slot.clone();
-        let mut new = old.clone();
-        new.annotation = new_ann;
-        if old == new {
-            return false;
-        }
-        *slot = new.clone();
-        self.undo_stack.push(Command::Replace { index, old, new });
-        self.redo_stack.clear();
-        true
-    }
-
-    pub fn undo(&mut self) -> bool {
-        let Some(cmd) = self.undo_stack.pop() else {
-            return false;
-        };
-        match &cmd {
-            Command::Push(_) => {
-                self.layers.pop();
-            }
-            Command::Remove { index, layer } => {
-                let idx = (*index).min(self.layers.len());
-                self.layers.insert(idx, layer.clone());
-            }
-            Command::RemoveBatch(items) => {
-                for (index, layer) in items {
-                    let idx = (*index).min(self.layers.len());
-                    self.layers.insert(idx, layer.clone());
-                }
-            }
-            Command::Replace { index, old, .. } => {
-                if let Some(slot) = self.layers.get_mut(*index) {
-                    *slot = old.clone();
-                }
-            }
-            Command::Reorder { from, to } => {
-                if *to < self.layers.len() && *from < self.layers.len() {
-                    let item = self.layers.remove(*to);
-                    self.layers.insert(*from, item);
-                }
-            }
-            Command::Transform { op, .. } => {
-                self.transform = self.transform.compose(op.inverse());
-            }
-        }
-        self.redo_stack.push(cmd);
-        true
-    }
-
-    pub fn redo(&mut self) -> bool {
-        let Some(cmd) = self.redo_stack.pop() else {
-            return false;
-        };
-        match &cmd {
-            Command::Push(layer) => {
-                self.layers.push(layer.clone());
-            }
-            Command::Remove { index, .. } => {
-                if *index < self.layers.len() {
-                    self.layers.remove(*index);
-                }
-            }
-            Command::RemoveBatch(items) => {
-                for (index, _) in items.iter().rev() {
-                    if *index < self.layers.len() {
-                        self.layers.remove(*index);
-                    }
-                }
-            }
-            Command::Replace { index, new, .. } => {
-                if let Some(slot) = self.layers.get_mut(*index) {
-                    *slot = new.clone();
-                }
-            }
-            Command::Reorder { from, to } => {
-                if *from < self.layers.len() && *to < self.layers.len() {
-                    let item = self.layers.remove(*from);
-                    self.layers.insert(*to, item);
-                }
-            }
-            Command::Transform { op, .. } => {
-                self.transform = self.transform.compose(*op);
-            }
-        }
-        self.undo_stack.push(cmd);
-        true
-    }
-
-    /// Next sequential step number (`1, 2, 3...`).
-    pub fn next_step_number(&self) -> u32 {
-        self.layers
-            .iter()
-            .filter_map(|l| match l.annotation {
-                Annotation::Step { number, .. } => Some(number),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-            + 1
+        let last = self.layers.iter().map(|layer| layer.id).max();
+        let id = last.unwrap_or(0) + 1;
+        self.layers.push(Layer::new(id, annotation));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn blank_doc() -> Document {
-        let frame = Arc::new(CaptureFrame::new(100, 100, vec![0u8; 100 * 100 * 4]).unwrap());
-        Document::new(frame, PhysicalRect::new(0, 0, 100, 100))
-    }
-
-    #[test]
-    fn undo_redo_replace_and_step_numbering() {
-        let mut doc = blank_doc();
-        assert_eq!(doc.next_step_number(), 1);
-        doc.push(Annotation::Step {
-            pos: Pt::new(10.0, 10.0),
-            number: 1,
-            color: PALETTE_6[0],
-            radius: 14.0,
-        });
-        assert_eq!(doc.next_step_number(), 2);
-        doc.push(Annotation::Step {
-            pos: Pt::new(40.0, 40.0),
-            number: 2,
-            color: PALETTE_6[0],
-            radius: 14.0,
-        });
-        assert!(doc.replace(
-            0,
-            Annotation::Step {
-                pos: Pt::new(25.0, 25.0),
-                number: 1,
-                color: PALETTE_6[4],
-                radius: 14.0,
-            }
-        ));
-        assert!(doc.undo());
-        assert_eq!(
-            doc.layers[0].annotation,
-            Annotation::Step {
-                pos: Pt::new(10.0, 10.0),
-                number: 1,
-                color: PALETTE_6[0],
-                radius: 14.0,
-            }
-        );
-        assert!(doc.redo());
-        assert_eq!(doc.next_step_number(), 3);
-    }
 
     #[test]
     fn d4_image_transform_identities_hold() {
@@ -965,14 +818,24 @@ mod tests {
         assert!(t2.is_identity());
 
         // Double FlipH / FlipV == identity
-        assert!(id.compose(TransformOp::FlipH).compose(TransformOp::FlipH).is_identity());
-        assert!(id.compose(TransformOp::FlipV).compose(TransformOp::FlipV).is_identity());
+        assert!(
+            id.compose(TransformOp::FlipH)
+                .compose(TransformOp::FlipH)
+                .is_identity()
+        );
+        assert!(
+            id.compose(TransformOp::FlipV)
+                .compose(TransformOp::FlipV)
+                .is_identity()
+        );
 
         // RotateCw then FlipH == FlipV then RotateCw? Let's test RotateCw + FlipH = (3, true),
         // FlipH + RotateCcw = (3, true): exact D4 relation!
         assert_eq!(
-            id.compose(TransformOp::RotateCw).compose(TransformOp::FlipH),
-            id.compose(TransformOp::FlipH).compose(TransformOp::RotateCcw)
+            id.compose(TransformOp::RotateCw)
+                .compose(TransformOp::FlipH),
+            id.compose(TransformOp::FlipH)
+                .compose(TransformOp::RotateCcw)
         );
         // FlipH + FlipV == Rotate180 (quarter_turns=2, flip_h=false)
         let fv_fh = id.compose(TransformOp::FlipH).compose(TransformOp::FlipV);
@@ -983,6 +846,66 @@ mod tests {
                 flip_h: false
             }
         );
+    }
+
+    #[test]
+    fn a_turn_is_undone_by_its_inverse_whatever_came_before() {
+        let all: Vec<ImageTransform> = (0..8)
+            .map(|n| ImageTransform {
+                quarter_turns: n % 4,
+                flip_h: n >= 4,
+            })
+            .collect();
+        for &a in &all {
+            assert!(
+                a.then(a.inverse()).is_identity() && a.inverse().then(a).is_identity(),
+                "{a:?}"
+            );
+            for &b in &all {
+                assert_eq!(a.then(b).then(b.inverse()), a, "{a:?} {b:?}");
+                for &c in &all {
+                    assert_eq!(a.then(b).then(c), a.then(b.then(c)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_percentage_keeps_the_shape_of_the_picture() {
+        let sizes = [
+            (4000, 40),
+            (40, 4000),
+            (7680, 4320),
+            (1200, 12000),
+            (300, 9),
+            (1, 1),
+            (16, 16),
+            (20000, 700),
+        ];
+        for (w, h) in sizes {
+            for percent in [25u16, 50, 75, 150, 200, 400] {
+                let (tw, th) = ImageResize::ScalePercent(percent).resolve_dimensions(
+                    w,
+                    h,
+                    ExportScale::Native,
+                    1.0,
+                );
+                let factor = f64::from(tw.max(th)) / f64::from(w.max(h));
+                let off = |side: u32, from: u32| {
+                    (f64::from(side) - (f64::from(from) * factor).max(1.0)).abs()
+                };
+                assert!(
+                    off(tw, w) <= 1.0 && off(th, h) <= 1.0,
+                    "{w}x{h} at {percent} %: {tw}x{th}"
+                );
+                // It goes the way it was asked to go, as far as a side can be enlarged.
+                assert!(
+                    (factor >= 1.0) == (percent > 100) || factor == 1.0,
+                    "{w}x{h} at {percent} %: {tw}x{th}"
+                );
+                assert!(tw.max(th) <= w.max(h).max(8192) && tw.min(th) >= 1);
+            }
+        }
     }
 
     #[test]

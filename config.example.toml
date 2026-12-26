@@ -1,0 +1,83 @@
+# ~/.config/veil/config.toml   (%APPDATA%\veil\config.toml on Windows)
+# Every setting with its default. Leave out what you do not change.
+
+[general]
+save_dir = ""                               # Empty: Screenshots in the pictures folder of the system. ~ and $NAME work
+filename_template = "%Y-%m-%d_%H-%M-%S"     # strftime codes; a / makes folders inside save_dir
+format = "png"                              # png, webp, jpeg
+jpeg_quality = 92                           # 1 to 100
+export_scale = "native"                     # native, logical1x (as large as it looks on a scaled screen), half
+copy_after_save = true                      # What is saved is copied as well
+show_toast = true                           # Say where each capture went. Errors and links are always told
+escape_always_cancels = false               # true: Escape closes the overlay at once
+
+[capture]
+include_cursor = false
+window_snap = true
+on_release = "edit"                         # Once a region is chosen: edit, copy, save
+remember_tools = true                       # Start with the color and sizes used last
+loupe_enabled = true
+magnifier_zoom = 12                         # How many times as large the magnifier shows a pixel, 4 to 24
+
+[after_capture]                             # A program to run with every capture
+command = ""                                # "rclone copy {file} remote:captures", or ["rclone", "copy", "{file}", ...]. No shell runs it
+on = ["save"]                               # copy, save, record
+timeout_secs = 30                           # Up to 600. 0 not to wait for it, as when it opens a window
+copy_link = true                            # Copy the first link it writes out
+
+[appearance]
+theme = "system"                            # system, dark, light
+veil_opacity = 0.48
+default_color = "#e5484d"
+default_stroke_width = 3.5
+redact_mode = "pixelate"                    # pixelate, blur, solid
+pixelate_block_px = 12
+blur_radius = 10
+clean_frame = false                         # Start with a frame around the capture
+clean_frame_padding = 32
+clean_frame_preset = "carbon"               # carbon, stormlight, verdigris, amber_dusk, midnight, rose, paper, ocean, forest, none, custom
+clean_frame_radius = 8
+clean_frame_shadow = true
+clean_frame_custom_color = "#181b22"        # For the preset custom
+clean_frame_custom_color_to = ""            # The color it runs into. Empty: one that is a little darker
+
+[record]
+save_dir = ""                               # Empty: Recordings in the videos folder of the system
+fps = 60                                    # 10 to 120
+gif_fps = 15                                # 5 to 30
+audio = "system"                            # none, system, mic, both
+encoder = "auto"                            # auto (the graphics card where it can, which spares the processor), software
+countdown_secs = 0                          # Counted down on screen before it begins, up to 60
+open_trim_after_record = false
+
+[hotkeys]                                   # For `veil setup`, and on Windows for Veil itself. Empty for none
+enabled = true
+capture = "Print"                           # Alt+Shift+S on Windows
+screen = "Shift+Print"                      # Alt+Shift+F
+window = "Ctrl+Print"                       # Alt+Shift+W
+pin = "Super+Shift+P"                       # Alt+Shift+P
+restore_pins = "Super+Shift+G"              # Alt+Shift+G
+
+[ditox]                                     # Find copied captures in Ditox by what is in them
+enabled = true
+ingest_qr_sibling = true
+ingest_ocr_sibling = true
+
+[ocr]                                       # Reading text, always on this computer
+enabled = true
+engine = "auto"                             # auto, system (tesseract, or the one of Windows), command
+language = ""                               # eng+spa, or en, es. Empty: English, or those of Windows
+command = "tesseract stdin stdout --psm 6"  # For engine command: it gets a PNG and writes the text out
+
+[upload]                                    # Ctrl+U: upload and copy the link
+enabled = false
+provider = "generic"                        # generic, fabrials_cloud
+endpoint = ""                               # https://share.example.com/{filename}
+method = "PUT"                              # PUT, POST
+form_field = ""                             # The field of a multipart form to send the image in. Empty: the image alone
+headers = []                                # ["X-Api-Key: $SHARE_KEY"]: $NAME comes from the environment
+auth_header_env = ""                        # Name of the variable with what goes in the Authorization header
+public_base_url = ""                        # What goes before the name when the answer has no link
+response_url_field = "url"                  # Where the link is in an answer in JSON, such as files.0.url
+share_mode = "e2ee"                         # Fabrials Cloud: e2ee (only the link has the key), public
+share_expiry = "7d"                         # Fabrials Cloud: 24h, 7d, 30d, burn_after_read

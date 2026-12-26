@@ -8,6 +8,14 @@ Type=simple
 ExecStart=/usr/bin/veil daemon
 Restart=on-failure
 RestartSec=2
+# Another Veil is already running.
+RestartPreventExitStatus=75
+# Only Veil is told to stop. It ends its recorders itself, so that their files are whole, and what
+# was copied stays on the clipboard.
+KillMode=process
+TimeoutStopSec=45
+# It does little, and somebody is waiting for it. What works in the background does not go first.
+CPUWeight=500
 
 [Install]
 WantedBy=graphical-session.target

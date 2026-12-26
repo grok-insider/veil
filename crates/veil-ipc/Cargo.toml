@@ -1,6 +1,6 @@
 [package]
 name = "veil-ipc"
-description = "Lightweight Unix socket IPC protocol between veil CLI and veil daemon"
+description = "Line-of-JSON protocol between the veil command and the veil daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,3 +15,7 @@ workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+veil-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

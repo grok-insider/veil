@@ -21,6 +21,8 @@ clap.workspace = true
 fabrials-theme.workspace = true
 image.workspace = true
 rune.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 veil-core.workspace = true
 veil-export.workspace = true
 veil-ipc.workspace = true
@@ -28,6 +30,7 @@ veil-platform.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+signal-hook.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { workspace = true, features = ["dbus"] }

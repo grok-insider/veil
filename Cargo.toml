@@ -6,6 +6,14 @@ members = [
     "crates/veil-platform",
     "crates/veil-ipc",
     "crates/veil",
+    "crates/veil-e2e",
+]
+default-members = [
+    "crates/veil-core",
+    "crates/veil-export",
+    "crates/veil-platform",
+    "crates/veil-ipc",
+    "crates/veil",
 ]
 
 [workspace.package]
@@ -24,28 +32,30 @@ unsafe_code = "warn"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-ab_glyph = "0.2.32"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.6.9", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 fabrials-theme = { git = "https://github.com/grok-insider/fabrials-ui", rev = "9df1da32d9e7a688c90be1a905dc17d57e35677f" }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 libc = "0.2.191"
 memmap2 = "0.9.12"
 png = "0.18.1"
 rand_core = { version = "0.6", features = ["getrandom"] }
-rqrr = "0.11.0"
-rune = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276", default-features = false }
-rustix = { version = "1.1.6", features = ["fs", "mm", "pipe", "shm"] }
+rqrr = { version = "0.11.0", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["full-runtime", "text-full", "text-edit", "text-selection", "icons", "png", "desktop-shell", "native-file-dialog", "layer-effects", "retained-paint", "partial-damage", "autohint", "devtools"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
+rune-text = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["text-full", "png", "autohint"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mm", "pipe", "process", "shm", "time"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 thiserror = "2.0.21"
-tiny-skia = "0.12.0"
 toml = { version = "1.2.2", default-features = false, features = ["parse", "display", "serde"] }
 uds_windows = "1.2"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 windows = "0.62.2"
 windows-sys = "0.61.2"
@@ -56,13 +66,6 @@ veil-core = { path = "crates/veil-core" }
 veil-export = { path = "crates/veil-export" }
 veil-platform = { path = "crates/veil-platform" }
 veil-ipc = { path = "crates/veil-ipc" }
-
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "dacf5d89ba56939c5ff2565c7e6a2983f7f7e276" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -76,6 +79,20 @@ opt-level = 2
 
 [profile.dev.package.image]
 opt-level = 2
+
+# They go over whole pictures, and so do their tests.
+[profile.dev.package.veil-core]
+opt-level = 2
+
+[profile.dev.package.veil-export]
+opt-level = 2
+
+# For `veil-e2e`: it goes through whole screens point by point, which takes six times the processor
+# without optimising, and it has to catch its own panics, which a release build does not do.
+[profile.e2e]
+inherits = "dev"
+opt-level = 2
+debug = false
 
 [profile.release]
 opt-level = "s"
@@ -93,5 +110,6 @@ opt-level = 3
 [profile.release.package.veil-platform]
 opt-level = 3
 
-[profile.release.package.tiny-skia]
+# Every copy waits for its filter.
+[profile.release.package.png]
 opt-level = 3

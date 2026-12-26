@@ -1,6 +1,8 @@
 //! Fabrials UI 0.12 design tokens, embedded IBM Plex fonts, stroke icons, and
 //! procedural RGBA tray icon.
 
+use std::ops::Range;
+
 use fabrials_theme::{Oklch, families, palette as house_palette, radii};
 use rune::tok::{Family, TextStyle};
 use rune::tray::TrayIcon;
@@ -19,12 +21,42 @@ pub const FONTS: &[&[u8]] = &[
 ];
 pub const FAMILIES: (&str, &str) = families::PAIR;
 
+/// What is behind a picture that does not fill the screen, or that lets it show.
+pub const GROUND: veil_core::Rgba8 = veil_core::Rgba8::rgb(11, 13, 17);
+
+/// A window for tests, with the fonts it has on screen: without any, words have no width.
+#[cfg(test)]
+pub fn runtime<S: 'static>(
+    state: S,
+    view: fn(&S, &mut rune::Cx<S>) -> rune::El,
+    size: (f32, f32),
+    env: rune::Env,
+) -> rune::Runtime<S> {
+    let mut runtime = rune::Runtime::new(state, view, size, env);
+    for font in FONTS {
+        runtime.add_static_font(font);
+    }
+    runtime.set_font_families(FAMILIES.0, FAMILIES.1);
+    runtime
+}
+
 pub const RADIUS_KEYCAP: f32 = radii::TAG; // 2 px
 pub const RADIUS_CONTROL: f32 = radii::CONTROL; // 4 px
 pub const RADIUS_BAR: f32 = radii::MENU; // 6 px
 
 pub const HEADING: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
 pub const LABEL: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
+/// For what explains something: a reason, or what a setting does.
+pub const NOTE: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0);
+/// For what is read in a window.
+pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
+/// For what is pressed in a window.
+pub const CONTROL: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0);
+/// For paths, commands and addresses.
+pub const CODE: TextStyle = TextStyle::new(13.0, 400.0)
+    .lh(18.0)
+    .family(Family::Mono)
+    .features("'tnum' 1");
 pub const MONO_READOUT: TextStyle = TextStyle::new(11.0, 500.0)
     .lh(15.0)
     .family(Family::Mono)
@@ -38,40 +70,68 @@ pub const KEYCAP: TextStyle = TextStyle::new(10.0, 500.0)
 pub struct Palette {
     pub dark: bool,
     pub page: Color,
+    pub sidebar: Color,
     pub surface: Color,
     pub raised: Color,
     pub well: Color,
     pub border: Color,
+    /// Around what is typed in or ticked, which has to be seen to be found.
+    pub edge: Color,
     pub separator: Color,
+    /// Over what the pointer is on.
+    pub hover: Color,
     pub ink: Color,
     pub ink_muted: Color,
     pub stormlight: Color,
     pub on_stormlight: Color,
     pub active: Color,
     pub danger: Color,
+    /// What cannot be pressed now, but can still be seen.
+    pub off: Color,
 }
 
 pub fn palette(dark: bool) -> Palette {
     let t = house_palette(dark);
+    let (surface, ink_muted) = (color(t.surface), color(t.ink_muted));
     Palette {
         dark: t.dark,
         page: color(t.page),
-        surface: color(t.surface),
+        sidebar: color(t.sidebar),
+        surface,
         raised: color(t.raised),
         well: color(t.sunken),
         border: color(t.border),
+        edge: color(t.ink_muted.alpha(0.5)),
         separator: color(t.separator),
+        hover: color(t.hover),
         ink: color(t.ink),
-        ink_muted: color(t.ink_muted),
+        ink_muted,
         stormlight: color(t.brand_ink),
         on_stormlight: color(t.on_brand),
         active: color(t.active),
         danger: color(t.danger),
+        off: surface.mix(ink_muted, if t.dark { 0.5 } else { 0.87 }),
     }
 }
 
 impl Palette {
+    /// The chosen one of several, which lies on top of the others.
+    pub const fn plate(&self) -> Color {
+        if self.dark { self.active } else { self.surface }
+    }
+
+    /// The shadows of what has a window of its own.
     pub fn floating(&self) -> [Shadow; 2] {
+        self.shadows(8.0, 24.0)
+    }
+
+    /// The shadows of what is on the overlay. They end within the gap between a region and what is
+    /// beside it: nothing in a region may look darker than it will be in the file.
+    pub fn close_by(&self) -> [Shadow; 2] {
+        self.shadows(2.0, 4.0)
+    }
+
+    fn shadows(&self, down: f32, blur: f32) -> [Shadow; 2] {
         let (contact, drop) = if self.dark {
             (0.55, 0.48)
         } else {
@@ -88,14 +148,26 @@ impl Palette {
             },
             Shadow {
                 x: 0.0,
-                y: 8.0,
-                blur: 24.0,
+                y: down,
+                blur,
                 spread: 0.0,
                 color: oklcha(0.0, 0.0, 0.0, drop),
                 inset: false,
             },
         ]
     }
+}
+
+/// A line of that `width` and a shadow around an image that can lie on anything. One of them is
+/// seen on whatever is dark, and the other on the rest.
+pub fn outline(width: f32) -> [Shadow; 3] {
+    let line = Shadow {
+        spread: width,
+        color: oklcha(1.0, 0.0, 0.0, 0.34),
+        ..Shadow::default()
+    };
+    let [contact, drop] = palette(true).close_by();
+    [line, contact, drop]
 }
 
 pub fn veil_color(opacity: f32) -> Color {
@@ -107,70 +179,74 @@ pub fn veil_color(opacity: f32) -> Color {
     }
 }
 
+/// The colour a file would have, for the screen. Rune keeps the light of a colour, not its bytes.
 pub fn rgba8_to_color(c: veil_core::Rgba8) -> Color {
+    let light = |byte: u8| rune::color::srgb_decode(f32::from(byte) / 255.0);
     Color {
-        r: f32::from(c.r) / 255.0,
-        g: f32::from(c.g) / 255.0,
-        b: f32::from(c.b) / 255.0,
+        r: light(c.r),
+        g: light(c.g),
+        b: light(c.b),
         a: f32::from(c.a) / 255.0,
     }
 }
 
 pub fn contrasting_ink(bg: veil_core::Rgba8) -> Color {
     let luma = 0.299 * f32::from(bg.r) + 0.587 * f32::from(bg.g) + 0.114 * f32::from(bg.b);
-    if luma > 160.0 {
-        Color {
-            r: 0.06,
-            g: 0.06,
-            b: 0.07,
-            a: 1.0,
-        }
+    rgba8_to_color(if luma > 160.0 {
+        veil_core::Rgba8::rgb(14, 14, 16)
     } else {
-        Color {
-            r: 0.96,
-            g: 0.96,
-            b: 0.97,
-            a: 1.0,
-        }
-    }
+        veil_core::Rgba8::rgb(245, 245, 247)
+    })
 }
 
-/// Crisp 24x24 RGBA tray icon: architectural viewfinder brackets + Stormlight center dot.
-pub fn tray_icon() -> TrayIcon {
-    const N: usize = 24;
-    let mut rgba = vec![0u8; N * N * 4];
-    let mut set = |x: usize, y: usize, c: [u8; 4]| {
-        if x < N && y < N {
-            let i = (y * N + x) * 4;
-            rgba[i..i + 4].copy_from_slice(&c);
+/// The sides that icons in trays usually have. What is stretched to another one looks uneven.
+const TRAY_SIZES: [u32; 5] = [16, 20, 24, 32, 48];
+
+/// The icon in the tray: architectural viewfinder brackets + Stormlight center dot, which is larger
+/// and red while `recording`. Windows has it all white or all black otherwise, whichever can be
+/// seen on its taskbar.
+pub fn tray_icon(recording: bool) -> TrayIcon {
+    let [first, rest @ ..] = TRAY_SIZES.map(|side| {
+        let pixels = tray_pixels(side as usize, recording);
+        TrayIcon::rgba(side, side, pixels)
+    });
+    rest.into_iter()
+        .fold(first, TrayIcon::with_representation)
+        .template(!recording)
+}
+
+fn tray_pixels(side: usize, recording: bool) -> Vec<u8> {
+    let mut rgba = vec![0u8; side * side * 4];
+    let mut fill = |across: Range<usize>, down: Range<usize>, color: [u8; 4]| {
+        for y in down {
+            for x in across.clone() {
+                let at = (y * side + x) * 4;
+                rgba[at..at + 4].copy_from_slice(&color);
+            }
         }
     };
-    let ink = [240, 242, 245, 255];
-    let storm = [156, 196, 255, 255];
-    // Four corner brackets (thickness 2 px)
-    for d in 0..6 {
-        for t in 0..2 {
-            // Top-left
-            set(3 + d, 3 + t, ink);
-            set(3 + t, 3 + d, ink);
-            // Top-right
-            set(N - 4 - d, 3 + t, ink);
-            set(N - 4 - t, 3 + d, ink);
-            // Bottom-left
-            set(3 + d, N - 4 - t, ink);
-            set(3 + t, N - 4 - d, ink);
-            // Bottom-right
-            set(N - 4 - d, N - 4 - t, ink);
-            set(N - 4 - t, N - 4 - d, ink);
+    let ink = if recording && rune::tray::taskbar_dark() == Some(false) {
+        [31, 33, 36, 255]
+    } else {
+        [240, 242, 245, 255]
+    };
+    let part = |of: usize| (side + of / 2) / of;
+    let (edge, arm, thick) = (side / 8, side / 4, part(12));
+    let far = side - edge;
+    for along in [edge..edge + arm, far - arm..far] {
+        for across in [edge..edge + thick, far - thick..far] {
+            fill(along.clone(), across.clone(), ink);
+            fill(across, along.clone(), ink);
         }
     }
-    // Center 4x4 Stormlight reticle
-    for y in 10..14 {
-        for x in 10..14 {
-            set(x, y, storm);
-        }
-    }
-    TrayIcon::rgba(N as u32, N as u32, rgba)
+    let (reach, color) = if recording {
+        (part(6), [239, 68, 68, 255])
+    } else {
+        (part(12), [156, 196, 255, 255])
+    };
+    let middle = side / 2 - reach..side / 2 + reach;
+    fill(middle.clone(), middle, color);
+    rgba
 }
 
 macro_rules! stroke_icon {
@@ -272,11 +348,7 @@ stroke_icon!(
     "veil-close",
     r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#
 );
-stroke_icon!(
-    ICON_CHECK,
-    "veil-check",
-    r#"<path d="M20 6 9 17l-5-5"/>"#
-);
+stroke_icon!(ICON_CHECK, "veil-check", r#"<path d="M20 6 9 17l-5-5"/>"#);
 stroke_icon!(
     ICON_SPOTLIGHT,
     "veil-spotlight",
@@ -311,11 +383,6 @@ stroke_icon!(
     ICON_SCROLL,
     "veil-scroll",
     r#"<path d="M12 3v18"/><path d="m8 7 4-4 4 4"/><path d="m8 17 4 4 4-4"/>"#
-);
-stroke_icon!(
-    ICON_SYL,
-    "veil-syl",
-    r#"<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8Z"/>"#
 );
 stroke_icon!(
     ICON_ROTATE,
@@ -357,16 +424,8 @@ stroke_icon!(
     "veil-unlock",
     r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>"#
 );
-stroke_icon!(
-    ICON_UP,
-    "veil-up",
-    r#"<path d="m18 15-6-6-6 6"/>"#
-);
-stroke_icon!(
-    ICON_DOWN,
-    "veil-down",
-    r#"<path d="m6 9 6 6 6-6"/>"#
-);
+stroke_icon!(ICON_UP, "veil-up", r#"<path d="m18 15-6-6-6 6"/>"#);
+stroke_icon!(ICON_DOWN, "veil-down", r#"<path d="m6 9 6 6 6-6"/>"#);
 stroke_icon!(
     ICON_FLIP_H,
     "veil-flip-h",
@@ -386,6 +445,21 @@ stroke_icon!(
     ICON_EYEDROPPER,
     "veil-eyedropper",
     r#"<path d="m13 2 9 9-2.8 2.8-1.4-1.4-8.3 8.3H5v-4.5l8.3-8.3-1.4-1.4Z"/><path d="m3 21 2-2"/>"#
+);
+stroke_icon!(
+    ICON_SLIDERS,
+    "veil-sliders",
+    r#"<path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h2"/><path d="M10 17h10"/><circle cx="8" cy="17" r="2"/>"#
+);
+stroke_icon!(
+    ICON_CAPTURE,
+    "veil-capture",
+    r#"<path d="M4 8V5a1 1 0 0 1 1-1h3"/><path d="M16 4h3a1 1 0 0 1 1 1v3"/><path d="M20 16v3a1 1 0 0 1-1 1h-3"/><path d="M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="1"/>"#
+);
+stroke_icon!(
+    ICON_KEYBOARD,
+    "veil-keyboard",
+    r#"<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01"/><path d="M10 10h.01"/><path d="M14 10h.01"/><path d="M18 10h.01"/><path d="M8 14h8"/>"#
 );
 stroke_icon!(
     ICON_IMAGE,
@@ -437,11 +511,7 @@ stroke_icon!(
     "veil-plus",
     r#"<path d="M12 5v14"/><path d="M5 12h14"/>"#
 );
-stroke_icon!(
-    ICON_MINUS,
-    "veil-minus",
-    r#"<path d="M5 12h14"/>"#
-);
+stroke_icon!(ICON_MINUS, "veil-minus", r#"<path d="M5 12h14"/>"#);
 stroke_icon!(
     ICON_RESET,
     "veil-reset",
@@ -452,3 +522,66 @@ stroke_icon!(
     "veil-resize",
     r#"<path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/>"#
 );
+stroke_icon!(
+    ICON_GRIP,
+    "veil-grip",
+    r#"<circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/>"#
+);
+stroke_icon!(
+    ICON_NONE,
+    "veil-none",
+    r#"<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>"#
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How much one stands out from the other, as WCAG counts it.
+    fn contrast(one: Color, other: Color) -> f32 {
+        let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+        let (one, other) = (light(one), light(other));
+        one.max(other) / one.min(other)
+    }
+
+    #[test]
+    fn everything_on_a_panel_can_be_seen() {
+        for dark in [false, true] {
+            let p = palette(dark);
+            for (what, colour, least) in [
+                ("text", p.ink, 7.0),
+                ("small text", p.ink_muted, 4.5),
+                ("chosen", p.stormlight, 4.5),
+                ("what is wrong", p.danger, 4.5),
+                ("what cannot be pressed", p.off, 3.0),
+            ] {
+                let found = contrast(colour, p.surface);
+                assert!(found >= least, "{what}: {found}, dark: {dark}");
+            }
+            assert!(contrast(p.off, p.ink) > 2.0);
+        }
+    }
+
+    #[test]
+    fn the_icon_in_the_tray_is_even_at_every_size() {
+        for side in TRAY_SIZES.map(|side| side as usize) {
+            for pixels in [false, true].map(|recording| tray_pixels(side, recording)) {
+                let at = |x: usize, y: usize| &pixels[(y * side + x) * 4..][..4];
+                for (x, y) in (0..side * side).map(|at| (at % side, at / side)) {
+                    assert_eq!(at(x, y), at(side - 1 - x, y), "{x},{y} of {side}");
+                    assert_eq!(at(x, y), at(y, x), "{x},{y} of {side}");
+                }
+                assert_eq!([at(0, 0)[3], at(side / 2, side / 2)[3]], [0, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn no_shadow_on_the_overlay_reaches_what_is_beside() {
+        for shadow in palette(true).close_by() {
+            // Half of the blur is the standard deviation: after three of them nothing is left.
+            let reach = shadow.y + shadow.spread + 1.5 * shadow.blur;
+            assert!(reach <= veil_core::geometry::GAP, "{reach}");
+        }
+    }
+}

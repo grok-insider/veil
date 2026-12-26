@@ -1,0 +1,7 @@
+[alias]
+# cargo e2e target/release/veil [name of a scenario]
+e2e = "run --profile e2e -p veil-e2e --"
+
+# The Visual C++ runtime goes inside veil.exe: Windows does not come with it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

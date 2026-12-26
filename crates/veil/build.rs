@@ -1,164 +1,117 @@
-//! Embeds Windows PE resources (`veil.ico`, `VERSIONINFO`, and Per-Monitor-V2
-//! application manifest) into `veil.exe` on Windows MSVC builds with zero extra
-//! build-dependencies. No-op on non-Windows targets.
+//! Gives veil.exe its icon, version, manifest and stack. The other systems keep theirs elsewhere.
+
+use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const ICON: &str = "assets/windows/veil.ico";
+const MANIFEST: &str = "assets/windows/veil.exe.manifest";
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=assets/windows/veil.ico");
-    println!("cargo:rerun-if-changed=assets/windows/veil.exe.manifest");
-
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        #[cfg(windows)]
-        embed_windows_resources();
+    for file in ["build.rs", ICON, MANIFEST] {
+        println!("cargo::rerun-if-changed={file}");
     }
+    if var("CARGO_CFG_TARGET_OS") != "windows" {
+        return;
+    }
+    // As on Linux. Without optimisation the 1 MB of Windows is not enough to open a window.
+    println!("cargo::rustc-link-arg-bins=/STACK:8388608");
+
+    let out = PathBuf::from(var("OUT_DIR"));
+    let (source, compiled) = (out.join("veil.rc"), out.join("veil.res"));
+    fs::write(&source, resources()).expect("the build folder can be written");
+
+    let mut compiler = resource_compiler();
+    let done = compiler
+        .args(["/c", "65001", "/fo"])
+        .args([&compiled, &source])
+        .status();
+    match done {
+        Ok(status) => assert!(status.success(), "{compiler:?} failed: {status}"),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let name = compiler.get_program().display();
+            println!(
+                "cargo::warning=there is no {name}: veil.exe gets no icon, version or manifest"
+            );
+            return;
+        }
+        Err(err) => panic!("{compiler:?} did not start: {err}"),
+    }
+    println!("cargo::rustc-link-arg-bins={}", compiled.display());
 }
 
-#[cfg(windows)]
-fn embed_windows_resources() {
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
+fn var(name: &str) -> String {
+    env::var(name).unwrap_or_else(|err| panic!("{name}: {err}"))
+}
 
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-
-    let ico = manifest_dir.join("assets/windows/veil.ico");
-    let app_manifest = manifest_dir.join("assets/windows/veil.exe.manifest");
-    if !ico.exists() || !app_manifest.exists() {
-        panic!(
-            "missing Windows resources: {} or {}",
-            ico.display(),
-            app_manifest.display()
-        );
-    }
-
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
-    let mut parts = pkg_ver
-        .split('.')
-        .map(|s| s.split('-').next().unwrap_or("0").parse::<u16>().unwrap_or(0));
-    let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(1);
-    let patch = parts.next().unwrap_or(0);
-    let ver_comma = format!("{major},{minor},{patch},0");
-    let ver_dot = format!("{major}.{minor}.{patch}.0");
-
-    let rc_escape = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
-    let rc_content = format!(
-        r#"1 ICON "{ico}"
-1 24 "{manifest}"
-
+fn resources() -> String {
+    let folder = PathBuf::from(var("CARGO_MANIFEST_DIR"));
+    let quoted = |file: &str| format!("{:?}", folder.join(file));
+    let version = var("CARGO_PKG_VERSION");
+    let number = ["MAJOR", "MINOR", "PATCH"].map(|part| var(&format!("CARGO_PKG_VERSION_{part}")));
+    let number = number.join(",");
+    format!(
+        r#"1 ICON {icon}
+1 24 {manifest}
 1 VERSIONINFO
-FILEVERSION {ver_comma}
-PRODUCTVERSION {ver_comma}
-FILEFLAGSMASK 0x3fL
-FILEFLAGS 0x0L
-FILEOS 0x40004L
-FILETYPE 0x1L
-FILESUBTYPE 0x0L
+FILEVERSION {number},0
+PRODUCTVERSION {number},0
+FILEOS 0x40004
+FILETYPE 1
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Fabrials\0"
-            VALUE "FileDescription", "Veil - Freeze-first native screenshot and annotation tool\0"
-            VALUE "FileVersion", "{ver_dot}\0"
-            VALUE "InternalName", "veil\0"
-            VALUE "LegalCopyright", "MIT License - Fabrials\0"
-            VALUE "OriginalFilename", "veil.exe\0"
-            VALUE "ProductName", "Veil\0"
-            VALUE "ProductVersion", "{pkg_ver}\0"
+            VALUE "CompanyName", "Fabrials"
+            VALUE "FileDescription", "Veil"
+            VALUE "FileVersion", "{version}"
+            VALUE "InternalName", "veil"
+            VALUE "LegalCopyright", "MIT License, Fabrials"
+            VALUE "OriginalFilename", "veil.exe"
+            VALUE "ProductName", "Veil"
+            VALUE "ProductVersion", "{version}"
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x0409, 1200
+        VALUE "Translation", 0x409, 1200
     END
 END
 "#,
-        ico = rc_escape(&ico),
-        manifest = rc_escape(&app_manifest),
-    );
-
-    let rc_path = out_dir.join("veil.rc");
-    let res_path = out_dir.join("veil.res");
-    std::fs::write(&rc_path, rc_content).expect("failed writing veil.rc");
-
-    let Some(rc_exe) = find_rc_exe() else {
-        println!(
-            "cargo:warning=rc.exe not found; building veil.exe without embedded Windows icon/VERSIONINFO"
-        );
-        return;
-    };
-
-    let status = Command::new(&rc_exe)
-        .arg("/nologo")
-        .arg("/c")
-        .arg("65001")
-        .arg("/fo")
-        .arg(&res_path)
-        .arg(&rc_path)
-        .status()
-        .unwrap_or_else(|e| panic!("failed spawning {}: {e}", rc_exe.display()));
-
-    if !status.success() {
-        panic!("rc.exe failed with status {status}");
-    }
-
-    // Link only into the final `veil.exe` binary (not unit test harnesses).
-    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        icon = quoted(ICON),
+        manifest = quoted(MANIFEST),
+    )
 }
 
-#[cfg(windows)]
-fn find_rc_exe() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    use std::process::Command;
-
-    if Command::new("rc.exe")
-        .arg("/?")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok()
-    {
-        return Some(PathBuf::from("rc.exe"));
+/// The one of the Windows SDK, or the one of LLVM where there is none.
+fn resource_compiler() -> Command {
+    if cfg!(windows) {
+        let mut compiler = Command::new(sdk_compiler().unwrap_or_else(|| "rc.exe".into()));
+        compiler.arg("/nologo");
+        return compiler;
     }
+    let mut compiler = Command::new("llvm-rc");
+    // It would need clang for that, and there is nothing to preprocess.
+    compiler.arg("/no-preprocess");
+    compiler
+}
 
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
-        _ => "x64",
+/// `rc.exe` of the newest Windows SDK. Only the prompts of Visual Studio have it on their path.
+fn sdk_compiler() -> Option<PathBuf> {
+    let host = if var("HOST").starts_with("aarch64") {
+        "arm64"
+    } else {
+        "x64"
     };
-
-    if let Ok(bin_dir) = std::env::var("WindowsSdkVerBinPath") {
-        let candidate = PathBuf::from(bin_dir).join(arch).join("rc.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    let mut sdk_roots = Vec::new();
-    if let Ok(sdk) = std::env::var("WindowsSdkDir") {
-        sdk_roots.push(PathBuf::from(sdk).join("bin"));
-    }
-    sdk_roots.push(PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin"));
-    sdk_roots.push(PathBuf::from(r"C:\Program Files\Windows Kits\10\bin"));
-
-    for root in sdk_roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        let mut versions: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        versions.sort();
-        for dir in versions.into_iter().rev() {
-            let candidate = dir.join(arch).join("rc.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let kits = [r"C:\Program Files (x86)", r"C:\Program Files"]
+        .map(|programs| Path::new(programs).join(r"Windows Kits\10\bin"));
+    kits.iter()
+        .filter_map(|kit| fs::read_dir(kit).ok())
+        .flatten()
+        .filter_map(|version| Some(version.ok()?.path().join(host).join("rc.exe")))
+        .filter(|compiler| compiler.is_file())
+        .max()
 }

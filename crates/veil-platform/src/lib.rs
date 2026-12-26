@@ -1,40 +1,64 @@
-//! Cross-platform OS adapters for Veil:
-//! - Linux/Wayland: Hyprland, Sway, Niri, River, Wayfire, LabWC, COSMIC (`ext-image-copy-capture-v1` /
-//!   `zwlr-screencopy-v1` + compositor IPC + `wl_output`/`xdg-output`), and KDE Plasma 6
-//!   (KWin `wlr-layer-shell` + authorized `spectacle -b -n` + `gpu-screen-recorder`).
-//! - Windows 10/11: Per-Monitor-V2 GDI capture, DWM window snap, native Win32 clipboard, `ffmpeg` `gdigrab`.
-//! - Cross-platform optional OCR, Upload, Syl, and MP4/GIF recording.
+//! What Veil asks of the system it runs on: pictures of the screens and where the windows are, the
+//! clipboard, recording, reading text and the programs it works with.
+//!
+//! - On Linux, any Wayland compositor that lets its screens be captured. Hyprland, Sway and Niri
+//!   also tell over their own socket which screen is in use, and the first two where the windows
+//!   are. KDE Plasma goes its own way (`kde`).
+//! - On Windows 10 and 11, GDI for the pictures and DWM for the windows.
 
+// They end Veil when nobody reads them any more. `say!` and `complain!` do not.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
+#[cfg(target_os = "linux")]
+mod bus;
+#[cfg(any(target_os = "windows", test))]
+mod clip_formats;
 pub mod clipboard;
+mod companion;
+pub mod console;
+#[cfg(target_os = "linux")]
+mod desktop;
 pub mod ditox_bridge;
+#[cfg(all(test, unix))]
+mod fake;
+mod ffmpeg;
+mod folders;
 #[cfg(target_os = "linux")]
 pub mod hyprland;
 #[cfg(target_os = "linux")]
 pub mod kde;
-pub mod last_region;
+mod languages;
 #[cfg(target_os = "linux")]
 pub mod niri;
 pub mod ocr;
+mod pointer;
+pub mod private_file;
+pub mod programs;
 pub mod record;
 #[cfg(target_os = "linux")]
+mod socket;
+#[cfg(target_os = "linux")]
 pub mod sway;
-pub mod syl;
+#[cfg(test)]
+mod test_tools;
 pub mod trim;
 pub mod upload;
 #[cfg(target_os = "linux")]
-pub mod wayland;
+mod wayland;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use thiserror::Error;
 use veil_core::{CaptureFrame, MonitorGeometry, PhysicalRect, WindowCandidate};
 
 /// Suppress flashing black console windows when spawning background CLI tools
-/// (`ffmpeg`, `tesseract`, `curl`, `syl`) on Windows.
+/// (`ffmpeg`, `tesseract`, `curl`) on Windows.
 pub(crate) fn hide_console(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -54,17 +78,55 @@ pub fn prepare_process() {
     windows::prepare_process();
 }
 
+/// Print to the console Veil was started from. Only Windows needs to be asked.
+pub fn attach_console() {
+    #[cfg(target_os = "windows")]
+    windows::console::attach();
+}
+
+/// Let go of that console, or of whoever else reads what is printed, so as to go on when they are
+/// gone. The variables of the environment are not to be changed any more after this.
+pub fn leave_console() {
+    #[cfg(target_os = "windows")]
+    windows::console::leave();
+    #[cfg(target_os = "linux")]
+    console::watch();
+}
+
 /// Ask the OS allocator/memory manager to return freed multi-MB capture pages when idle.
 pub fn trim_heap() {
     #[cfg(target_os = "windows")]
     windows::trim_heap();
 }
 
+/// Let everything else go before this thread, and before the programs it starts from now on.
+pub fn give_way() {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::process::setpriority_process(None, 15);
+}
+
+/// Memory this process has for itself, in memory or swapped out. `0` when it cannot be told.
+pub fn own_memory_kb() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        windows::own_memory_kb()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+        rollup
+            .lines()
+            .filter(|line| line.starts_with("Anonymous:") || line.starts_with("Swap:"))
+            .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .sum()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PlatformError {
-    #[error("Wayland connection failed: {0}")]
+    #[error("could not reach the Wayland compositor: {0}")]
     WaylandConnect(String),
-    #[error("Wayland dispatch failed: {0}")]
+    #[error("the connection to the Wayland compositor broke: {0}")]
     WaylandDispatch(String),
     #[error(
         "compositor supports neither ext-image-copy-capture-v1 nor zwlr-screencopy-v1 (supported: Hyprland, Sway, Niri, River, Wayfire, COSMIC, KDE Plasma 6)"
@@ -72,24 +134,36 @@ pub enum PlatformError {
     UnsupportedCompositor,
     #[error("no active outputs found")]
     NoOutputs,
-    #[error("capture failed for output {output}: {reason}")]
+    #[error("there is no active window")]
+    NoActiveWindow,
+    #[error(
+        "this compositor does not say where its windows are. Run `veil` and click the window instead"
+    )]
+    WindowsNotTold,
+    /// The compositor of that name.
+    #[error("{0} does not answer")]
+    NoAnswer(&'static str),
+    /// What a compositor finds wrong in its configuration.
+    #[error("{0}")]
+    ConfigRefused(String),
+    #[error("{output} could not be captured: {reason}")]
     CaptureFailed { output: String, reason: String },
-    #[error("shared memory allocation failed: {0}")]
-    Shm(#[from] std::io::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("pixel unpack failed: {0}")]
-    Pixel(#[from] veil_core::pixel::PixelError),
-    #[error("clipboard error: {0}")]
+    Pixel(#[from] veil_core::PixelError),
+    #[error("{0}")]
     Clipboard(String),
-    #[error("OCR error: {0}")]
+    #[error("{0}")]
     Ocr(String),
-    #[error("upload error: {0}")]
+    #[error("{0}")]
     Upload(String),
     #[error("recording error: {0}")]
     Record(String),
-    #[error("Syl integration error: {0}")]
-    Syl(String),
     #[error("command failed: {0}")]
     CommandFailed(String),
+    #[error(transparent)]
+    Program(#[from] programs::RunError),
 }
 
 /// Captured RGBA frame paired with its monitor geometry.
@@ -99,90 +173,30 @@ pub struct MonitorCapture {
     pub frame: Arc<CaptureFrame>,
 }
 
+pub use folders::{cache_folder, folders};
+pub use pointer::{pointer, screen_beside};
+
 #[cfg(target_os = "linux")]
-pub use wayland::{OutputCapturer, output_display_id};
+use desktop::Desktop;
+#[cfg(target_os = "linux")]
+pub use wayland::{Cover, OutputCapturer};
 #[cfg(target_os = "windows")]
-pub use windows::{OutputCapturer, output_display_id};
+pub use windows::{KeyboardOwner, OutputCapturer};
 
-#[cfg(target_os = "linux")]
-fn hypr_monitors_to_geometries(mons: &[hyprland::HyprMonitor]) -> Vec<MonitorGeometry> {
-    use veil_core::{LogicalRect, MonitorTransform};
-    let ids = wayland::output_display_ids();
-    mons.iter()
-        .map(|m| {
-            let scale = m.scale.max(1.0);
-            let transform = MonitorTransform::from_wl_value(m.transform);
-            let (phys_w, phys_h) = if transform.swaps_axes() {
-                (m.height, m.width)
-            } else {
-                (m.width, m.height)
-            };
-            let log_w = (f64::from(phys_w) / scale).round().max(1.0) as u32;
-            let log_h = (f64::from(phys_h) / scale).round().max(1.0) as u32;
-            let display_id = ids.get(&m.name).copied().unwrap_or(0);
-            MonitorGeometry {
-                display_id,
-                name: m.name.clone(),
-                logical: LogicalRect {
-                    x: m.x,
-                    y: m.y,
-                    width: log_w,
-                    height: log_h,
-                },
-                physical_width: phys_w,
-                physical_height: phys_h,
-                scale,
-                transform,
-                focused: m.focused,
-            }
-        })
-        .collect()
+/// Which screens to capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which<'a> {
+    All,
+    /// The one with the keyboard.
+    InUse,
+    Named(&'a str),
 }
 
-#[cfg(target_os = "linux")]
-fn linux_focus_hints() -> HashMap<String, (bool, f64)> {
-    if let Some(mons) = hyprland::monitors() {
-        return mons
-            .into_iter()
-            .map(|m| (m.name, (m.focused, m.scale)))
-            .collect();
-    }
-    if let Some(outs) = sway::outputs() {
-        return outs
-            .into_iter()
-            .map(|o| (o.name, (o.focused, o.scale.unwrap_or(1.0))))
-            .collect();
-    }
-    if let Some(mons) = niri::monitors() {
-        return mons
-            .into_iter()
-            .map(|m| (m.name, (m.focused, m.scale)))
-            .collect();
-    }
-    HashMap::new()
-}
-
-/// Enumerate active monitors with logical/physical geometry and focus state.
-/// On Linux: Hyprland IPC -> Sway IPC -> Niri IPC -> generic Wayland (`wl_output` + `xdg-output`).
+/// Every screen there is, with where it is and which one is in use.
 pub fn monitors() -> Vec<MonitorGeometry> {
     #[cfg(target_os = "linux")]
     {
-        if let Some(mons) = hyprland::monitors()
-            && !mons.is_empty()
-        {
-            return hypr_monitors_to_geometries(&mons);
-        }
-        if let Some(mons) = sway::monitors()
-            && !mons.is_empty()
-        {
-            return mons;
-        }
-        if let Some(mons) = niri::monitors()
-            && !mons.is_empty()
-        {
-            return mons;
-        }
-        wayland::monitors()
+        wayland::monitors(&Desktop::ask(socket::LIMIT).screens())
     }
     #[cfg(target_os = "windows")]
     {
@@ -190,242 +204,257 @@ pub fn monitors() -> Vec<MonitorGeometry> {
     }
 }
 
-/// Global pointer coordinates in monitor-local logical points (for smooth pin dragging).
-pub fn cursor_pos() -> Option<(f32, f32)> {
+/// How long a menu can still be seen after something was chosen from it. Compositors let it fade,
+/// and say nothing of when it is gone.
+pub fn menu_fade() -> Duration {
+    // Hyprland takes this long over it and KWin 600 ms, unless their owner has chosen another time.
     #[cfg(target_os = "linux")]
-    {
-        hyprland::cursor_pos()
+    if hyprland::socket_path().is_some() || kde::is_kde_session() {
+        return Duration::from_millis(800);
     }
-    #[cfg(target_os = "windows")]
-    {
-        windows::cursor_pos()
-    }
+    Duration::from_millis(400)
 }
 
-/// Visible top-level window snap candidates grouped by monitor name.
-/// On compositors without a window-tree IPC (River, Wayfire, COSMIC, KDE), returns empty
-/// and Veil's built-in 2D visual panel detector handles hover snapping automatically.
-pub fn visible_windows_by_monitor() -> HashMap<String, Vec<WindowCandidate>> {
-    #[cfg(target_os = "linux")]
-    {
-        if hyprland::socket_path().is_some() {
-            return hyprland::visible_windows_by_monitor();
-        }
-        if sway::is_available() {
-            return sway::visible_windows_by_monitor();
-        }
-        HashMap::new()
+/// A compositor gives the keyboard back by itself when a surface of Veil goes.
+#[cfg(target_os = "linux")]
+pub struct KeyboardOwner;
+
+#[cfg(target_os = "linux")]
+impl KeyboardOwner {
+    pub fn now() -> Self {
+        Self
     }
-    #[cfg(target_os = "windows")]
-    {
-        windows::visible_windows_by_monitor()
-    }
+
+    pub fn give_it_back(&self) {}
 }
 
-/// Active window monitor name and monitor-local physical crop rectangle (for `--window`).
-pub fn active_window_physical() -> Option<(String, PhysicalRect)> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::active_window_physical()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(mons) = hyprland::monitors()
-            && let Some(win) = hyprland::active_window()
-        {
-            let mon = mons
-                .iter()
-                .find(|m| m.id == win.monitor)
-                .or_else(|| mons.iter().find(|m| m.focused))?;
-            let scale = mon.scale.max(1.0);
-            let lx = (win.at[0] - mon.x).max(0) as f64;
-            let ly = (win.at[1] - mon.y).max(0) as f64;
-            let lw = win.size[0].max(1) as f64;
-            let lh = win.size[1].max(1) as f64;
-            return Some((
-                mon.name.clone(),
-                PhysicalRect::new(
-                    (lx * scale).round() as u32,
-                    (ly * scale).round() as u32,
-                    (lw * scale).round() as u32,
-                    (lh * scale).round() as u32,
-                ),
-            ));
-        }
-        if sway::is_available() {
-            return sway::active_window_physical();
-        }
-        None
-    }
-}
-
-/// Direct active-window capture fallback for compositors that do not expose global window
-/// geometry over IPC (KDE Plasma 6 via `org.kde.KWin.ScreenShot2` or `spectacle -b -n -a`).
-pub fn capture_active_window_direct(
+/// A picture with the active window in it, and the part of the picture where it can be seen.
+pub fn capture_active_window(
     include_cursor: bool,
-) -> Option<Result<MonitorCapture, PlatformError>> {
+) -> Result<(MonitorCapture, PhysicalRect), PlatformError> {
     #[cfg(target_os = "linux")]
-    {
-        if kde::is_kde_session() {
-            return Some(kde::capture_active_window(include_cursor));
+    let (mut screens, part) = {
+        // A compositor that is changing the mode of a screen or reading its configuration is slow
+        // to answer, and nothing can be done here without the answer.
+        const LIMIT: Duration = Duration::from_secs(2);
+        let desktop = Desktop::ask(LIMIT);
+        match desktop.active_window(LIMIT) {
+            Ok((name, part)) => {
+                let (named, told) = (Which::Named(&name), desktop.screens());
+                let (screens, _) = wayland::capture_outputs(include_cursor, named, &told, None)?;
+                (screens, part)
+            }
+            // KWin does not say either, but it takes a picture of the window by itself.
+            Err(PlatformError::WindowsNotTold) if kde::is_kde_session() => {
+                let window = kde::capture_active_window(include_cursor, || wayland::monitors(&[]))?;
+                let whole = PhysicalRect::new(0, 0, window.frame.width, window.frame.height);
+                (vec![window], whole)
+            }
+            Err(err) => return Err(err),
         }
-        None
-    }
+    };
     #[cfg(target_os = "windows")]
-    {
-        let _ = include_cursor;
-        None
-    }
+    let (mut screens, part) = {
+        let (name, part) =
+            windows::active_window_physical().ok_or(PlatformError::NoActiveWindow)?;
+        let monitors = windows::enumerate_win_monitors();
+        let named = Which::Named(&name);
+        (
+            windows::capture_outputs(&monitors, include_cursor, named)?,
+            part,
+        )
+    };
+    let screen = screens.pop().ok_or(PlatformError::NoOutputs)?;
+    Ok((screen, part))
 }
 
-/// Capture only the focused monitor in a single IPC/enumeration pass (avoids duplicate
-/// monitor queries for `veil capture --screen`).
-pub fn capture_focused_output(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
-    #[cfg(target_os = "linux")]
-    {
-        let hints = linux_focus_hints();
-        let focused_name = hints
-            .iter()
-            .find(|(_, (focused, _))| *focused)
-            .map(|(name, _)| name.clone());
-        let hints_ref = (!hints.is_empty()).then_some(&hints);
-        wayland::capture_outputs(include_cursor, focused_name.as_deref(), hints_ref)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mons = windows::enumerate_win_monitors();
-        let focused = mons
-            .iter()
-            .find(|m| m.focused)
-            .or_else(|| mons.first())
-            .map(|m| m.name.clone());
-        windows::capture_outputs_for_monitors(&mons, include_cursor, focused.as_deref())
-    }
-}
-
-/// Capture all active outputs into memory in parallel.
-pub fn capture_all_outputs(include_cursor: bool) -> Result<Vec<MonitorCapture>, PlatformError> {
-    capture_outputs(include_cursor, None)
-}
-
-/// Capture either all outputs or one named output.
+/// Capture the screens `which` asks for, all at once.
 pub fn capture_outputs(
     include_cursor: bool,
-    only_output: Option<&str>,
+    which: Which<'_>,
 ) -> Result<Vec<MonitorCapture>, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        let hints = linux_focus_hints();
-        let hints_ref = (!hints.is_empty()).then_some(&hints);
-        wayland::capture_outputs(include_cursor, only_output, hints_ref)
+        let told = Desktop::ask(socket::LIMIT).screens();
+        Ok(wayland::capture_outputs(include_cursor, which, &told, None)?.0)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::capture_outputs(include_cursor, only_output)
+        windows::capture_outputs(&windows::enumerate_win_monitors(), include_cursor, which)
     }
 }
 
-/// Capture all outputs and (optionally) visible window snap candidates in parallel,
-/// sharing a single monitor enumeration pass on both Linux and Windows.
-pub fn capture_with_windows(
+/// What to cover the screens with while there is nothing better to put over them.
+#[derive(Clone, Copy, Debug)]
+pub struct CoverStyle<'a> {
+    /// The name its surfaces go by, for the rules that whoever is at the desk has for them.
+    pub namespace: &'a str,
+    /// How dark it is, from 0 to 1.
+    pub opacity: f32,
+}
+
+/// Nothing gets there sooner than what comes to stay.
+#[cfg(target_os = "windows")]
+pub enum Cover {}
+
+#[cfg(target_os = "windows")]
+impl Cover {
+    pub fn lift(&self, _: i64) {
+        match *self {}
+    }
+}
+
+/// Every screen as it is right now, and the windows on it.
+#[derive(Default)]
+pub struct Capture {
+    pub screens: Vec<MonitorCapture>,
+    /// Visible windows, front to back, by the name of the monitor they are on.
+    pub windows: HashMap<String, Vec<WindowCandidate>>,
+    /// What is over the screens until something better is, where that can be had.
+    pub cover: Option<Cover>,
+}
+
+/// Read every screen, and the windows on them at the same time when `window_snap` wants them. The
+/// screens stay covered with what they looked like, in `style`, for as long as `Capture::cover` is
+/// there.
+pub fn capture(
     include_cursor: bool,
     window_snap: bool,
-) -> (
-    Result<Vec<MonitorCapture>, PlatformError>,
-    HashMap<String, Vec<WindowCandidate>>,
-) {
+    style: CoverStyle<'_>,
+) -> Result<Capture, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        if let Some(hypr_mons) = hyprland::monitors() {
-            let hints: HashMap<String, (bool, f64)> = hypr_mons
-                .iter()
-                .map(|m| (m.name.clone(), (m.focused, m.scale)))
-                .collect();
-            return std::thread::scope(|scope| {
-                let win_handle = scope.spawn(|| {
-                    if window_snap {
-                        hyprland::visible_windows_for_monitors(&hypr_mons)
-                    } else {
-                        HashMap::new()
-                    }
-                });
-                let cap_res = wayland::capture_outputs(include_cursor, None, Some(&hints));
-                (cap_res, win_handle.join().unwrap_or_default())
-            });
-        }
-        if let Some(sway_outs) = sway::outputs() {
-            let hints: HashMap<String, (bool, f64)> = sway_outs
-                .iter()
-                .map(|o| (o.name.clone(), (o.focused, o.scale.unwrap_or(1.0))))
-                .collect();
-            return std::thread::scope(|scope| {
-                let win_handle = scope.spawn(|| {
-                    if window_snap {
-                        sway::visible_windows_for_outputs(&sway_outs)
-                    } else {
-                        HashMap::new()
-                    }
-                });
-                let cap_res = wayland::capture_outputs(include_cursor, None, Some(&hints));
-                (cap_res, win_handle.join().unwrap_or_default())
-            });
-        }
-        let hints = linux_focus_hints();
-        let hints_ref = (!hints.is_empty()).then_some(&hints);
-        let cap_res = wayland::capture_outputs(include_cursor, None, hints_ref);
-        (cap_res, HashMap::new())
+        let desktop = Desktop::ask(socket::LIMIT);
+        read_both(
+            || {
+                let told = desktop.screens();
+                wayland::capture_outputs(include_cursor, Which::All, &told, Some(style))
+            },
+            window_snap.then_some(|| desktop.windows()),
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        let win_mons = windows::enumerate_win_monitors();
-        std::thread::scope(|scope| {
-            let win_handle = scope.spawn(|| {
-                if window_snap {
-                    windows::visible_windows_for_monitors(&win_mons)
-                } else {
-                    Default::default()
-                }
-            });
-            let cap_res = windows::capture_outputs_for_monitors(&win_mons, include_cursor, None);
-            (cap_res, win_handle.join().unwrap_or_default())
-        })
+        let _ = style;
+        let monitors = windows::enumerate_win_monitors();
+        read_both(
+            || {
+                windows::capture_outputs(&monitors, include_cursor, Which::All)
+                    .map(|screens| (screens, None))
+            },
+            window_snap.then_some(|| windows::visible_windows_for_monitors(&monitors)),
+        )
     }
 }
 
-/// Open an `http://` or `https://` URL in the desktop default browser (detached).
-pub fn open_url(url: &str) -> Result<(), PlatformError> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err(PlatformError::CommandFailed(format!(
-            "refusing non-HTTP(S) URL: {trimmed}"
-        )));
-    }
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", trimmed]);
-        hide_console(&mut c);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(trimmed);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(trimmed);
-        c
-    };
+/// Read the screens and list the windows at once, so that they show the same moment.
+fn read_both(
+    screens: impl FnOnce() -> Result<(Vec<MonitorCapture>, Option<Cover>), PlatformError>,
+    windows: Option<impl FnOnce() -> HashMap<String, Vec<WindowCandidate>> + Send>,
+) -> Result<Capture, PlatformError> {
+    std::thread::scope(|scope| {
+        let windows = windows.map(|list| scope.spawn(list));
+        let (screens, cover) = screens()?;
+        let windows = windows
+            .and_then(|list| list.join().ok())
+            .unwrap_or_default();
+        Ok(Capture {
+            screens,
+            windows,
+            cover,
+        })
+    })
+}
+
+/// Start a program and let it go its own way.
+pub fn start_detached(command: &mut Command) -> std::io::Result<()> {
+    start_detached_then(command, || {})
+}
+
+/// The same, with something to be done once it ends. Something has to wait for it in any case, or
+/// it stays around as a zombie for as long as this process lives.
+pub fn start_detached_then(
+    command: &mut Command,
+    then: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
     use std::process::Stdio;
-    cmd.stdin(Stdio::null())
+    hide_console(command);
+    let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| PlatformError::CommandFailed(format!("failed opening URL `{trimmed}`: {e}")))
+        .spawn()?;
+    #[cfg(target_os = "windows")]
+    windows::keyboard::hand_on_to(child.id());
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+        then();
+    });
+    Ok(())
+}
+
+/// Open an `http://` or `https://` address in the browser.
+pub fn open_url(url: &str) -> Result<(), PlatformError> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(PlatformError::CommandFailed(format!(
+            "refusing non-HTTP(S) URL: {url}"
+        )));
+    }
+    open_with_desktop(url)
+}
+
+/// Show `path` in the file manager.
+pub fn show_in_folder(path: &Path) -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::shell::show_in_folder(path)
+            .map_err(|e| PlatformError::CommandFailed(format!("could not open Explorer: {e}")))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Not every file manager can be asked to point at the file.
+        bus::show_file(&file_uri(path))
+            .or_else(|_| open_with_desktop(path.parent().unwrap_or(path)))
+    }
+}
+
+/// Have the desktop tell something, for when Veil can draw nothing. On Windows that is a box, and
+/// this waits until it is closed.
+pub fn notify(title: &str, text: &str) -> Result<(), PlatformError> {
+    #[cfg(target_os = "linux")]
+    let told = bus::notify(title, text);
+    #[cfg(target_os = "windows")]
+    let told = windows::shell::say(title, text);
+    told.map_err(|err| PlatformError::CommandFailed(err.to_string()))
+}
+
+/// The address of the file at `path`, as programs take it from the clipboard.
+pub fn file_uri(path: &Path) -> String {
+    let mut uri = String::from(if cfg!(windows) { "file:///" } else { "file://" });
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(char::from(byte));
+            }
+            b':' if cfg!(windows) => uri.push(':'),
+            b'\\' if cfg!(windows) => uri.push('/'),
+            other => uri.push_str(&format!("%{other:02X}")),
+        }
+    }
+    uri
+}
+
+/// Open an address or a folder with whatever the desktop uses for it.
+fn open_with_desktop(target: impl AsRef<std::ffi::OsStr>) -> Result<(), PlatformError> {
+    let target = target.as_ref();
+    #[cfg(target_os = "windows")]
+    let opened = windows::shell::open(target);
+    #[cfg(target_os = "linux")]
+    let opened = start_detached(Command::new("xdg-open").arg(target));
+    opened.map_err(|e| {
+        PlatformError::CommandFailed(format!("could not open {}: {e}", target.display()))
+    })
 }
 
 #[cfg(test)]
@@ -437,5 +466,15 @@ mod tests {
         assert!(open_url("file:///etc/passwd").is_err());
         assert!(open_url("javascript:alert(1)").is_err());
         assert!(open_url("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_address_of_a_file_survives_any_name() {
+        let uri = file_uri(Path::new("/home/a/My Videos/Demo #1 100% ñ (2).mp4"));
+        assert_eq!(
+            uri,
+            "file:///home/a/My%20Videos/Demo%20%231%20100%25%20%C3%B1%20%282%29.mp4"
+        );
     }
 }

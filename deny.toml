@@ -1,0 +1,27 @@
+# What Veil may be built with. CI holds it to this with `cargo deny check`.
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "nobody looks after chrono any more, but nothing is wrong with what Veil uses of it" },
+]
+
+[licenses]
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "OFL-1.1", "Unicode-3.0", "Zlib"]
+
+[bans]
+# Which versions there are of something is mostly up to Rune.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+  "https://github.com/anomalyco/rune",
+  "https://github.com/grok-insider/fabrials-ui",
+]

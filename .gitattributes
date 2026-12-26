@@ -1,0 +1,2 @@
+# Git for Windows would give them endings that break scripts, and tests that read the README.
+* text=auto eol=lf

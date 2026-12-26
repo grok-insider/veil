@@ -1,0 +1,33 @@
+[package]
+name = "veil-e2e"
+description = "End-to-end tests and latency benchmarks for Veil inside a private headless compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The Vulkan layer of the scenarios about a graphics card that is lost.
+[lib]
+name = "veil_lose_gpu"
+path = "src/lose_gpu.rs"
+crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+veil-ipc.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
+zbus.workspace = true

@@ -12,10 +12,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ab_glyph.workspace = true
 image.workspace = true
 png.workspace = true
 rqrr.workspace = true
+rune-core.workspace = true
+rune-text.workspace = true
 thiserror.workspace = true
-tiny-skia.workspace = true
 veil-core.workspace = true

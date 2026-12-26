@@ -1,36 +1,28 @@
-//! Direct Niri IPC Unix socket client (`$NIRI_SOCKET`, newline-delimited JSON).
-//! Zero child processes; replies arrive in < 1 ms.
+//! What Niri tells over its socket (`$NIRI_SOCKET`, one line of JSON each way).
 
-use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 use veil_core::{LogicalRect, MonitorGeometry, MonitorTransform};
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_millis(300);
+use crate::desktop::Screen;
+use crate::socket;
 
-#[derive(Clone, Debug, Deserialize)]
-struct NiriMode {
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct Size {
     width: u32,
     height: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct NiriPosition {
+struct Logical {
+    #[serde(default)]
     x: i32,
+    #[serde(default)]
     y: i32,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct NiriLogical {
-    #[serde(default)]
-    x: Option<i32>,
-    #[serde(default)]
-    y: Option<i32>,
     width: u32,
     height: u32,
     #[serde(default)]
@@ -40,222 +32,168 @@ struct NiriLogical {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct NiriOutput {
+struct Output {
+    /// `null` when it is off.
     #[serde(default)]
-    pub name: String,
+    logical: Option<Logical>,
     #[serde(default)]
-    logical: Option<NiriLogical>,
+    modes: Vec<Size>,
+    /// Which of `modes` is in use.
     #[serde(default)]
-    position: Option<NiriPosition>,
-    #[serde(default)]
-    transform: Option<String>,
-    #[serde(default)]
-    modes: Vec<NiriMode>,
-    /// In niri-ipc, `current_mode` is either a `usize` index into `modes` or an inline `{width, height}` object.
-    #[serde(default)]
-    current_mode: Option<Value>,
+    current_mode: Option<usize>,
 }
 
-pub fn socket_path() -> Option<PathBuf> {
-    let raw = std::env::var_os("NIRI_SOCKET").filter(|s| !s.is_empty())?;
-    let path = PathBuf::from(raw);
+fn socket_path() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("NIRI_SOCKET").filter(|path| !path.is_empty())?);
     path.exists().then_some(path)
 }
 
-pub fn is_available() -> bool {
-    socket_path().is_some()
+/// The configuration that the Niri in charge was told to read when it was started.
+pub fn named_config() -> Option<PathBuf> {
+    socket::config_of(&socket_path()?)
 }
 
-fn ipc_request_at(path: &Path, request_json: &str) -> io::Result<Value> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
-    stream.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
-    stream.write_all(request_json.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "empty Niri IPC reply",
-        ));
+fn ask(path: &Path, request: &str) -> io::Result<Value> {
+    let question = format!("\"{request}\"\n");
+    let answer = socket::ask(path, question.as_bytes(), socket::LIMIT, |answer| {
+        answer.ends_with(b"\n")
+    })?;
+    let mut answer: Value = serde_json::from_str(&String::from_utf8_lossy(&answer))?;
+    match answer
+        .get_mut("Ok")
+        .and_then(|told| told.get_mut(request))
+        .map(Value::take)
+    {
+        Some(told) if !told.is_null() => Ok(told),
+        _ => Err(io::Error::other(format!(
+            "Niri does not answer {request}: {answer}"
+        ))),
     }
-    let val: Value = serde_json::from_str(&line)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    val.get("Ok")
-        .cloned()
-        .ok_or_else(|| io::Error::other("Niri IPC returned error"))
 }
 
-fn ipc_request(request_json: &str) -> io::Result<Value> {
-    let path = socket_path().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    ipc_request_at(&path, request_json)
-}
-
-pub fn parse_transform(name: Option<&str>) -> MonitorTransform {
-    match name.unwrap_or("Normal").to_ascii_lowercase().as_str() {
-        "90" | "_90" => MonitorTransform::Rotate90,
-        "180" | "_180" => MonitorTransform::Rotate180,
-        "270" | "_270" => MonitorTransform::Rotate270,
+fn transform_named(name: &str) -> MonitorTransform {
+    match name.to_ascii_lowercase().trim_start_matches('_') {
+        "90" => MonitorTransform::Rotate90,
+        "180" => MonitorTransform::Rotate180,
+        "270" => MonitorTransform::Rotate270,
         "flipped" => MonitorTransform::Flipped,
-        "flipped90" | "flipped-90" => MonitorTransform::Flipped90,
-        "flipped180" | "flipped-180" => MonitorTransform::Flipped180,
-        "flipped270" | "flipped-270" => MonitorTransform::Flipped270,
+        "flipped90" => MonitorTransform::Flipped90,
+        "flipped180" => MonitorTransform::Flipped180,
+        "flipped270" => MonitorTransform::Flipped270,
         _ => MonitorTransform::Normal,
     }
 }
 
-fn resolve_mode(out: &NiriOutput) -> Option<(u32, u32)> {
-    match out.current_mode.as_ref()? {
-        Value::Number(n) => {
-            let idx = n.as_u64()? as usize;
-            out.modes.get(idx).map(|m| (m.width, m.height))
-        }
-        Value::Object(map) => {
-            let w = map.get("width")?.as_u64()? as u32;
-            let h = map.get("height")?.as_u64()? as u32;
-            Some((w, h))
-        }
-        _ => None,
-    }
+fn screens_in(outputs: &Value, focused: Option<&str>) -> Vec<Screen> {
+    let Ok(outputs) = BTreeMap::<String, Value>::deserialize(outputs) else {
+        return Vec::new();
+    };
+    outputs
+        .into_iter()
+        .filter_map(|(name, output)| {
+            let output: Output = serde_json::from_value(output).ok()?;
+            let logical = output.logical?;
+            let scale = logical.scale.filter(|scale| *scale > 0.0).unwrap_or(1.0);
+            let transform = transform_named(logical.transform.as_deref().unwrap_or_default());
+            let pixels = |points: u32| (f64::from(points) * scale).round().max(1.0) as u32;
+            let (width, height) = match output.current_mode.and_then(|mode| output.modes.get(mode))
+            {
+                Some(mode) if transform.swaps_axes() => (mode.height, mode.width),
+                Some(mode) => (mode.width, mode.height),
+                None => (pixels(logical.width), pixels(logical.height)),
+            };
+            Some(Screen {
+                geometry: MonitorGeometry {
+                    display_id: 0,
+                    focused: focused == Some(name.as_str()),
+                    picture: None,
+                    name,
+                    logical: LogicalRect {
+                        x: logical.x,
+                        y: logical.y,
+                        width: logical.width.max(1),
+                        height: logical.height.max(1),
+                    },
+                    physical_width: width,
+                    physical_height: height,
+                    scale,
+                    transform,
+                },
+                // Niri does not tell.
+                asleep: false,
+            })
+        })
+        .collect()
 }
 
-pub fn parse_outputs_reply(
-    outputs_ok: &Value,
-    focused_name: Option<&str>,
-) -> Option<Vec<MonitorGeometry>> {
-    let map_val = outputs_ok.get("Outputs").unwrap_or(outputs_ok);
-    let map: HashMap<String, NiriOutput> = serde_json::from_value(map_val.clone()).ok()?;
-    let mut entries: Vec<(String, NiriOutput)> = map.into_iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut monitors = Vec::with_capacity(entries.len());
-    for (key, mut out) in entries {
-        if out.name.is_empty() {
-            out.name = key;
-        }
-        let Some(logical) = &out.logical else {
-            continue;
-        };
-        let scale = logical.scale.unwrap_or(1.0).max(1.0);
-        let transform =
-            parse_transform(logical.transform.as_deref().or(out.transform.as_deref()));
-        let lx = logical
-            .x
-            .or_else(|| out.position.as_ref().map(|p| p.x))
-            .unwrap_or(0);
-        let ly = logical
-            .y
-            .or_else(|| out.position.as_ref().map(|p| p.y))
-            .unwrap_or(0);
-        let (phys_w, phys_h) = match resolve_mode(&out) {
-            Some((mw, mh)) if mw > 0 && mh > 0 => {
-                if transform.swaps_axes() {
-                    (mh, mw)
-                } else {
-                    (mw, mh)
-                }
-            }
-            _ => (
-                (f64::from(logical.width) * scale).round().max(1.0) as u32,
-                (f64::from(logical.height) * scale).round().max(1.0) as u32,
-            ),
-        };
-        let focused = focused_name.is_some_and(|f| f == out.name);
-        monitors.push(MonitorGeometry {
-            display_id: 0,
-            name: out.name,
-            logical: LogicalRect {
-                x: lx,
-                y: ly,
-                width: logical.width.max(1),
-                height: logical.height.max(1),
-            },
-            physical_width: phys_w,
-            physical_height: phys_h,
-            scale,
-            transform,
-            focused,
-        });
-    }
-    if monitors.is_empty() {
-        return None;
-    }
-    if !monitors.iter().any(|m| m.focused) {
-        monitors[0].focused = true;
-    }
-    Some(monitors)
-}
-
-pub fn monitors() -> Option<Vec<MonitorGeometry>> {
-    let ok = ipc_request("\"Outputs\"").ok()?;
-    let focused_name = ipc_request("\"FocusedOutput\"")
-        .ok()
-        .and_then(|v| {
-            v.get("FocusedOutput")
-                .and_then(|o| o.get("name"))
-                .and_then(|n| n.as_str())
-                .map(ToOwned::to_owned)
-        });
-    let mut mons = parse_outputs_reply(&ok, focused_name.as_deref())?;
-    let ids = crate::wayland::output_display_ids();
-    for mon in &mut mons {
-        mon.display_id = ids.get(&mon.name).copied().unwrap_or(0);
-    }
-    Some(mons)
+pub fn screens() -> Option<Vec<Screen>> {
+    let path = socket_path()?;
+    let outputs = ask(&path, "Outputs").ok()?;
+    let focused = ask(&path, "FocusedOutput").ok();
+    let focused = focused.as_ref().and_then(|output| output["name"].as_str());
+    Some(screens_in(&outputs, focused)).filter(|screens| !screens.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use super::*;
 
+    const OUTPUTS: &str = r#"{"Ok":{"Outputs":{
+        "DP-1":{"name":"DP-1","modes":[{"width":1920,"height":1080},{"width":3840,"height":2160}],"current_mode":1,
+            "logical":{"x":0,"y":0,"width":2560,"height":1440,"scale":1.5,"transform":"Normal"}},
+        "HDMI-A-1":{"name":"HDMI-A-1","modes":[{"width":1920,"height":1080}],"current_mode":0,
+            "logical":{"x":2560,"y":-5,"width":1080,"height":1920,"scale":1.0,"transform":"90"}},
+        "eDP-1":{"name":"eDP-1","modes":[],"current_mode":null,"logical":null}}}}"#;
+
     #[test]
-    fn parses_niri_outputs_with_mode_index_and_inline_mode() {
-        let reply: Value = serde_json::from_str(
-            r#"{
-                "Outputs": {
-                    "DP-1": {
-                        "name": "DP-1",
-                        "modes": [{ "width": 3840, "height": 2160 }],
-                        "current_mode": 0,
-                        "logical": {
-                            "x": 0,
-                            "y": 0,
-                            "width": 2560,
-                            "height": 1440,
-                            "scale": 1.5,
-                            "transform": "Normal"
-                        }
-                    },
-                    "HDMI-A-1": {
-                        "name": "HDMI-A-1",
-                        "position": { "x": 2560, "y": 0 },
-                        "transform": "90",
-                        "current_mode": { "width": 1920, "height": 1080 },
-                        "logical": {
-                            "width": 1080,
-                            "height": 1920,
-                            "scale": 1.0
-                        }
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
+    fn screens_are_read_with_the_mode_in_use() {
+        let answer: Value = serde_json::from_str(OUTPUTS).unwrap();
+        let screens = screens_in(&answer["Ok"]["Outputs"], Some("HDMI-A-1"));
+        let [first, second] = &screens[..] else {
+            panic!("one is off: {screens:?}")
+        };
+        let first = &first.geometry;
+        assert_eq!(
+            (first.physical_width, first.physical_height, first.scale),
+            (3840, 2160, 1.5)
+        );
+        assert!(!first.focused);
+        let second = &second.geometry;
+        assert_eq!(
+            (second.physical_width, second.physical_height),
+            (1080, 1920)
+        );
+        assert_eq!((second.logical.x, second.logical.y), (2560, -5));
+        assert_eq!(second.transform, MonitorTransform::Rotate90);
+        assert!(second.focused);
+    }
 
-        let mons = parse_outputs_reply(&reply, Some("HDMI-A-1")).unwrap();
-        assert_eq!(mons.len(), 2);
-        assert_eq!(mons[0].name, "DP-1");
-        assert_eq!((mons[0].physical_width, mons[0].physical_height), (3840, 2160));
-        assert_eq!(mons[0].scale, 1.5);
-        assert!(!mons[0].focused);
+    #[test]
+    fn an_answer_is_one_line() {
+        const QUESTION: &[u8] = b"\"Outputs\"\n";
+        let path = socket::tests::served(QUESTION, |mut caller| {
+            caller
+                .write_all(OUTPUTS.replace('\n', " ").as_bytes())
+                .unwrap();
+            caller.write_all(b"\n").unwrap();
+            // Niri keeps the connection open.
+            let _ = caller.read(&mut [0]);
+        });
+        assert_eq!(ask(&path, "Outputs").unwrap()["DP-1"]["name"], "DP-1");
 
-        assert_eq!(mons[1].name, "HDMI-A-1");
-        assert_eq!((mons[1].physical_width, mons[1].physical_height), (1080, 1920));
-        assert_eq!(mons[1].transform, MonitorTransform::Rotate90);
-        assert!(mons[1].focused);
+        for refusal in [
+            r#"{"Err":"no"}"#,
+            r#"["no"]"#,
+            "no",
+            r#"{"Ok":"no"}"#,
+            r#"{"Ok":{"Outputs":null}}"#,
+        ] {
+            let path = socket::tests::served(QUESTION, move |mut caller| {
+                writeln!(caller, "{refusal}").unwrap()
+            });
+            assert!(ask(&path, "Outputs").is_err());
+        }
     }
 }
